@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DeepBlue Brain · 产品与工程手册</title><style>
+:root{--ink:#182d34;--sub:#526568;--green:#007562;--blue:#244fba;--red:#b64025;--rule:#d7e1e0;--fog:#f4f7f7;--pale:#e4f6ef;--mono:Consolas,'SFMono-Regular',monospace}
+*{box-sizing:border-box;letter-spacing:0}body{font:16px/1.87 'Microsoft YaHei UI','PingFang SC','Noto Sans CJK SC',sans-serif;margin:0;color:var(--ink);overflow-wrap:anywhere}h1,h2,h3,p,ol,ul,figure{margin:0}a{color:var(--blue);text-underline-offset:4px}a:hover{color:var(--green)}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{background:none;border:0}a:focus-visible,input:focus-visible,button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #d89729;outline-offset:2px}button:hover{color:var(--green)}small,.meta,figcaption{color:var(--sub);font-size:13px}code,.num,.kicker,.folio,.brand small,.metric,output{font-family:var(--mono);font-variant-numeric:tabular-nums}code{font-size:.92em;background:var(--fog);padding:2px 5px;border-radius:3px}.wrap{max-width:1370px;padding:0 46px;margin:auto}header{position:sticky;top:0;background:#fff;z-index:5;border-bottom:1px solid var(--rule)}header .wrap,.brand,.actions{display:flex;align-items:center;gap:14px}header .wrap{height:70px;justify-content:space-between}.brand{color:var(--ink);font:bold 21px/1.2 Arial,sans-serif;text-decoration:none;gap:11px}.brand small{border-left:1px solid var(--rule);padding:4px 0 4px 14px;margin-left:3px;font-weight:400}.logo{display:flex;align-items:center;gap:3px;width:31px;height:32px;transform:skew(-14deg)}.logo i{background:var(--blue);width:7px;height:22px}.logo i:first-child{height:14px}.logo i:last-child{background:var(--green);height:30px}.actions{gap:20px;font-size:14px}.actions button{padding:4px 0;font-weight:600}.actions a{text-decoration:none}.progress{position:absolute;height:3px;background:var(--green);bottom:-2px;left:0;width:0}.layout{display:grid;grid-template-columns:238px minmax(0,1fr);column-gap:clamp(34px,6%,94px)}aside{position:sticky;top:71px;align-self:start;height:calc(100vh - 71px);overflow:auto;border-right:1px solid var(--rule);padding:34px 19px 24px 0;scrollbar-width:thin}.tocLabel{color:var(--sub);font-weight:bold;font-size:13px;margin:20px 0 8px 8px}.toc a{display:flex;gap:14px;align-items:center;padding:7px 9px;text-decoration:none;color:#3b5055;line-height:1.55;font-size:14px;border-left:2px solid transparent;margin:2px 0}.toc a[aria-current]{border-color:var(--green);background:var(--pale);color:#064b40;font-weight:700}.toc .num{color:#5f7377;font-size:12px}.toc a:hover{color:var(--blue);background:#eef3ff}.filter{display:block;width:100%;height:39px;padding:0 10px;background:var(--fog);border:1px solid var(--rule);border-radius:5px;font-size:14px}.asideFoot{margin:24px 8px 0;padding-top:16px;border-top:1px solid var(--rule);font-size:13px;line-height:1.9;color:var(--sub)}.asideFoot a{display:block}.mob{display:none}main{max-width:904px;min-width:0;padding-bottom:68px}section{scroll-margin-top:86px;padding:46px 0 48px;border-bottom:1px solid var(--rule)}section:last-child{border:0}section:first-child{padding-top:43px}.kicker{font-size:13px;color:var(--green);display:flex;align-items:center;gap:10px;font-weight:bold}.kicker:before{content:'';width:21px;height:2px;background:var(--green)}h1{font-size:42px;line-height:1.36;margin:17px 0 13px}h1 em{font-style:normal;color:var(--blue)}.lead{font-size:18px;color:#354d54;max-width:785px}.note{border-left:3px solid var(--green);padding:11px 18px;background:var(--fog);margin:22px 0 0}.note b{color:var(--green)}h2{font-size:29px;line-height:1.45;margin:9px 0 15px}h3{font-size:19px;line-height:1.5;margin:25px 0 8px}p+p,ul+p,table+p,ol+p,figure+p,details+p{margin-top:13px}strong{color:#193e48}ul,ol{padding-left:1.5em}li{padding-left:4px;margin:7px 0}li::marker{color:var(--green);font-weight:bold}.meta{margin:16px 0 0}.tag{display:inline-block;color:var(--green);font-weight:600;font-size:12px;padding:1px 6px;border-radius:3px;background:var(--pale);margin:0 5px 0 0}.tag.proposal{background:#fff0e6;color:#9d391f}figure{margin:23px 0 0}figcaption{margin-top:10px;line-height:1.7}table{width:100%;border-collapse:collapse;margin:16px 0 18px;font-size:14.5px;line-height:1.7;text-align:left}th{font-weight:600;color:#42585c;background:var(--fog);font-size:13px}th,td{padding:10px 12px;vertical-align:top;border-bottom:1px solid var(--rule)}td:first-child{font-weight:600;color:#203f47;width:22%}tbody tr:hover{background:#f7fafc}.chosen{background:#edfaf5}tr.chosen td:first-child{color:var(--green)}.ribbon{display:flex;flex-wrap:wrap;gap:7px 15px;align-items:center;margin:12px 0;color:var(--sub);font-size:14px}.ribbon b{color:var(--blue)}.ribbon i{font-style:normal;color:#779a9b}.metrics td,.metrics th{text-align:right;font:14px/1.6 var(--mono)}.metrics th{font-family:inherit}.metrics td:first-child,.metrics th:first-child{font-family:inherit;text-align:left;width:28%}.stack{display:flex;height:19px;overflow:hidden;border-radius:3px;background:var(--rule)}.stack i:nth-child(1){background:var(--green)}.stack i:nth-child(2){background:#b6cbd0}.stack i:nth-child(3){background:#cc553c}.legend{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:14px}.green{color:var(--green)}.red{color:var(--red)}.lab{margin-top:22px;border:1px solid var(--rule);border-radius:7px;overflow:hidden}.labHead{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:11px;padding:15px 20px;background:var(--fog);border-bottom:1px solid var(--rule)}.labBody{padding:19px 20px 22px}.labBody p{font-size:15px}.lab select{border:1px solid #aebfbe;background:white;border-radius:4px;padding:5px 9px;font-size:14px;max-width:100%}.sample{font-size:16px;font-weight:600}.scale{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:4px;margin:12px 0}.scale b{height:40px;display:grid;place-items:center;font:15px var(--mono);background:#e1e9e9;border-radius:3px;color:#385259}.scale b.in{background:#dce6fd;color:#1f408d}.scale b.target{outline:2px solid var(--red);outline-offset:-2px;background:#fff1e8;color:#973319;font-weight:bold}.scale b.target.in{outline-color:var(--green);background:var(--pale);color:var(--green)}.decision{margin:16px 0 9px;color:var(--blue);font-size:17px;font-weight:bold}.steps td:first-child{width:19%;font-family:var(--mono);color:var(--blue)}.steps td:nth-child(2){width:30%;font-weight:600}.links a{display:inline-block;margin-right:18px}.end{padding:22px 0 0;border-top:1px solid var(--rule);color:var(--sub);font-size:13px}details{border-bottom:1px solid var(--rule);padding:12px 0;font-size:15px}summary{cursor:pointer;color:var(--blue);font-weight:bold}details[open] summary{margin-bottom:8px}summary:hover{text-decoration:underline}.printOnly{display:none}
+@media(max-width:990px){.wrap{padding:0 24px}.layout{grid-template-columns:195px minmax(0,1fr);gap:30px}.toc a{gap:10px;padding-left:5px;font-size:13.5px}aside{padding-right:12px}h1{font-size:34px}.actions{gap:14px}.brand small{display:none}}
+@media(max-width:760px){.wrap{padding:0 19px}header .wrap{height:58px}.brand{font-size:18px;gap:6px}.logo{transform:skew(-14deg) scale(.83);margin-left:-2px}.layout{display:block}.mob{display:block;width:100%;font-size:14px;padding:9px 17px;background:var(--fog);border:none;border-top:1px solid var(--rule);border-radius:0}aside,.actions a{display:none}section,section:first-child{padding:27px 0 32px;scroll-margin-top:100px}h1{font-size:29px;margin:13px 0}h2{font-size:23px}.lead{font-size:16px}body{font-size:15px}.ribbon{gap:4px 8px;font-size:13px}h3{font-size:17px}th,td{padding:8px 6px}table,.metrics td,.metrics th{font-size:13px}td:first-child{width:24%}.metrics td,.metrics th{padding:8px 3px;font-size:12px}.labHead,.labBody{padding:13px}.scale{gap:3px}.scale b{height:31px;font-size:13px}.legend{font-size:12px}.note{padding:10px 12px}.kicker{font-size:12px}}
+h1 em{display:block;text-wrap:balance}.flow{text-align:center;line-height:1.65;font-size:14px}.flowStart{color:var(--sub);font-size:14px}.flowBig{display:block;background:var(--ink);color:white;font-size:16px;font-weight:600;margin:12px auto 0;padding:10px 16px;max-width:490px;border-radius:4px}.fork{display:grid;grid-template-columns:1fr 1.35fr 1.2fr;gap:10px;position:relative;padding-top:26px}.fork>div{border-top:3px solid var(--green);padding:12px 8px;position:relative;background:var(--pale)}.fork b{display:block;color:var(--green);margin-bottom:6px;font-size:15px}.fork>div:nth-child(2){background:#eff4ff;border-color:var(--blue)}.fork>div:nth-child(2) b{color:var(--blue)}.fork>div:last-child{background:var(--fog);border-color:var(--sub)}.fork>div:last-child b{color:var(--sub)}.fork:before{content:'';position:absolute;top:13px;left:14%;right:16.8%;border-top:1px solid #87a4aa}.fork>div:before{content:'';width:1px;position:absolute;bottom:100%;height:16px;left:50%;background:#87a4aa}.fork>div:nth-child(2):before{height:29px}.flowReturn{color:var(--blue);background:#f7f9ff;padding:8px 10px;margin-top:8px}.flow figcaption{text-align:left}
+@media(max-width:760px){.fork{grid-template-columns:1fr;padding:8px 0 0;gap:7px}.fork:before,.fork>div:before{display:none}.fork>div{padding:8px;font-size:14px}.flowBig{font-size:15px}.flow{margin-bottom:18px}.ribbon{gap:3px 5px;font-size:12px}.actions button{min-width:44px;height:44px}h1{font-size:26px}.ribbon i{display:none}.ribbon b{white-space:nowrap}}
+@media(max-width:365px){h1{font-size:23px}.ribbon{display:none}}
+@media print{@page{size:A4;margin:18mm}header,aside,.mob,.actions,.progress,.interactive,summary{display:none!important}.printOnly{display:block}body{font-size:10pt;line-height:1.6}main,.layout,.wrap{display:block;max-width:none;padding:0}section,section:first-child{padding:12pt 0;scroll-margin-top:0}h1{font-size:23pt}h2{font-size:16pt}h3,.lead{font-size:12pt}h1,h2,h3,.kicker,thead{break-after:avoid}tr,figure,.lab,.note{break-inside:avoid}table,.metrics td,.metrics th{font-size:9pt}th,td{padding:5pt}a{color:inherit;text-decoration:none}details{display:block}details>summary{display:block!important}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style></head><body id="top"><header><div class="wrap"><a class="brand" href="#top"><span aria-hidden="true" class="logo"><i></i><i></i><i></i></span>DeepBlue Brain <small>产品与工程手册</small></a><div class="actions"><a href="ROADMAP.md">开发总计划</a><a href="../STATUS.md">当前状态</a><button onclick="window.print()" title="打印或导出 PDF">打印</button></div></div><select aria-label="跳转章节" class="mob" id="mobile"></select><div class="progress"></div></header><div class="wrap layout"><aside><input type="search" id="filter" class="filter" placeholder="搜索章节与正文" aria-label="搜索章节与正文"><div class="tocLabel" aria-live="polite" id="match">内容索引</div><nav aria-label="章节" class="toc"></nav><div class="asideFoot">决策版 02 · 2026.12.12<br>业务基线 <code>42bdd0a</code><a href="../AGENTS.md">项目协作约定</a><a href="reviews/2026-12-12.md">全仓审查记录</a></div></aside><main>
+<section id="direction" data-title="产品定位">
+<div class="kicker">01 / 产品定位</div>
+
+<h1>DeepBlue Brain<br><em>如何核对一条答案？</em></h1>
+<p class="lead">可追溯、可验证的智能知识库与研究 Agent 平台。学生和知识工作者能回到原文；开发者能找出证据在哪里丢失，并用同一批问题检验修复。</p>
+<div class="ribbon"><b>追溯来源</b><i>→</i> 解释选择 <i>→</i> 验证结论 <i>→</i> 对比改动 <i>→</i> <b>沉淀回归案例</b></div>
+<p class="note"><b>长期约定</b>　课程是同一产品的一次本地交付。只缩减未完成的范围，不降低质量，也不维护演示专用分支。一个人要能画出架构，解释取舍，并复现失败。</p>
+<h3>为什么选择中间这条路</h3>
+<table class=""><thead><tr><th scope="col">方向</th><th scope="col">主要价值</th><th scope="col">取舍与选择</th></tr></thead><tbody>
+<tr><td>A · 个人知识库</td><td>快速收集、阅读和写作</td><td>日常易用性值得吸收。独立复制编辑器、内容生态和移动端，会分散学习重点。</td></tr>
+<tr class="chosen"><td>B · 可验证的知识库</td><td>完成任务，同时核对证据和改进系统</td><td>已选主线。多维护一条证据链，换来可查证、可调试、可评测的同一产品。</td></tr>
+<tr><td>C · 通用开发平台</td><td>为不同应用提供 SDK、追踪和评测</td><td>吸收诊断、实验与审计；现阶段不承担跨框架兼容和分布式运维。</td></tr></tbody></table>
+<p class="meta">决策快照 · 2026 年 12 月 12 日　<span class="tag">已确认</span>方向和边界　<span class="tag proposal">待验证</span>研究假设和未实现功能</p>
+</section>
+<section id="product" data-title="为什么值得做">
+<div class="kicker">02 / 为什么值得做</div>
+<h2>一次质疑，应该成为下一次验证的起点</h2>
+<p>知识库能展示来源，不意味着引用真的支持答案。运行面板能显示命中记录，也不能证明模型收到的是这段话。真正值得解决的是：<strong>答错后，下一步应该查哪里？改动之后，怎样知道没有伤到其他问题？</strong></p>
+<table class=""><thead><tr><th scope="col">对照对象</th><th scope="col">值得吸收</th><th scope="col">本项目的取舍</th></tr></thead><tbody>
+<tr><td>ima、Notion AI</td><td>从收集资料到阅读、提问和写作的日常体验。</td><td>先把原文、版本和结论给普通人；不强迫每个人先理解 RRF。</td></tr>
+<tr><td>Dify、RAGFlow</td><td>知识库设置、文档处理及检索测试。</td><td>同一段原文要能追到检索、裁剪、生成和引用；不仅测试能否搜到。</td></tr>
+<tr><td>Langfuse、LangSmith</td><td>追踪、实验比较、辅助分析。</td><td>从某句话直接进入可操作的排查，降低为小项目搭建多套工具的成本。</td></tr></tbody></table>
+<p>可见日志、Agent 路由、检索实验都不是独家能力。我们要验证的价值是：用户能否从一句有疑问的结论出发，用更少的操作找到首个偏差，保留反例，判断修复是否值得发布。</p>
+<h3>两类人，同一个对象</h3><p>学生在答案旁点开原句，看出处和缺口；知识工作者并列核对互相矛盾的制度。经授权的维护者从被反馈的答案进入对应版本的片段和执行记录；研究者在固定数据集上比较策略。私人对话不因加入共享库而自动进入实验。</p>
+<p class="note"><b>需要推翻的假设</b>　如果普通用户只需要出处，就收起分析信息；如果规则比模型诊断更准确、更便宜，就保留规则。长期看首个有效回答、独立查证、失败定位、实验复用和复访。Star 与 Fork 不是留存率。</p>
+</section>
+<section id="cases" data-title="真实失败案例">
+<div class="kicker">03 / 真实失败案例</div>
+<h2>证据是没读进来，还是被排掉了？</h2>
+<h3>01　文档里明明有，为什么搜不到？</h3><p>教师提供的 Word 提纲有两张表格。项目现有读取和分块函数返回 3,897 个字符、9 个片段。原表格中的 <code>PostMan</code> 和 <code>Mysql 5.7</code> 在读取结果中已经缺失。这里最先该查的是段落提取，而非换模型。它不同于“501 字无标点段落在切片时丢失”这个第二阶段问题。</p>
+<h3>02　检索找到了，为什么重排救不回来？</h3><p>T2Ranking 的第 <code>7086</code> 题“电脑电源过流”，唯一标注段落 <code>425653</code> 在向量检索中排第 4，融合后排第 8，在完整并集重排中排第 1。当前实现默认最终返回 3 条，混合路径先截 6 条，重排默认关闭。即使开启，也要先能看到第 8 名。</p>
+<div class="lab interactive"><div class="labHead"><span class="sample">历史候选截断 · 题 7086</span><label>保留 <select id="limit" aria-label="候选上限"><option>3</option><option>5</option><option selected>6</option><option>8</option><option>10</option></select> 条</label></div><div class="labBody"><small>RRF 前十名　蓝色为保留范围，框线标出唯一标注</small><div class="scale" id="scale" aria-hidden="true"></div><div id="cutNote" aria-live="polite"></div></div></div>
+<figure><div class="stack" role="img" aria-label="300道题中，31题改善、229题相同、40题退化"><i style="width:10.3333%"></i><i style="width:76.3334%"></i><i style="width:13.3333%"></i></div><div class="legend"><b class="green">31 题改善</b><span>229 题相同</span><b class="red">40 题退化</b></div><figcaption>BGE → RRF，按 300 题的 Recall@5 成对比较。相同只指该指标，候选内容与顺序仍可能不同。</figcaption></figure>
+<p><strong>反例也要保留。</strong>前 6 含至少一条标注的有 287 题，前 10 有 288 题，新增恰好只有 7086。让一题进入候选，不等于已经答对，更不能据此给所有问题增加预算。</p>
+<p class="meta">旧输出重算与源码推断，未重新运行线上模型。<a href="reviews/2026-12-12-paired.md">核对原始口径及指纹</a></p>
+</section>
+<section id="agent" data-title="Agent 的职责">
+<div class="kicker">04 / Agent 的职责</div>
+<h2>先问还缺什么证据，再决定下一步</h2>
+<p>“简单直接答，复杂走 Agent”是路由方案，解决的是成本分配。我们关心的是执行到一半，环境返回了意外信息，系统能否改用另一种查证手段，或者有依据地停下来。长问题如果一张表能回答，就不必多轮；短问题遇到两份冲突制度，可能需要研究。</p>
+<div class="lab interactive"><div class="labHead"><span class="sample">同一句话：每月补贴是多少？</span><select id="evidence" aria-label="证据情形"><option value="0">依据充分</option><option value="1">金额在邻段</option><option value="2">两份制度冲突</option><option value="3">表格未被提取</option><option value="4">检索服务超时</option></select></div><div class="labBody" id="action" aria-live="polite"></div></div>
+<div class="printOnly"><table class=""><thead><tr><th scope="col">观察</th><th scope="col">动作</th><th scope="col">原因</th></tr></thead><tbody>
+<tr><td>依据充分</td><td>直接回答并结束</td><td>本期制度明确写明每月 100 元。给出原文、适用范围与版本，不为增加调用次数继续搜索。</td></tr>
+<tr><td>金额在邻段</td><td>获取同版相邻片段</td><td>已检出的片段只有条目标题，先核对邻段和单位。若补全就停，不必全库改写。</td></tr>
+<tr><td>两份制度冲突</td><td>查生效范围，必要时澄清</td><td>读取日期、部门、地区和替代条款。无法裁决时并列两种说法，只问会改变结论的条件。</td></tr>
+<tr><td>表格未被提取</td><td>停止重复检索，指出缺口</td><td>索引中缺失金额，返回缺失位置与可行的补材方式。不能用行业惯例猜本公司的金额。</td></tr>
+<tr><td>检索服务超时</td><td>明确失败，允许恢复</td><td>返回已取得且仍有权限的材料，报告失败步骤；不能把超时描述为资料中没有答案。</td></tr></tbody></table></div>
+<figure class="flow"><div class="flowStart">用户目标、授权材料与预算</div><div class="flowBig">核对当前证据：哪条结论还缺什么？</div>
+<div class="fork"><div><b>证据充分</b>给结论和对应原文<br>结束本次运行</div><div><b>缺口可以核实</b>先用确定规则；路径不明时<br>由 Agent 选择区分性检查</div><div><b>当前无法继续</b>缺条件就澄清；缺材料列未知<br>失败、撤权或超预算就停</div></div>
+<div class="flowReturn">只有取得新观察，才回到证据核对；重复且无进展时停止。</div>
+<figcaption>目标机制示意。查询、补邻段、查生效版本都是允许的只读动作；问答、研究和诊断共用一套运行记录。澄清不会自动触发生成。</figcaption></figure>
+<h3>三种用途，一套执行机制</h3><table class=""><thead><tr><th scope="col">用途</th><th scope="col">任务与产物</th><th scope="col">何时不使用自主选择</th></tr></thead><tbody>
+<tr class="chosen"><td>证据研究</td><td>面向提问者。拆分需核对的主张，补证、澄清、对比版本，返回逐项依据和缺口。</td><td>单次检索或固定流程已足够。</td></tr>
+<tr><td>错答诊断</td><td>面向维护者。提出候选解释，选择能排除一种解释的最小检查，输出可反驳的调查单。</td><td>排名、过滤和引用映射可直接计算；快照不足则标未知。</td></tr>
+<tr><td>变更影响</td><td>新制度发布前，由引用关系圈定待复核答案，补充潜在受影响案例，输出退化清单。</td><td>引用依赖可确定的部分不交给模型；没有稳定回归集不启用。</td></tr></tbody></table>
+<p><span class="tag proposal">待验证</span>优先证据研究，其次验证诊断，最后研究变更影响。后两项不是新建两个常驻服务。模型可以建议实验，不能自行写入索引、发布策略或扩大访问范围。每步记录目标、动作、可观察依据、结果、成本和停止理由，不展示隐藏思维链。</p>
+<h3>一项特别适合本项目的研究任务</h3><p>把项目评测报告、修订记录和当前实现作为授权材料，问：“为什么无答案识别率有 19.1%、58.9% 和 70.6% 三种说法？哪个已经上线？”先比实验的候选范围和误拒预算，再核查服务实际调用。若资料只有报告而无生产证据，就停在“尚不能确定是否接入”，不能把计划写成事实。</p>
+<p>对维护者则换一个目标：“为什么开启重排后，这条资料仍然没有出现？”先区别没有进入候选、模型未成功执行和生成时没有引用。能由记录确定的直接算；只有多个解释都成立时，才选择下一次对照。调查单要列出观察、反例、代价、可验证建议和仍然未知的部分。</p>
+<h3>如何证明没有多此一举</h3><p>拟建 60 题，分单篇、多篇、多跳、冲突、证据不足、需澄清六类，各 10 题。按资料家族留出，比较直接 RAG、固定多步与自适应方案。测任务成功、有效支持、错误补充、误拒、耗时、开销与失败数。诊断另比人工、规则、模型的首次定位、误报、正确保留未知与定位耗时。</p><p class="meta"><a href="AGENT-RESEARCH.md">完整研究设计与否决条件</a></p>
+</section>
+<section id="answers" data-title="答案与来源">
+<div class="kicker">05 / 答案与来源</div>
+<h2>看见引用，还要知道它能证明什么</h2>
+<p>问“公司网络补贴是多少，企业通常怎么制定？”时，智能回答先依据示例《远程办公政策》说明每月 100 元，附上对应条款。一般做法如定额或实报实销只能放在“模型通用知识补充”中。若追问兼职是否适用而资料未说明，直接指出未知。</p>
+<table class=""><thead><tr><th scope="col">情形</th><th scope="col">默认智能回答</th><th scope="col">严格知识库</th></tr></thead><tbody>
+<tr><td>充分 / 部分充分</td><td>明确标注有据部分，补充说明与文档分开。</td><td>只陈述有依据的部分，并点出缺口。</td></tr>
+<tr><td>无命中 / 未选资料</td><td>分别说明“本次没找到”和“本次未检索”；通用知识不能伪造引用。</td><td>提示补资料或选范围；显式空列表不是所有文档。</td></tr>
+<tr><td>版本冲突</td><td>并列生效时间、对象和出处；需要时向用户澄清。</td><td>没有替代条款或适用依据就不裁决。</td></tr>
+<tr><td>故障或撤权</td><td>中止受影响步骤，给出可恢复的失败反馈。</td><td>不能把异常或失去权限计成正确拒答。</td></tr></tbody></table>
+<h3>五个阶段，不能共用一个“命中”</h3><ol><li><strong>被召回：</strong>记录原始检索词、向量和关键词各自名次及分数口径。</li><li><strong>进入候选：</strong>保留融合排名、截断条件和被排除的原因。</li><li><strong>进入上下文：</strong>保存真正送给模型的版本、切片、裁剪位置与顺序。</li><li><strong>被引用：</strong>由消息内的标记回指稳定证据 ID，不用本轮名次替代历史来源。</li><li><strong>支持结论：</strong>核对数字、时间、否定词和适用对象。未校验、冲突、证据不足、校验失败必须分开。</li></ol>
+<p class="note"><b>典型反例</b>　“每周最多允许远程 3 天”和“每周至少远程 3 天”高度相关，含义却不同。重排分数不能直接充当支持证明。</p>
+</section>
+<section id="pages" data-title="八区与双视图">
+<div class="kicker">06 / 八区与双视图</div>
+<h2>普通使用者不必看日志，分析者不必猜原因</h2>
+<p>日常使用聚焦会话、资料与出处。专业视图保留三栏问答区：会话和资料、回答、执行分析。切换视图仍停在同一句话、同一运行，不重新生成、不提权。研究任务可以离开并回来，普通人也能查看证据和质疑答案。</p>
+<table class=""><thead><tr><th scope="col">功能区</th><th scope="col">要完成的工作</th><th scope="col">完成后能从哪里继续</th></tr></thead><tbody>
+<tr><td>工作台</td><td>最近资料、问答、研究、失败任务与质量摘要</td><td>按原 ID 回到任务；失权项不露预览。</td></tr>
+<tr><td>知识库管理</td><td>建库、成员、批量上传、解析预览、版本、检索测试</td><td>失败保留旧版，核查来源后再发布。</td></tr>
+<tr><td>智能问答</td><td>选库与文档、历史追问、来源策略、原文、反馈</td><td>从原文返回原句；需要补证时转研究。</td></tr>
+<tr><td>深度研究</td><td>明确目标与条件，查阅子问题、证据冲突、进度和结果</td><td>可取消、回查；导出需重新核验范围。</td></tr>
+<tr><td>运行追踪</td><td>检查实际路径、候选淘汰、时间线、工具与引用</td><td>从 trace 找到首个偏差，不重跑收费调用。</td></tr>
+<tr><td>评测实验室</td><td>数据集、失败案例、检索与生成、Agent 对照、回归</td><td>均值下钻到退化题，保留驳回记录。</td></tr>
+<tr><td>个人中心</td><td>登录状态、偏好和个人用量</td><td>切账号不带入上一人的会话和材料。</td></tr>
+<tr><td>系统管理</td><td>账号、服务配置、运行状态、操作审计</td><td>管理权限不默认读取私人正文。</td></tr></tbody></table>
+<h3>用户反馈不是正确答案</h3><p>对某句话提出质疑 → 选择漏召、错引、遗漏或无依据 → 授权分享必要片段 → 维护者核实预期和依据 → 进入版本化案例集 → 固定其余变量对照 → 查看改善、退化与失败 → 人工决定是否采用。不能用点赞替代证据标注。</p>
+</section>
+<section id="access" data-title="账号与权限">
+<div class="kicker">07 / 账号与权限</div>
+<h2>选择权限 B：系统角色与知识库角色分开</h2>
+<p>登录、查看哪个界面、回答用什么来源、是否有权读取资料，分别判断。全局只有普通用户和系统管理员，库内分所有者、编辑者和阅读者。以下是目标权限，尚未实施。</p>
+<table class=""><thead><tr><th scope="col">操作</th><th scope="col">所有者</th><th scope="col">编辑者</th><th scope="col">阅读者</th></tr></thead><tbody>
+<tr><td>阅读、问答、研究</td><td>允许</td><td>允许</td><td>允许</td></tr>
+<tr><td>维护文档、查看库实验</td><td>允许</td><td>允许</td><td>不允许</td></tr>
+<tr><td>修改库策略</td><td>允许</td><td>允许</td><td>不允许</td></tr>
+<tr><td>管理成员、删库</td><td>允许</td><td>不允许</td><td>不允许</td></tr></tbody></table>
+<p>个人会话与轨迹单独授权。服务器先求“授权资料 ∩ 已发布版本 ∩ 用户选择”，再供向量、BM25、邻块、缓存与工具共同使用。未指定范围与明确不选文档不同。当前前端文件开关仅改本地状态，不能算作执行过的过滤。</p><p>人员撤权后重开历史，重新检查消息、证据、预览、实验和导出；原文无权看就不展示，原件已清理则明确不可回放。不能用新版文本替换旧证据。管理员可维护账号和服务，不因此成为所有库的阅读者。</p>
+</section>
+<section id="architecture" data-title="工程架构">
+<div class="kicker">08 / 工程架构</div>
+<h2>一个人能讲清楚的模块化单体</h2>
+<p><strong>一条阅读路径：</strong>从 Vue 提问入口进入 FastAPI，经应用服务选择授权范围，再交给 RAG 核心。核心不依赖 Web。以消息、版本和运行 ID 对账，不让界面从日志推测成功。</p>
+<table class=""><thead><tr><th scope="col">层次</th><th scope="col">职责</th><th scope="col">约束</th></tr></thead><tbody>
+<tr><td>Vue 3 / TS</td><td>会话、知识库、任务、实验与双视图</td><td>接口传状态，前端不重算可答性。</td></tr>
+<tr><td>FastAPI / SSE</td><td>授权、契约、传输和终态</td><td>连接关闭不等于成功；分包不改变引用。</td></tr>
+<tr><td>应用服务</td><td>事务、范围、发布、执行和回查</td><td>先创建运行，节点短事务，不跨模型调用持有事务。</td></tr>
+<tr><td>rag/</td><td>解析、切片、检索、决策、引用、评测</td><td>只在 scoring 定义分数口径；选证函数与真实评测共用。</td></tr>
+<tr><td>关系库与文件</td><td>PostgreSQL 为交付主库，SQLite 开发兼容；原件独立管理</td><td>新版本校验通过才切换，旧版历史另行保留。</td></tr>
+<tr><td>Chroma / BM25</td><td>可重建的检索数据</td><td>模型指纹隔离，禁止截断后才过滤未授权或旧版本。</td></tr>
+<tr><td>Redis / 队列</td><td>短期状态、限流与取消；单副本摄入</td><td>Redis 不作权威库；重启失败可查，不能假设自动续跑。</td></tr></tbody></table>
+<h3>优先增加数据关系，不优先增加服务</h3><p>账号及登录会话与聊天会话分开。库成员连接用户与知识库，文档绑定稳定身份和版本。运行关联步骤、工具、证据、引用与反馈。评测数据集、案例、评测运行和对照结果独立记录；关键管理操作可审计。沿用既有 11 表中可用部分，随功能增加迁移。</p><p>保留手写有界状态机与单机 Compose。首次考虑多副本前，先证明共享文件、任务持久化及负载需求。除非能回答“什么行为因此更好、如何回退”，暂缓微服务、多智能体集群和更换向量库。</p>
+</section>
+<section id="results" data-title="历史评测">
+<div class="kicker">09 / 历史评测</div>
+<h2>已经能证明的，和还需要证明的</h2>
+<p>基线提交 <code>42bdd0a</code>，2026 年 10 月 13 日。M0 完成中文编码及分数基础，M1 留下历史比较，M2 搭建持久化与摄入，旧 M3 A1 是离线可答性研究。上轮 365 项测试通过，仍存在实际文档、启动和流式问题。</p>
+<table class="metrics"><thead><tr><th scope="col">检索方案</th><th scope="col">Recall@5</th><th scope="col">MRR@10</th><th scope="col">nDCG@10</th><th scope="col">P50 ms</th></tr></thead><tbody>
+<tr><td>MiniLM</td><td>0.023</td><td>0.058</td><td>0.029</td><td>16.5</td></tr>
+<tr class="chosen"><td>BGE 中文</td><td>0.707</td><td>0.907</td><td>0.854</td><td>15.1</td></tr>
+<tr><td>BM25</td><td>0.586</td><td>0.841</td><td>0.721</td><td>42.5</td></tr>
+<tr><td>RRF</td><td>0.708</td><td>0.902</td><td>0.837</td><td>52.1</td></tr>
+<tr><td>RRF + 重排</td><td>0.747</td><td>0.947</td><td>0.900</td><td>9841.7</td></tr></tbody></table>
+<p class="meta">历史 T2Ranking 子集，300 问、13,536 段，离线完整候选并集重排中位约 34 条。不能把结果外推为真实上传、在线 6 候选或 Agent 的成绩。</p><h3>三道最值得保留的面试追问</h3>
+<details open><summary>为什么识别率有 19.1%、58.9%、70.6% 三个值？</summary>旧实验粗网格步长 0.05 得到 19.1%。细网格单阈值交叉验证为 58.9%，误拒 10.0%。取前 20 的相对背景差为 70.6%，误拒 10.7%；可见范围只剩 3 条时识别率降至 12.0%。这是合成删证据探针，不是生产准确率。</details>
+<details><summary>为什么 0.916 不是答案正确率？</summary>50 个历史回答只有 44 个获得忠实度分数，其中 10 个判决不完整。471 个断言只有 458 个判决；原答案没有句内引用。要重新生成引用、标注和抽检，不能沿用作引用准确率。</details>
+<details><summary>怎样证明修改能真正生效？</summary>先核对真实依赖签名、查询、模型指纹、候选数、变换规则和过滤顺序。锁定数据做配对实验，报告失败、分母、退化题与成本。直接 RAG 有同等质量时不默认使用高成本循环。</details>
+</section>
+<section id="sequence" data-title="开发与验收">
+<div class="kicker">10 / 开发与验收</div>
+<h2>每次只交付一个可独立核验的行为</h2>
+<p>下列 28 个单元描述依赖，不是 28 天。前 26 个对应完整本地目标，后 2 个是远期产品化。日历由所有者安排。课程可以冻结较早的稳定版本，但不能宣称跳过的能力已完成。</p>
+<table class="steps"><thead><tr><th scope="col">周期</th><th scope="col">里程碑</th><th scope="col">顺序与验收出口</th></tr></thead><tbody>
+<tr class="chosen"><td>01–05</td><td>M2.5 可信基础</td><td>清点恢复、原文保真、迁移与身份、统一发布、流式终态。失败仍能读旧版。</td></tr>
+<tr><td>06–08</td><td>M3A 账号与库</td><td>登录会话、库授权、版本和任务。两账号隔离、授权、撤销可复验。</td></tr>
+<tr><td>09–11</td><td>M3B 可信问答</td><td>先建运行、来源与引用、重启回查。接口、页面、数据库一致。</td></tr>
+<tr><td>12–14</td><td>M3C 证据质量</td><td>候选与依赖核对、预算和消融、影子判断。不直接上线 A1 规则。</td></tr>
+<tr><td>15–17</td><td>M4A 证据研究</td><td>对照任务、只读工具、按缺口行动。相同问题换证据时能够停、查或澄清。</td></tr>
+<tr><td>18–19</td><td>M4B 引用验证</td><td>新建句证对和反例。支持率、覆盖率与判分失败分开。</td></tr>
+<tr><td>20–21</td><td>M5A 工作区</td><td>整合八区与三栏追踪，普通用户原句回查、开发者定位。</td></tr>
+<tr><td>22–24</td><td>M5B 实验室</td><td>反馈审核、版本差异、受控诊断。没有优势不启用自主诊断。</td></tr>
+<tr><td>25–26</td><td>M6 本地交付</td><td>空库、安装、迁移、恢复和版本冻结；截图、报告、答辩同源。</td></tr>
+<tr><td>27–28</td><td>M7 公网试用</td><td>独立样例、配额和成本边界，验证真实复用。另获部署和付费授权。</td></tr></tbody></table>
+<h3>每一部分都要先详规，最后深度 Review</h3><ol><li>查版本、代码、历史与调用方，复现第一个违约点；列清目标、非目标和证据不足。</li><li>明确影响选择的偏好，比较三种实质不同的方案、成本、反例与退出条件；已确认的选择不重复决策。</li><li>先写当期详规：身份、数据、接口、失败恢复、验证样例、周期和回退。设计与实施授权分开。</li><li>先用能失败的例子，再小步贯通界面、接口、存储和回查。边界改变就回到规划。</li><li>对完整改动做深审：正确性、权限、并发、重启、依赖、体验、成本与接手难度。带行号和复现，修后用同例复验。</li><li>记录已测、未测、失败、退化与恢复状态，更新当前队列及交接。阻断未解决不进入下一部分。</li></ol>
+<p class="note"><b>本版停点</b>　M2.5-01 资料清点与恢复基线只写了详规。尚未开始业务改造，没有触碰现有数据库。<a href="plans/M2.5-01-baseline.md">查看准备单元</a></p>
+</section>
+<section id="course" data-title="课程与长期发展">
+<div class="kicker">11 / 课程与长期发展</div>
+<h2>课设验证一版产品，面试解释一次取舍</h2>
+<p>2026 年 12 月，上海海事大学《企业专业实务》，个人独立完成，本地访问，无指定技术栈。主问题是如何管理资料、检索中文知识、跨文档研究、溯源核验、持续评测及控制访问。报告按学校的七章结构写，不能把未交付功能写进成果。</p>
+<table class=""><thead><tr><th scope="col">场合</th><th scope="col">优先展示</th><th scope="col">还要补上的证据</th></tr></thead><tbody>
+<tr><td>课程报告</td><td>个人分工 → 背景与六个问题 → 工作方案 → 已实现的关键技术 → 条件与进度 → 功能展示 → 第三方说明与文献。</td><td>真实身份、讲座笔记、实测环境与截图、版本、第三方成本。</td></tr>
+<tr><td>本地答辩</td><td>上传与预览、直接问答、缺口、跨文档研究、证据去向、错题复测、另一账号验证权限。</td><td>逐步按已验收能力取舍。联网模型不等于完全离线，历史回放需明示。</td></tr>
+<tr><td>求职面试</td><td>从一个失效案例开始，解释为什么选中文编码器、为何不默认全量重排、为什么 Agent 可能没有收益。</td><td>只引用真实分母、工作量与已验证效果，不包装未上线模块。</td></tr>
+<tr><td>长期运行</td><td>保留 DeepBlue Brain 与 deepblue-brain.cn 的品牌。上线前独立核对域名与服务器、备份和隐私边界。</td><td>恢复域名不是课程前提；确认成本、限额和授权后再开放。</td></tr></tbody></table>
+<p><strong>可据历史材料表述：</strong>在 300 条中文查询和 13,536 段语料的离线子集上比较五种检索策略，替换为中文 BGE 后 Recall@5 从 0.023 提升到 0.707；继续分析融合排序的逐题退化与重排预算。尚不能写成线上业务增长或 Agent 效果。</p>
+</section>
+<section id="index" data-title="资料与约定">
+<div class="kicker">12 / 资料与约定</div>
+<h2>需要继续工作时，从这里回到原始记录</h2>
+<h3>九条工作原则</h3><ol><li>从用户能观察到的正确行为出发，列出必须一直成立的条件。先复现、定位第一个违反条件的环节，再在授权范围内修根因，并用失败前后同一个例子验证。不能复现时说明证据和缺口。</li><li>先问清会改变方案的目标、偏好、约束、时间和交付范围。对齐后给出三版有实质区别的方案，说明各自收益、成本、代价、验证和退出条件，并给推荐理由。偏好未定时只做不依赖选择的调查，不擅自实施有争议的变更。</li><li>不默认问题定义正确。区分症状、原因、手段和真正目标，直接指出更值得解决的问题，以及什么证据会改变这个判断。</li><li>推演二阶、三阶影响：沿上下游追到其他模块、用户行为、已有数据、评测可比性、复杂度、维护和回滚成本。尤其检查失败、并发、重启和旧版本兼容。</li><li>借鉴其他领域解决同类约束的办法。明确可迁移的机制和不成立的前提，不为类比引入新依赖。</li><li>为首选方案提出最有力的反对理由，主动寻找反例、边界和推翻它的证据。验证后再决定，保留负结果与不确定性。</li><li>结合 Git 历史、可见 PR、ADR 与当前调用方区分有意设计、遗留实现和失效补丁。没有 PR 或无法访问时明确说明。删改前核实外部使用、替代路径、回归证明和恢复办法。</li><li>按优秀新接手者的视角检查命名、职责、抽象和所需上下文。优先减少理解一条业务路径所需的隐含知识，给出更简单的阅读和修改路径。</li><li>复盘先确认时间窗口。用主线提交、修复、返工、撤回与重复修改追溯共同根因；不要把提交次数当作事故数。把可预防项转化为项目规则、能验证失败的自动化或可复用技能，并记录如何判断它们生效。</li></ol>
+<h3>本地文件</h3><p class="links"><a href="PRODUCT.md">产品与架构</a><a href="AGENT-RESEARCH.md">Agent 研究设计</a><a href="ROADMAP.md">新版总计划</a><a href="ROADMAP-v1-archive.md">历史路线</a><a href="plans/PROTOCOL.md">开发协议</a><a href="../STATUS.md">当前状态</a><a href="handoffs/LATEST.md">交接</a><a href="eval/report.md">M1 评测</a><a href="eval/answerability.md">A1 可答性</a><a href="reviews/2026-12-12.md">完整审查</a><a href="course/DeepBlue-Brain-企业专业实务-初稿.docx">课程 Word 初稿</a></p>
+<h3>方法与对照</h3><p class="links"><a href="https://www.anthropic.com/engineering/building-effective-agents">Building effective agents</a><a href="https://aclanthology.org/2024.naacl-long.389/">Adaptive-RAG</a><a href="https://arxiv.org/abs/2408.08067">RAGChecker</a><a href="https://docs.langchain.com/langsmith/polly">LangSmith Polly</a><a href="https://langfuse.com/docs/evaluation/experiments/overview">Langfuse Experiments</a></p><p class="meta">手册正文、交互案例和打印均无需联网。项目文件使用相对路径，需与仓库一同保留。外部资料仅在点击后联网。页面记录当日决策，实际进度查 STATUS、Git 和复验记录。</p>
+</section>
+<footer class="end">DeepBlue Brain　/　产品与工程手册　·　2026.12.12　　<a href="#top">返回开头</a></footer></main></div>
+<script>
+const $=s=>document.querySelector(s), chapters=Array.from(document.querySelectorAll('main section'));
+const toc=$('.toc'),mobile=$('#mobile'),filter=$('#filter');
+const links=chapters.map((s,i)=>{const n=String(i+1).padStart(2,'0'),a=document.createElement('a');a.href='#'+s.id;a.innerHTML='<span class="num">'+n+'</span>'+s.dataset.title;toc.append(a);mobile.add(new Option(n+' / '+s.dataset.title,s.id));return a});
+mobile.onchange=()=>{location.hash=mobile.value};
+function nav(){let idx=0;chapters.forEach((s,i)=>{if(s.getBoundingClientRect().top<135)idx=i});const max=document.documentElement.scrollHeight-innerHeight;if(scrollY>=max-3)idx=chapters.length-1;links.forEach((a,i)=>i===idx?a.setAttribute('aria-current','location'):a.removeAttribute('aria-current'));mobile.selectedIndex=idx;$('.progress').style.width=(100*scrollY/Math.max(max,1))+'%'}
+window.addEventListener('scroll',nav,{passive:true});window.addEventListener('resize',nav);window.addEventListener('load',nav);
+filter.oninput=()=>{const term=filter.value.toLowerCase().trim();let count=0;links.forEach((a,i)=>{const hit=chapters[i].textContent.toLowerCase().includes(term);a.style.display=hit?'':'none';if(hit)count++});$('#match').textContent=term?'匹配 '+count+' 章':'内容索引'};
+filter.onkeydown=e=>{if(e.key==='Enter'){const a=links.find(a=>a.style.display!=='none');if(a){a.click();a.focus()}}};
+const counts={3:283,5:287,6:287,8:288,10:288};
+function cut(){const k=Number($('#limit').value);$('#scale').innerHTML=Array.from({length:10},(_,j)=>'<b class="'+(j<k?'in ':'')+(j===7?'target':'')+'">'+(j+1)+'</b>').join('');$('#cutNote').innerHTML='<div class="decision">'+(k<8?'第 8 名被截掉，重排看不到它。':'第 8 名可参与重排，最后名次仍待实测。')+'</div><p>前 '+k+' 个候选中至少含一条标注：'+counts[k]+' / 300 题。这里只截取历史排名，不重跑模型。</p>'}
+$('#limit').onchange=cut;cut();const samples=["依据充分|直接回答并结束|本期制度明确写明每月 100 元。给出原文、适用范围与版本，不为增加调用次数继续搜索。","金额在邻段|获取同版相邻片段|已检出的片段只有条目标题，先核对邻段和单位。若补全就停，不必全库改写。","两份制度冲突|查生效范围，必要时澄清|读取日期、部门、地区和替代条款。无法裁决时并列两种说法，只问会改变结论的条件。","表格未被提取|停止重复检索，指出缺口|索引中缺失金额，返回缺失位置与可行的补材方式。不能用行业惯例猜本公司的金额。","检索服务超时|明确失败，允许恢复|返回已取得且仍有权限的材料，报告失败步骤；不能把超时描述为资料中没有答案。"];
+function example(){const [,title,why]=samples[Number($('#evidence').value)].split('|');$('#action').innerHTML='<span class="tag proposal">设计示例</span><strong>'+title+'</strong><p>'+why+'</p>'}
+$('#evidence').onchange=example;example();nav();let folded=[];window.addEventListener('beforeprint',()=>{folded=[...document.querySelectorAll('details:not([open])')];folded.forEach(x=>x.open=true)});window.addEventListener('afterprint',()=>{folded.forEach(x=>x.open=false)});
+</script></body></html>
