@@ -1,382 +1,277 @@
-"""
-文档上传 API
+"""文档上传：同步与 SSE 消费同一条发布事件流，异步请求只负责交接。"""
 
-两种上传模式：
-- 同步：POST /documents/upload — 等摄入完成再返回，适合小文件
-- 流式：POST /documents/upload/stream — SSE 进度流，适合前端实时反馈
-- 异步：POST /documents/upload/async — 立即返回 task_id，后台处理（T6 新增）
-  配合 GET /documents/tasks/{task_id} 查询状态
-"""
-
-from fastapi import APIRouter, UploadFile, File, HTTPException, status
-from fastapi.responses import JSONResponse, StreamingResponse
-from typing import List
 import asyncio
-import logging
-
-import uuid
-from pathlib import Path
 import json
+import logging
+import uuid
+from contextlib import aclosing, suppress
+from dataclasses import dataclass
+from pathlib import Path
 
-# 文件大小限制：10MB（防止恶意大文件导致 OOM）
-MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+from anyio import CancelScope
+from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import select
 
-from config import SUPPORTED_FILE_TYPES
 from backend.adapters import StreamingIngestionAdapter
-from backend.services.document_service import (
-    get_ingestion_async,
-    get_document_service,
-)
+from backend.cache import redis_client
+from backend.db.models import DocumentVersion, IngestTask
+from backend.db.session import session_scope
+from backend.repositories import IngestTaskRepository
+from backend.services import ingest_service
+from backend.services.document_service import get_ingestion_async
 from backend.services.temp_files import remove_temp_file, write_temp_file
+from config import SUPPORTED_FILE_TYPES
 
-# 用标准库 logging：协议层不 import rag（见 tests/test_architecture.py）
 logger = logging.getLogger(__name__)
 router = APIRouter()
+MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 SUPPORTED_UPLOAD_TYPES = {ext.lower() for ext in SUPPORTED_FILE_TYPES}
 
 
-async def invalidate_retrieval_caches() -> None:
-    """文档变更后刷新检索侧缓存。
+def _validate_target(files, document_id, expected_version):
+    if document_id is None and expected_version is None:
+        return
+    if len(files) != 1 or not (document_id or "").strip() or not (expected_version or "").strip():
+        raise HTTPException(400, "替换仅支持单个文件，须同时提供 document_id 和 expected_version")
 
-    收敛到 service 一处，两个上传端点共用 —— 此前两处各写了一份
-    `get_chat_service().retriever.invalidate_bm25_cache()`，
-    从协议层穿三层去拿另一个 service 的内部对象的内部方法。
-    """
-    await get_document_service().invalidate_retrieval_caches()
+
+@dataclass
+class _StagedFile:
+    filename: str
+    size: int = 0
+    path: str | None = None
+    error: str | None = None
+    skipped: bool = False
+
+    async def cleanup(self):
+        if self.path is None:
+            return
+        # Starlette 断流会取消整个发送作用域；清理仍需等到磁盘操作完成。
+        with CancelScope(shield=True):
+            try:
+                await asyncio.to_thread(remove_temp_file, self.path)
+                self.path = None
+            except OSError as exc:
+                logger.warning("上传暂存文件清理失败: %s", type(exc).__name__)
+
+
+async def _stage(file: UploadFile) -> _StagedFile:
+    item = _StagedFile(file.filename or "")
+    ext = Path(item.filename).suffix.lower()
+    if ext not in SUPPORTED_UPLOAD_TYPES:
+        item.skipped = True
+        item.error = f"不支持的文件格式：{ext}"
+        return item
+
+    try:
+        content = await file.read(MAX_FILE_SIZE_BYTES + 1)
+        item.size = len(content)
+        if item.size > MAX_FILE_SIZE_BYTES:
+            item.size = file.size or item.size
+            item.error = "文件过大，上限 10MB"
+            return item
+
+        # 取消等待不会中止写盘线程。保留任务，取回迟到的路径再传播取消。
+        writer = asyncio.create_task(asyncio.to_thread(write_temp_file, content, ext))
+        try:
+            item.path = await asyncio.shield(writer)
+        except asyncio.CancelledError:
+            with CancelScope(shield=True), suppress(Exception):
+                item.path = await writer
+                await item.cleanup()
+            raise
+    except Exception as exc:
+        logger.warning("上传暂存失败: %s", type(exc).__name__)
+        item.error = "文件读取或暂存失败"
+    return item
+
+
+def _error(filename, stage, message):
+    return {"type": "error", "data": {"filename": filename, "stage": stage, "message": message}}
+
+
+async def _publish(item: _StagedFile, document_id, expected_version):
+    """逐文件只认第一个终态。进度或 EOF 都不是发布成功的凭据。"""
+    if item.skipped:
+        yield {"type": "file_skipped", "data": {"filename": item.filename, "reason": item.error}}
+        return
+    if item.error:
+        yield _error(item.filename, "file_read", item.error)
+        return
+
+    try:
+        adapter = StreamingIngestionAdapter(await get_ingestion_async())
+        stream = adapter.ingest_file_stream(
+            item.path, item.filename, category="uploaded",
+            document_id=document_id, expected_version=expected_version,
+        )
+        async with aclosing(stream):
+            async for event in stream:
+                kind = event["type"]
+                data = event["data"]
+                if kind == "error":
+                    data.setdefault("filename", item.filename)
+                    data.setdefault("stage", "ingestion")
+                    data.setdefault("message", "文档处理失败")
+                elif kind == "upload_complete":
+                    if (not data.get("document_id") or not data.get("version_id")
+                            or data.get("chunk_count", 0) <= 0 or data.get("success") is False):
+                        yield _error(item.filename, "ingestion", "发布回执不完整，请核对文档版本")
+                        return
+                yield event
+                if kind in ("upload_complete", "error"):
+                    return
+    except Exception as exc:
+        logger.warning("上传发布异常: %s", type(exc).__name__)
+        yield _error(item.filename, "ingestion", "文档处理失败，请核对后重试")
+        return
+    yield _error(item.filename, "ingestion", "未收到发布终态，请核对文档版本")
 
 
 @router.post("/documents/upload", summary="上传文档（同步版本）")
-async def upload_documents(files: List[UploadFile] = File(...)):
-    """
-    上传文档并摄入到向量数据库
-
-    支持的文件格式：.md, .txt
-
-    返回：
-    - success: bool - 是否成功
-    - files_processed: int - 处理的文件数
-    - total_chunks: int - 生成的总块数
-    - files: List[Dict] - 每个文件的详情
-    """
-    logger.info(f"收到上传请求：{len(files)} 个文件")
-
-    ingestion = await get_ingestion_async()
-
+async def upload_documents(
+    files: list[UploadFile] = File(...),
+    document_id: str | None = None,
+    expected_version: str | None = None,
+):
+    _validate_target(files, document_id, expected_version)
     results = []
-    total_chunks = 0
-    success_count = 0
-
     for file in files:
-        file_result = {
-            "filename": file.filename,
-            "size": 0,
-            "chunks": 0,
-            "success": False,
-            "error": None
-        }
-
+        item = await _stage(file)
+        result = {"filename": item.filename, "size": item.size, "chunks": 0,
+                  "success": False, "error": item.error}
         try:
-            # 检查文件类型
-            file_ext = Path(file.filename).suffix.lower()
-            if file_ext not in SUPPORTED_UPLOAD_TYPES:
-                file_result["error"] = f"不支持的文件格式：{file_ext}"
-                logger.warning(f"跳过不支持的文件：{file.filename}")
-                results.append(file_result)
-                continue
+            async for event in _publish(item, document_id, expected_version):
+                data = event["data"]
+                if event["type"] == "upload_complete":
+                    result.update(success=True, chunks=data["chunk_count"],
+                                  document_id=data["document_id"], version_id=data["version_id"])
+                elif event["type"] == "error":
+                    result["error"] = data["message"]
+        finally:
+            await item.cleanup()
+        results.append(result)
 
-            # 读取文件内容（先检查大小）
-            content = await file.read()
-            file_result["size"] = len(content)
-
-            if len(content) > MAX_FILE_SIZE_BYTES:
-                file_result["error"] = f"文件过大（{len(content) // 1024}KB），上限 10MB"
-                logger.warning(f"拒绝过大文件：{file.filename} ({len(content)} bytes)")
-                results.append(file_result)
-                continue
-
-            # 写临时文件是阻塞磁盘 I/O，扔进线程池
-            temp_path = await asyncio.to_thread(write_temp_file, content, file_ext)
-
-            logger.info(f"开始摄入文件：{file.filename} ({len(content)} bytes)")
-
-            # 摄入文件
-            try:
-                # 提取类别（从文件名或默认）
-                category = "uploaded"
-
-                # **必须 to_thread。** ingest_file 一口气做完解析、分块、
-                # embedding、写向量库，全是同步调用。直接在 async def 里跑
-                # 会把事件循环占满整个摄入时长 —— 10MB 文件期间所有请求
-                # （包括 /health）都在等，而健康检查超时会让容器被重启。
-                chunk_count = await asyncio.to_thread(
-                    ingestion.ingest_file,
-                    temp_path,
-                    category=category,
-                    original_filename=file.filename,
-                )
-
-                file_result["chunks"] = chunk_count
-                file_result["success"] = True
-
-                total_chunks += chunk_count
-                success_count += 1
-
-                logger.info(f"✓ 文件摄入成功：{file.filename} ({chunk_count} chunks)")
-
-            finally:
-                await asyncio.to_thread(remove_temp_file, temp_path)
-
-        except Exception as e:
-            file_result["error"] = str(e)
-            logger.error(f"✗ 文件摄入失败：{file.filename} - {e}", exc_info=True)
-
-        results.append(file_result)
-
-    # 返回结果
-    response = {
-        "success": success_count > 0,
-        "files_processed": success_count,
-        "files_failed": len(files) - success_count,
+    processed = sum(row["success"] for row in results)
+    return JSONResponse({
+        "success": processed > 0,
+        "files_processed": processed,
+        "files_failed": len(files) - processed,
         "total_files": len(files),
-        "total_chunks": total_chunks,
-        "files": results
-    }
+        "total_chunks": sum(row["chunks"] for row in results),
+        "files": results,
+    })
 
-    logger.info(
-        f"上传完成：{success_count}/{len(files)} 文件成功，"
-        f"生成 {total_chunks} 个 chunks"
-    )
 
-    # 刷新检索侧缓存（BM25 索引按全库语料构建，新增文档后需重建）
-    if success_count > 0:
-        await invalidate_retrieval_caches()
+def _sse(event):
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content=response
-    )
+
+async def _cleanup(staged):
+    for item in staged:
+        await item.cleanup()
+
+
+class _UploadResponse(StreamingResponse):
+    """发送响应头或帧时也可能断开，此时生成器未启动或仍停在 yield。"""
+
+    def __init__(self, content, staged):
+        super().__init__(content, media_type="text/event-stream", headers={
+            "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
+        })
+        self.staged = staged
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with aclosing(self.body_iterator):
+                await super().__call__(scope, receive, send)
+        finally:
+            await _cleanup(self.staged)
 
 
 @router.post("/documents/upload/stream", summary="上传文档（SSE 流式版本）")
-async def upload_documents_stream(files: List[UploadFile] = File(...)):
-    """
-    上传文档并摄入到向量数据库（SSE 流式版本）
-
-    支持的文件格式：.md, .txt
-
-    返回 SSE 事件流，包含 12 种事件类型：
-    1. file_received      - 文件接收
-    2. parsing_start      - 开始解析
-    3. parsing_done       - 解析完成
-    4. chunking_start     - 开始分块
-    5. chunking_done      - 分块完成
-    6. embedding_start    - 开始 Embedding
-    7. embedding_progress - Embedding 进度
-    8. embedding_done     - Embedding 完成
-    9. storing_start      - 开始存储
-    10. storing_done      - 存储完成
-    11. indexing_done     - 索引更新完成
-    12. upload_complete   - 上传完成
-    13. error             - 错误
-    14. all_complete      - 所有文件处理完成
-    """
-    logger.info(f"收到 SSE 流式上传请求：{len(files)} 个文件")
-
-    # 在生成器外把上传内容落到临时盘。
-    #
-    # 必须在生成器外做：`UploadFile` 的句柄在响应开始流式输出后就关了，
-    # 生成器里再 read() 会失败。
-    #
-    # **但不能像原先那样把全部内容读进内存再放进列表** ——
-    # 10 个 10MB 文件就是 100MB 常驻，且要等最后一个读完才开始处理。
-    # 改为逐个落临时盘，内存里只留路径与大小。
-    staged: List[dict] = []
-    for file in files:
-        content = await file.read()
-        ext = Path(file.filename).suffix.lower()
-        size = len(content)
-
-        # 类型与大小在这里就判掉，不合格的不落盘 —— 免得为一个必然被
-        # 拒绝的 10MB 文件白写一次磁盘
-        if ext not in SUPPORTED_UPLOAD_TYPES or size > MAX_FILE_SIZE_BYTES:
-            staged.append({
-                "filename": file.filename, "ext": ext,
-                "size": size, "temp_path": None,
-            })
-            continue
-
-        temp_path = await asyncio.to_thread(write_temp_file, content, ext)
-        staged.append({
-            "filename": file.filename, "ext": ext,
-            "size": size, "temp_path": temp_path,
-        })
-        del content  # 及时释放，下一轮循环不叠加
+async def upload_documents_stream(
+    files: list[UploadFile] = File(...),
+    document_id: str | None = None,
+    expected_version: str | None = None,
+):
+    _validate_target(files, document_id, expected_version)
+    # 响应开始后 UploadFile 可能已关闭，提前逐份暂存，内存只保留路径。
+    staged = []
+    try:
+        for file in files:
+            staged.append(await _stage(file))
+    except BaseException:
+        await _cleanup(staged)
+        raise
 
     async def event_generator():
-        """SSE 事件生成器"""
-        total_files = len(staged)
-        processed_count = 0
-        failed_count = 0
-
-        # 发送开始事件
-        yield f"data: {json.dumps({'type': 'upload_start', 'data': {'total_files': total_files}})}\n\n"
-
-        ingestion = await get_ingestion_async()
-        adapter = StreamingIngestionAdapter(ingestion)
-
-        for file_index, fd in enumerate(staged, 1):
-            filename = fd["filename"]
-            file_ext = fd["ext"]
-            temp_path = fd["temp_path"]
-
-            # 检查文件类型
-            if file_ext not in SUPPORTED_UPLOAD_TYPES:
-                logger.warning(f"跳过不支持的文件：{filename}")
-                yield f"data: {json.dumps({'type': 'file_skipped', 'data': {'filename': filename, 'reason': f'不支持的文件格式：{file_ext}'}})}\n\n"
-                failed_count += 1
-                continue
-
-            # 处理文件内容
-            try:
-
-                # 检查文件大小（落盘阶段已判过，这里是它的对外表现）
-                size = fd["size"]
-                if size > MAX_FILE_SIZE_BYTES:
-                    logger.warning(f"拒绝过大文件：{filename} ({size} bytes)")
-                    message = f"文件过大（{size // 1024}KB），上限 10MB"
-                    yield f"data: {json.dumps({'type': 'error', 'data': {'filename': filename, 'stage': 'file_read', 'message': message}}, ensure_ascii=False)}\n\n"
-                    failed_count += 1
-                    continue
-
-                logger.info(f"[{file_index}/{total_files}] 开始处理：{filename}")
-
-                # 流式摄入
-                try:
-                    async for event in adapter.ingest_file_stream(
-                        temp_path,
-                        filename,
-                        category="uploaded"
-                    ):
-                        # 将事件转换为 SSE 格式
-                        event_json = json.dumps(event, ensure_ascii=False)
-                        yield f"data: {event_json}\n\n"
-
-                        # 检查是否完成或错误
+        total = len(staged)
+        processed = 0
+        try:
+            yield _sse({"type": "upload_start", "data": {"total_files": total}})
+            for item in staged:
+                async with aclosing(_publish(item, document_id, expected_version)) as stream:
+                    async for event in stream:
                         if event["type"] == "upload_complete":
-                            processed_count += 1
-                        elif event["type"] == "error":
-                            failed_count += 1
+                            processed += 1
+                        yield _sse(event)
+                await item.cleanup()
+        finally:
+            await _cleanup(staged)
 
-                finally:
-                    await asyncio.to_thread(remove_temp_file, temp_path)
+        yield _sse({"type": "all_complete", "data": {
+            "total": total, "success": processed, "failed": total - processed,
+        }})
 
-            except Exception as e:
-                logger.error(f"处理文件失败：{filename} - {e}", exc_info=True)
-                yield f"data: {json.dumps({'type': 'error', 'data': {'filename': filename, 'stage': 'file_read', 'message': str(e)}}, ensure_ascii=False)}\n\n"
-                failed_count += 1
+    return _UploadResponse(event_generator(), staged)
 
-        # 兜底清理：客户端中途断开时 SSE 生成器会被中止，上面每个文件的
-        # finally 未必执行得到，已落盘但没处理的临时文件会残留。
-        for fd in staged:
-            if fd["temp_path"]:
-                await asyncio.to_thread(remove_temp_file, fd["temp_path"])
-
-        # 刷新检索侧缓存（BM25 索引按全库语料构建，新增文档后需重建）
-        if processed_count > 0:
-            await invalidate_retrieval_caches()
-
-        # 发送所有文件处理完成事件
-        yield f"data: {json.dumps({'type': 'all_complete', 'data': {'total': total_files, 'success': processed_count, 'failed': failed_count}})}\n\n"
-        logger.info(f"所有文件处理完成：{processed_count} 成功，{failed_count} 失败")
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
-    )
-
-
-# ============================================================
-# T6：异步上传（立即返回 task_id，后台摄入）
-# ============================================================
 
 @router.post("/documents/upload/async", summary="异步上传文档（立即返回 task_id）")
-async def upload_documents_async(files: List[UploadFile] = File(...)):
-    """上传文档并在后台异步摄入。
-
-    立即返回 `task_id` 列表，客户端通过
-    `GET /api/v1/documents/tasks/{task_id}` 轮询状态。
-
-    **适用场景**：大文件（5MB+）或批量上传时避免请求超时。
-
-    返回格式：
-    ```json
-    {"tasks": [{"task_id": "...", "filename": "...", "status": "pending"|"error", "error": null}]}
-    ```
-    """
-    from backend.db.session import session_scope
-    from backend.repositories import IngestTaskRepository
-    from backend.services import ingest_service
-
+async def upload_documents_async(
+    files: list[UploadFile] = File(...),
+    document_id: str | None = None,
+    expected_version: str | None = None,
+):
+    """202 只代表受理，按 task_id 查询最终发布结果。"""
+    _validate_target(files, document_id, expected_version)
     results = []
     for file in files:
-        file_ext = Path(file.filename).suffix.lower()
-
-        # 类型校验
-        if file_ext not in SUPPORTED_UPLOAD_TYPES:
-            results.append({
-                "task_id": None,
-                "filename": file.filename,
-                "status": "error",
-                "error": f"不支持的文件格式：{file_ext}",
-            })
+        item = await _stage(file)
+        result = {"task_id": None, "filename": item.filename, "status": "error", "error": item.error}
+        results.append(result)
+        if item.error:
             continue
 
-        # 读取并校验大小
-        content = await file.read()
-        size = len(content)
-        if size > MAX_FILE_SIZE_BYTES:
-            results.append({
-                "task_id": None,
-                "filename": file.filename,
-                "status": "error",
-                "error": f"文件过大（{size // 1024}KB），上限 10MB",
-            })
-            continue
-
-        # 写临时文件（阻塞 I/O 放线程池）
         task_id = str(uuid.uuid4())
-        temp_path = await asyncio.to_thread(write_temp_file, content, file_ext)
-        del content  # 尽早释放内存
-
-        # 在 PG 建任务行
-        async with session_scope() as s:
-            await IngestTaskRepository(s).create(
-                filename=file.filename,
-                size_bytes=size,
-                category="uploaded",
-                task_id=task_id,
+        try:
+            async with session_scope() as session:
+                await IngestTaskRepository(session).create(
+                    filename=item.filename, size_bytes=item.size, category="uploaded", task_id=task_id,
+                )
+            result["task_id"] = task_id
+            await ingest_service.enqueue(
+                task_id, item.path, item.filename, category="uploaded",
+                document_id=document_id, expected_version=expected_version,
             )
+            item.path = None  # 入队成功后仅 worker 负责清理。
+            result["status"] = "pending"
+        except (Exception, asyncio.CancelledError) as exc:
+            logger.warning("异步上传失败 task_id=%s: %s", task_id, type(exc).__name__)
+            if result["task_id"] is None:
+                result["error"] = "创建摄入任务失败"
+            else:
+                result["error"] = "摄入任务入队失败，请重新上传"
+                with CancelScope(shield=True):
+                    async with session_scope() as session:
+                        await IngestTaskRepository(session).mark_error(task_id, error=result["error"])
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        finally:
+            await item.cleanup()
 
-        # 入队，后台 worker 会取走执行
-        await ingest_service.enqueue(task_id, temp_path, file.filename)
-
-        results.append({
-            "task_id": task_id,
-            "filename": file.filename,
-            "status": "pending",
-            "error": None,
-        })
-        logger.info("async upload queued: %s → task_id=%s", file.filename, task_id)
-
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={"tasks": results},
-    )
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content={"tasks": results})
 
 
 @router.get("/documents/tasks/{task_id}", summary="查询异步摄入任务状态")
@@ -389,6 +284,8 @@ async def get_ingest_task(task_id: str):
       "task_id": "...",
       "filename": "...",
       "status": "pending|running|done|error",
+      "document_id": "...",
+      "version_id": "...",
       "chunk_count": 42,
       "error": null,
       "progress": {"stage": "embedding", "progress": "42.0", "message": "..."}
@@ -398,19 +295,22 @@ async def get_ingest_task(task_id: str):
     `progress` 从 Redis 读取（高频更新），`status` 从 PG 读取（权威终态）。
     Redis 不可用时 `progress` 为空字典。
     """
-    from backend.db.session import session_scope
-    from backend.repositories import IngestTaskRepository
-    from backend.cache import redis_client
-
+    # 只认这次任务发布的版本，不按同名文档的当前活动版反推。
+    statement = (
+        select(IngestTask, DocumentVersion.document_id, DocumentVersion.id)
+        .outerjoin(DocumentVersion, DocumentVersion.task_id == IngestTask.id)
+        .where(IngestTask.id == task_id)
+    )
     async with session_scope() as s:
-        task = await IngestTaskRepository(s).get(task_id)
+        row = (await s.execute(statement)).one_or_none()
 
-    if task is None:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"任务 {task_id} 不存在",
         )
 
+    task, document_id, version_id = row
     # 读 Redis 进度（不可用时返回空字典，不报错）
     progress = await redis_client.hgetall(f"ingest:{task_id}")
 
@@ -419,6 +319,8 @@ async def get_ingest_task(task_id: str):
         "filename": task.filename,
         "size_bytes": task.size_bytes,
         "status": task.status,
+        "document_id": document_id,
+        "version_id": version_id,
         "chunk_count": task.chunk_count,
         "error": task.error,
         "created_at": task.created_at.isoformat(),

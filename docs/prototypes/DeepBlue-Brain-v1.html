@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>DeepBlue Brain · 工作区原型 v1（合成示例）</title>
+<style>
+:root { --ink: #1c222c; --text: #333c48; --muted: #626d7d; --light: #f6f8fa; --line: #e5e8ed; --blue: #205de0; --wash: #e8f0ff; --teal: #097659; --amber: #96500f; --nav: 230px; --pane: clamp(356px,32.5%,480px); --copy: 15px; --gutter: clamp(28px,4.1vw,82px); --ui: 13px; }
+* { box-sizing: border-box; letter-spacing: 0; scrollbar-width: thin; scrollbar-color: #d4dae3 transparent; }
+body { margin: 0; font: var(--ui)/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif; color: var(--ink); font-variant-numeric: tabular-nums; overflow: hidden; background: white; }
+::selection { background: #d2e4ff; color: #132f63; }
+button,textarea,input,select { font: inherit; color: inherit; caret-color: var(--blue); }
+button { cursor: pointer; background: none; border: none; padding: 0; display: inline-flex; align-items: center; justify-content: center; gap: 7px; line-height: 1.4; border-radius: 6px; text-align: inherit; min-width: 0; transition: color .12s,background .12s; }
+button:hover { color: var(--blue); background: #eff3f9; }
+button:disabled { cursor: default; opacity: .5; }
+button:focus-visible,summary:focus-visible,[tabindex]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+input[type=checkbox],input[type=radio] { accent-color: var(--blue); width: 16px; height: 16px; flex: none; margin: 0; }
+h1,h2,h3,h4,p,ul,figure { margin: 0; }
+h1,h2,h3,b,strong { font-weight: 600; }
+p,h1,h2,h3,button { overflow-wrap: anywhere; }
+h1 { font-size: 22px; line-height: 1.48; }
+h2 { font-size: 16px; line-height: 1.45; }
+h3 { font-size: 14px; }
+small,.meta { font-size: 12px; color: var(--muted); font-weight: 400; }
+code { font: 12px/1.5 Consolas,monospace; overflow-wrap: anywhere; }
+svg { flex: none; display: block; }
+.row,.bar,.user,.identity,.actions,.tools,.meta,.crumb,.navitem,.tabs,.pill,.pair,.refhead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.spread { justify-content: space-between; }
+.grow { flex: 1; min-width: 0; }
+.clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.muted { color: var(--muted); }
+.blue { color: var(--blue); }
+.good { color: var(--teal); }
+.warm { color: var(--amber); }
+.tool { flex: none; width: 30px; height: 30px; color: var(--muted); }
+.tool.on,.on { color: var(--blue); }
+.btn,.primary { min-height: 34px; padding: 6px 12px; font-weight: 500; }
+.btn { border: 1px solid #dfe3e9; background: #fff; }
+.primary { background: var(--blue); color: white; }
+.primary:hover:not(:disabled) { background: #164ac4; color: white; }
+.primary:disabled { background: #dfe5f1; color: #657086; opacity: 1; }
+.link { color: var(--blue); font-weight: 500; padding: 4px 0; }
+.link:hover { background: transparent; text-decoration: underline; text-underline-offset: 4px; }
+.rule { width: 1px; height: 16px; background: var(--line); flex: none; }
+.gone,[hidden] { display: none!important; }
+#app { display: grid; grid-template-columns: var(--nav) minmax(0,1fr); height: 100vh; height: 100dvh; }
+#app.fold { grid-template-columns: 0 minmax(0,1fr); }
+.fold .rail { visibility: hidden; }
+.rail { display: flex; flex-direction: column; min-height: 0; background: #f7f8fa; border-right: 1px solid var(--line); width: var(--nav); z-index: 4; }
+.identity { height: 62px; flex: none; padding: 0 13px 0 19px; gap: 9px; font: 650 16px/1.2 'Segoe UI',sans-serif; }
+.brand { width: 30px; height: 30px; display: block; }
+.identity .tool { margin-left: auto; }
+.new { padding: 13px 15px 9px; }
+.new .primary { height: 37px; }
+.new .btn { width: 37px; height: 37px; padding: 0; flex: none; }
+.railscroll { overflow: auto; flex: 1; padding: 0 12px 24px; }
+.navitem { width: 100%; justify-content: start; padding: 0 12px; gap: 12px; color: #404955; height: 37px; font-size: 14px; margin: 2px 0; }
+.navitem svg { color: #566171; }
+.navitem.current { color: #1957d8; background: #e6efff; font-weight: 600; }
+.navitem.current svg { color: inherit; }
+.rail h3 { font-size: 12px; color: #6a7483; font-weight: 500; margin: 21px 12px 9px; }
+.rail .recent { font-size: 13px; height: 34px; color: #545f70; justify-content: start; width: 100%; padding: 0 12px; gap: 10px; }
+.recent.on { background: #ebedf2; color: #202835; }
+.recent:hover,.navitem:not(.current):hover,.user:hover { background: #ebeff5; }
+.recent svg { color: #758093; }
+.recent.on svg { color: var(--blue); }
+.user { margin: 9px 12px 13px; padding: 8px 9px; gap: 11px; text-align: left; }
+.user b,.user small { display: block; }
+.user small { font-size: 11px; margin-top: 2px; }
+.avatar { display: grid; place-items: center; border-radius: 50%; width: 33px; height: 33px; background: #d5eae8; color: #20625b; font-weight: 600; font-size: 14px; flex: none; }
+.foot { border-top: 1px solid var(--line); display: grid; }
+.foot .navitem { margin: 8px 12px 0; width: auto; font-size: 13px; }
+.scope-list { padding: 5px 12px; color: #465366; }
+.scope-list div { font-size: 12px; margin: 15px 0; }
+.scope-list span { display: block; margin-left: 23px; }
+main,.mainchat,.inspector { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.bar { height: 61px; flex: none; border-bottom: 1px solid var(--line); padding: 0 24px; gap: 14px; justify-content: space-between; }
+.crumb { gap: 12px; font-size: 14px; flex: 1; }
+.crumb strong { font-size: 14px; white-space: nowrap; }
+.crumb svg { color: #8a94a3; }
+.tabs { background: #f2f4f7; padding: 3px; gap: 2px; border-radius: 8px; flex: none; }
+.tabs button { min-height: 28px; padding: 3px 12px; color: #596476; font-size: 13px; }
+.tabs button[aria-pressed=true] { background: white; color: #1f54bd; box-shadow: 0 1px 4px #2339621c; font-weight: 600; }
+.menu { display: none; }
+.shell { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) var(--pane); }
+.shell.solo { grid-template-columns: minmax(0,1fr); }
+.thread { overflow: auto; min-height: 0; flex: 1; overscroll-behavior: contain; }
+.measure { max-width: calc(768px + var(--gutter)*2); padding-inline: var(--gutter); margin: auto; width: 100%; }
+.story { padding-top: 30px; padding-bottom: 21px; }
+.byline { gap: 10px; margin: 12px 0 24px; }
+.byline svg { color: var(--blue); }
+.byline .rule { height: 12px; }
+.voice { gap: 8px; font-size: 15px; font-weight: 600; margin-bottom: 13px; }
+.voice .brand { width: 24px; height: 24px; }
+.body { font-size: var(--copy); line-height: 1.8; color: var(--text); }
+.body strong,.body b { color: var(--ink); font-weight: 600; }
+.body p+p { margin-top: 10px; }
+.body h2 { margin: 18px 0 6px; color: var(--ink); }
+.cite,.num { width: 19px; height: 19px; border-radius: 5px; display: inline-grid; place-items: center; font: 600 12px/1 'Segoe UI',sans-serif; color: #1d5bda; background: var(--wash); flex: none; }
+.cite { margin: 0 3px; vertical-align: 2px; }
+.cite.sel,.num.sel,.cite:hover { color: white; background: var(--blue); }
+.matrix { margin: 13px 0 17px; border-collapse: collapse; width: 100%; font-size: 14px; text-align: left; line-height: 1.65; }
+.matrix th { background: #f6f8fa; font-size: 13px; color: #475466; font-weight: 500; }
+.matrix td,.matrix th { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.matrix tr> :first-child { width: 22%; white-space: nowrap; }
+.matrix td:first-child { font-weight: 500; color: var(--ink); }
+.actions { margin: 16px 0 0; gap: 3px; }
+.actions .rule { margin: 0 8px; }
+.actions .source { padding: 6px 8px; margin-left: -7px; font-size: 13px; color: #1f56c1; font-weight: 500; }
+.source svg { color: var(--blue); }
+.suggest { margin-top: 17px; padding-top: 17px; border-top: 1px solid var(--line); }
+.suggest .row { flex-wrap: wrap; gap: 8px; }
+.suggest h3 { margin: 0 0 11px; font-weight: 500; font-size: 13px; color: #596679; }
+.suggest button { padding: 7px 11px; border: 1px solid #e0e6ee; color: #44536a; font-size: 13px; }
+.suggest button:hover { color: var(--blue); border-color: #aecaff; }
+.suggest svg { color: #637b9f; }
+.composer-area { padding-top: 10px; padding-bottom: 21px; }
+.composer { border: 1px solid #ced6e2; border-radius: 8px; padding: 13px 14px 11px; box-shadow: 0 3px 14px #161c2910; }
+.composer:focus-within { border-color: #84a9f6; box-shadow: 0 3px 16px #24293312; }
+.composer textarea { resize: none; outline: none; border: 0; background: none; width: 100%; height: 39px; display: block; padding: 0 2px; font-size: 14px; line-height: 21px; }
+.composer textarea::placeholder,input::placeholder { color: #6b7584; }
+.tools { gap: 5px; margin-top: 7px; }
+.tools button { font-size: 12px; height: 30px; padding: 0 7px; gap: 6px; color: #4b5769; }
+.tools button:first-child { color: #2058c9; background: #eff5ff; }
+.tools .primary { margin-left: auto; min-height: 33px; width: 33px; height: 33px; flex: none; color: #fff; background: var(--blue); border-radius: 8px; }
+.tools .primary:disabled { background: #dee9ff; color: #3b68bb; }
+.empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 12vh; gap: 17px; }
+.empty .brand { width: 43px; height: 43px; }
+.empty .suggest { border: none; margin-top: 0; }
+.empty .row { justify-content: center; }
+.warning { display: flex; gap: 9px; align-items: start; color: var(--amber); padding: 13px; background: #fff7e7; font-size: 14px; border-radius: 6px; line-height: 1.7; }
+.warning svg { margin-top: 3px; }
+.inspector { border-left: 1px solid var(--line); background: #fbfcfe; }
+.refhead { padding: 19px 19px 15px 24px; gap: 9px; }
+.refhead h2 { font-size: 15px; }
+.count { background: #edf0f4; color: #515d70; padding: 0 6px; font-weight: 500; border-radius: 5px; font-size: 12px; }
+.refscroll { min-height: 0; overflow: auto; flex: 1; padding: 0 23px 24px; overscroll-behavior: contain; }
+.ref { border-top: 1px solid #e2e7ef; }
+.refbtn { padding: 18px 0; align-items: center; width: 100%; gap: 11px; text-align: left; }
+.refbtn:hover { background: transparent; }
+.refbtn b { display: block; font-size: 14px; }
+.refbtn small { margin-top: 5px; display: flex; align-items: center; gap: 6px; }
+.refbtn>svg { color: var(--muted); }
+.refbtn .num { width: 22px; height: 22px; font-size: 13px; }
+.refbtn .num:not(.sel) { background: #e9edf3; color: #4c5c73; }
+.extract { background: #fff; border: 1px solid #dfe5ed; border-radius: 7px; padding: 17px 18px 10px; margin-bottom: 20px; animation: appear .2s ease-out; }
+.paper { font-size: 14px; line-height: 1.9; color: #353f4c; }
+.paper h3 { font-size: 15px; margin: 0 0 9px; color: #232b38; }
+.paper p { margin: 9px 0; }
+.paper mark { background: #fff0b9; color: #473914; box-decoration-break: clone; -webkit-box-decoration-break: clone; padding: 2px 0; }
+.paper figure { margin: 14px 0; }
+.paper canvas { display: block; width: 100%; height: auto; border-radius: 4px; }
+.paper figcaption { text-align: center; font-size: 12px; margin-top: 6px; color: #677284; }
+.extract .row { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 8px; gap: 4px; }
+.extract .link { font-size: 12px; }
+.tech { padding: 0 0 14px; }
+.tech .meta { margin-bottom: 8px; }
+.tech h3 { margin: 17px 0 7px; }
+.steps { margin: 14px 0; }
+.steps li { list-style: none; position: relative; padding: 0 0 24px 28px; line-height: 1.6; }
+.steps li>svg { position: absolute; left: 0; top: 2px; }
+.steps li:not(:last-child):before { content: ''; position: absolute; left: 8px; top: 23px; bottom: 3px; width: 1px; background: #d8dfe7; }
+.steps li:last-child { padding-bottom: 0; }
+.steps p { font-size: 13px; color: var(--muted); margin-top: 5px; }
+.steps strong { font-size: 14px; }
+.steps { padding: 0; }
+.tech code { color: var(--text); }
+.docline { padding: 11px 0; display: flex; width: 100%; justify-content: start; gap: 10px; text-align: left; }
+.docline small { display: block; margin-top: 3px; }
+.docline>svg:last-child { margin-left: auto; color: var(--muted); }
+.refscroll .docline { border-radius: 0; border-bottom: 1px solid var(--line); }
+@keyframes appear {
+  from { opacity: .55; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.bound { color: var(--muted); gap: 6px; min-height: 24px; }
+.bound svg:last-child { color: var(--muted); }
+.claim { display: none; }
+.cite { position: relative; }
+.tail { white-space: nowrap; }
+.story>.byline { flex-wrap: wrap; }
+.steps li>svg { color: var(--teal); }
+.steps li:has(.warm)>svg { color: var(--amber); }
+@media(max-width:980px) {
+  .claim { display: block; font-size: 14px; line-height: 1.7; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+  .claim small { display: block; color: var(--blue); margin-bottom: 4px; }
+  .cite:after { content: ''; position: absolute; inset: -7px -6px; }
+  .byline { gap: 7px; }
+  .byline .bound { gap: 4px; }
+}
+.page { overflow: auto; min-width: 0; flex: 1; }
+.container { max-width: 1060px; margin: auto; padding: 39px var(--gutter) 70px; }
+.title { margin-bottom: 26px; gap: 14px; flex-wrap: wrap; }
+.title p { margin-top: 6px; color: var(--muted); }
+.container>h2,.blockTitle { margin: 35px 0 12px; }
+.container>.tabs,.container>.pair { width: fit-content; margin: 16px 0; max-width: 100%; }
+.entries { border-top: 1px solid var(--line); }
+.entry { display: flex; gap: 15px; align-items: center; padding: 18px 4px; border-bottom: 1px solid var(--line); width: 100%; border-radius: 0; justify-content: start; }
+.entry .grow,.docline .grow { text-align: left; }
+.entry b,.docline b { display: block; font-size: 14px; }
+.entry .meta { margin-top: 5px; }
+.entry>svg:last-child { color: var(--muted); }
+.fileicon { display: inline-flex; align-items: center; justify-content: center; color: #bf493c; background: #fff0ed; border-radius: 7px; width: 34px; height: 37px; flex: none; }
+.fileicon.doc { background: #e8f1ff; color: #245cd2; }
+.entry .state { font-size: 12px; flex: none; }
+.details { background: var(--light); border-radius: 6px; padding: 19px 22px; margin: 24px 0; }
+.details h2 { margin-bottom: 8px; }
+.details p { font-size: 14px; line-height: 1.8; }
+.details .link { margin-top: 8px; }
+.details .entry { border-bottom: 0; }
+.two-col { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.1fr); gap: 45px; margin-top: 27px; }
+.two-col h2 { margin-bottom: 18px; }
+.pref { display: flex; align-items: center; justify-content: space-between; padding: 18px 0; gap: 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.pref small { display: block; margin-top: 4px; }
+.pref .tabs button { min-height: 32px; }
+.toggle { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.wideLink { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; }
+.status { font-weight: 500; display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12px; }
+.status:before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+.space { margin-top: 18px; }
+dialog { color: var(--ink); border: 0; border-radius: 8px; background: white; width: min(calc(100% - 30px),480px); padding: 0; box-shadow: 0 14px 60px #1d33532e; max-height: 85dvh; }
+dialog::backdrop { background: #1a263e40; }
+dialog[open] { animation: appear .16s ease-out; }
+dialog.sheet { width: min(calc(100% - 30px),655px); }
+dialog .bar { height: 56px; padding: 0 18px 0 23px; }
+dialog .inside { padding: 18px 24px 24px; }
+dialog .paper { max-width: 510px; margin: 18px auto; font-size: 15px; }
+dialog .paper h3 { font-size: 18px; }
+.field { width: 100%; border: 1px solid #ccd5e0; border-radius: 6px; padding: 10px 12px; outline: none; background: white; resize: vertical; }
+.field:focus { border-color: var(--blue); }
+.choice { display: flex; align-items: center; gap: 13px; padding: 14px 4px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.choice b,.choice small { display: block; }
+.choice small { margin-top: 3px; }
+.choice:last-child { border: none; }
+#results { max-height: 49dvh; overflow: auto; margin-top: 8px; }
+#notice,#tip { position: fixed; background: #232e40; color: white; border-radius: 6px; font-size: 12px; padding: 7px 11px; z-index: 20; pointer-events: none; max-width: min(320px,85vw); }
+#notice { bottom: 28px; left: 50%; transform: translateX(-50%); box-shadow: 0 5px 20px #151c2929; width: max-content; }
+.shade { display: none; }
+.notfound { padding: 40px 12px; text-align: center; color: var(--muted); }
+.no-source { display: flex; flex-direction: column; align-items: center; gap: 13px; padding: 48px 0; color: var(--muted); text-align: center; }
+.compact { --copy: 14px; }
+.compact .body { line-height: 1.75; }
+.compact .body h2 { font-size: 15px; margin-top: 16px; }
+@media(min-width:1600px) {
+  :root { --nav: 248px; --pane: clamp(410px,32%,540px); }
+  .refscroll { padding-inline: 30px; }
+  .refhead { padding-inline: 30px; }
+  .story { padding-top: 47px; }
+}
+@media(max-width:1280px) {
+  :root { --nav: 212px; --gutter: 29px; --pane: 340px; }
+  .identity { padding-inline: 14px 8px; font-size: 15px; gap: 7px; }
+  .refscroll { padding-inline: 16px; }
+  .refhead { padding-inline: 17px; }
+  .story { padding-top: 26px; }
+  .byline { margin-bottom: 22px; }
+  .matrix td,.matrix th { padding: 9px; }
+  .bar { padding-inline: 19px; }
+  .two-col { gap: 26px; }
+}
+@media(max-width:1100px) {
+  :root { --nav: 203px; --gutter: 23px; --pane: 312px; }
+  .identity { padding-left: 10px; }
+  .matrix td,.matrix th { font-size: 13px; padding: 8px 6px; }
+  .tabs button { padding: 4px 8px; }
+  .extract { padding: 14px 13px 9px; }
+  .container { padding-top: 28px; }
+}
+@media(max-width:980px) {
+  :root { --gutter: 32px; }
+  .shell { display: flex; }
+  .shell:not(.solo) .mainchat { display: none; }
+  .mainchat,.inspector { flex: 1; }
+  .inspector { border: none; }
+  .refscroll,.refhead { width: 100%; max-width: 610px; margin-inline: auto; }
+  .refscroll { padding-inline: 24px; }
+  .refhead { padding-inline: 24px; }
+  .trail { display: none; }
+  .two-col { display: block; }
+  .two-col>div+div { margin-top: 28px; }
+  .story { padding-top: 29px; }
+  .composer-area { padding-bottom: 15px; }
+  .bar { height: 56px; }
+  .tabs button { min-height: 30px; }
+  .paper canvas { max-height: 260px; object-fit: contain; }
+}
+@media(max-width:780px) {
+  :root { --nav: 255px; --gutter: 24px; }
+  #app,#app.fold { grid-template-columns: minmax(0,1fr); }
+  .rail { display: none; }
+  .open .rail { position: fixed; inset: 0 auto 0 0; display: flex; visibility: visible; }
+  .open .shade { display: block; position: fixed; inset: 0; background: #20314b44; z-index: 3; border-radius: 0; }
+  .rail .navitem,.rail .recent { height: 40px; }
+  .identity { padding-inline: 17px; }
+  .crumb,.bar { gap: 7px; }
+  .bar { padding-inline: 13px; }
+  .bar .meta { font-size: 11px; }
+  .tools button { height: 34px; }
+  .entry { gap: 10px; }
+  .actions .tool { height: 34px; width: 34px; }
+  .composer-area { padding-bottom: max(13px,env(safe-area-inset-bottom)); }
+  .compact .body { line-height: 1.8; }
+}
+@media(max-width:520px) {
+  :root { --gutter: 19px; }
+  .story { padding-top: 22px; padding-bottom: 12px; }
+  .byline { margin: 10px 0 21px; }
+  .voice { margin-bottom: 10px; }
+  .body { line-height: 1.8; }
+  .body h2 { font-size: 15px; margin: 17px 0 6px; }
+  .matrix th,.matrix td { font-size: 12px; line-height: 1.55; padding: 8px 5px; }
+  .bar { padding-inline: 9px 12px; }
+  .bar .tabs svg { display: none; }
+  .tabs button { font-size: 12px; padding-inline: 11px; }
+  .crumb { gap: 4px; }
+  .crumb strong { font-size: 14px; }
+  h1 { font-size: 19px; }
+  .actions { gap: 0; flex-wrap: wrap; }
+  .actions .rule { margin: 0 3px; }
+  .actions .tool { width: 30px; }
+  .composer-area { padding-inline: 13px; }
+  .composer { padding: 10px; }
+  .tools button { padding: 0 5px; gap: 4px; }
+  .tools { gap: 2px; }
+  .composer textarea { height: 31px; font-size: 15px; }
+  .refscroll,.refhead { padding-inline: 17px; }
+  .refhead { padding-block: 12px; }
+  .container { padding-top: 23px; }
+  .entry .state { max-width: 68px; }
+  .entry .meta { font-size: 12px; }
+  .entry .meta svg { display: none; }
+  .entry b { font-size: 13px; }
+  .entry .fileicon { width: 28px; height: 32px; }
+  .entry .status:before { display: none; }
+  dialog .inside { padding: 15px 17px 18px; }
+  .details { padding: 14px; }
+  .primary { min-height: 37px; }
+  .page .matrix tr> :first-child { white-space: normal; }
+  .page .tabs button { padding-inline: 9px; }
+  .title { margin-bottom: 18px; }
+  .suggest button { min-height: 36px; }
+  .paper { font-size: 14px; }
+  .pref { align-items: start; }
+  .pref .tabs { flex-wrap: wrap; max-width: 100%; }
+}
+@media(max-width:360px) {
+  :root { --gutter: 15px; }
+  .tabs button { padding-inline: 8px; }
+  .tools button:not(.primary)>svg:first-child { display: none; }
+  .actions .link svg { display: none; }
+  .byline .bound svg:last-child { display: none; }
+  .byline { gap: 5px; }
+  .bar .meta svg { display: none; }
+  .entry .fileicon { display: none; }
+  .refscroll { padding-inline: 14px; }
+  .suggest button { text-align: left; }
+  .composer-area { padding-inline: 10px; }
+  .page .tabs button { padding-inline: 7px; }
+  .actions .source { padding-right: 2px; }
+}
+@media(prefers-reduced-motion:reduce) {
+  * { animation: none!important; transition: none!important; scroll-behavior: auto!important; }
+}
+
+</style>
+</head>
+<body>
+<div id="app"></div>
+<dialog id="modal" aria-labelledby="dtitle"></dialog>
+<div id="notice" role="status" hidden></div>
+<div id="tip" role="tooltip" hidden></div>
+<script>
+'use strict';
+/* Lucide icons, from lucide-vue-next
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+const icons = {
+ "Ellipsis": "<circle cx=\"12\" cy=\"12\" r=\"1\"></circle><circle cx=\"19\" cy=\"12\" r=\"1\"></circle><circle cx=\"5\" cy=\"12\" r=\"1\"></circle>",
+ "PanelLeftOpen": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M9 3v18\"></path><path d=\"m14 9 3 3-3 3\"></path>",
+ "PanelLeftClose": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M9 3v18\"></path><path d=\"m16 15-3-3 3-3\"></path>",
+ "LayoutDashboard": "<rect width=\"7\" height=\"9\" x=\"3\" y=\"3\" rx=\"1\"></rect><rect width=\"7\" height=\"5\" x=\"14\" y=\"3\" rx=\"1\"></rect><rect width=\"7\" height=\"9\" x=\"14\" y=\"12\" rx=\"1\"></rect><rect width=\"7\" height=\"5\" x=\"3\" y=\"16\" rx=\"1\"></rect>",
+ "LibraryBig": "<rect width=\"8\" height=\"18\" x=\"3\" y=\"3\" rx=\"1\"></rect><path d=\"M7 3v18\"></path><path d=\"M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z\"></path>",
+ "MessagesSquare": "<path d=\"M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z\"></path><path d=\"M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1\"></path>",
+ "Telescope": "<path d=\"m10.065 12.493-6.18 1.318a.934.934 0 0 1-1.108-.702l-.537-2.15a1.07 1.07 0 0 1 .691-1.265l13.504-4.44\"></path><path d=\"m13.56 11.747 4.332-.924\"></path><path d=\"m16 21-3.105-6.21\"></path><path d=\"M16.485 5.94a2 2 0 0 1 1.455-2.425l1.09-.272a1 1 0 0 1 1.212.727l1.515 6.06a1 1 0 0 1-.727 1.213l-1.09.272a2 2 0 0 1-2.425-1.455z\"></path><path d=\"m6.158 8.633 1.114 4.456\"></path><path d=\"m8 21 3.105-6.21\"></path><circle cx=\"12\" cy=\"13\" r=\"2\"></circle>",
+ "Activity": "<path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"></path>",
+ "FlaskConical": "<path d=\"M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2\"></path><path d=\"M6.453 15h11.094\"></path><path d=\"M8.5 2h7\"></path>",
+ "ShieldCheck": "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"></path><path d=\"m9 12 2 2 4-4\"></path>",
+ "Search": "<circle cx=\"11\" cy=\"11\" r=\"8\"></circle><path d=\"m21 21-4.3-4.3\"></path>",
+ "SquarePen": "<path d=\"M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7\"></path><path d=\"M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z\"></path>",
+ "Plus": "<path d=\"M5 12h14\"></path><path d=\"M12 5v14\"></path>",
+ "ChevronDown": "<path d=\"m6 9 6 6 6-6\"></path>",
+ "ChevronRight": "<path d=\"m9 18 6-6-6-6\"></path>",
+ "ChevronLeft": "<path d=\"m15 18-6-6 6-6\"></path>",
+ "ArrowUp": "<path d=\"m5 12 7-7 7 7\"></path><path d=\"M12 19V5\"></path>",
+ "ArrowUpRight": "<path d=\"M7 7h10v10\"></path><path d=\"M7 17 17 7\"></path>",
+ "X": "<path d=\"M18 6 6 18\"></path><path d=\"m6 6 12 12\"></path>",
+ "Check": "<path d=\"M20 6 9 17l-5-5\"></path>",
+ "CircleCheck": "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle><path d=\"m9 12 2 2 4-4\"></path>",
+ "FileText": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><path d=\"M10 9H8\"></path><path d=\"M16 13H8\"></path><path d=\"M16 17H8\"></path>",
+ "File": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path>",
+ "BookOpen": "<path d=\"M12 7v14\"></path><path d=\"M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z\"></path>",
+ "BookOpenText": "<path d=\"M12 7v14\"></path><path d=\"M16 12h2\"></path><path d=\"M16 8h2\"></path><path d=\"M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z\"></path><path d=\"M6 12h2\"></path><path d=\"M6 8h2\"></path>",
+ "Quote": "<path d=\"M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z\"></path><path d=\"M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z\"></path>",
+ "AlignLeft": "<path d=\"M15 12H3\"></path><path d=\"M17 18H3\"></path><path d=\"M21 6H3\"></path>",
+ "Columns2": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M12 3v18\"></path>",
+ "CodeXml": "<path d=\"m18 16 4-4-4-4\"></path><path d=\"m6 8-4 4 4 4\"></path><path d=\"m14.5 4-5 16\"></path>",
+ "Copy": "<rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"></rect><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"></path>",
+ "ThumbsUp": "<path d=\"M7 10v12\"></path><path d=\"M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z\"></path>",
+ "ThumbsDown": "<path d=\"M17 14V2\"></path><path d=\"M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z\"></path>",
+ "Bookmark": "<path d=\"m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z\"></path>",
+ "BookmarkCheck": "<path d=\"m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z\"></path><path d=\"m9 10 2 2 4-4\"></path>",
+ "Settings": "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"></path><circle cx=\"12\" cy=\"12\" r=\"3\"></circle>",
+ "UserRound": "<circle cx=\"12\" cy=\"8\" r=\"5\"></circle><path d=\"M20 21a8 8 0 0 0-16 0\"></path>",
+ "CircleAlert": "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle><line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\"></line><line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\"></line>",
+ "ArrowLeft": "<path d=\"m12 19-7-7 7-7\"></path><path d=\"M19 12H5\"></path>",
+ "ArrowRight": "<path d=\"M5 12h14\"></path><path d=\"m12 5 7 7-7 7\"></path>",
+ "Clock3": "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle><polyline points=\"12 6 12 12 16.5 12\"></polyline>",
+ "Layers3": "<path d=\"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z\"></path><path d=\"M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12\"></path><path d=\"M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17\"></path>",
+ "Maximize2": "<polyline points=\"15 3 21 3 21 9\"></polyline><polyline points=\"9 21 3 21 3 15\"></polyline><line x1=\"21\" x2=\"14\" y1=\"3\" y2=\"10\"></line><line x1=\"3\" x2=\"10\" y1=\"21\" y2=\"14\"></line>",
+ "FolderOpen": "<path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\"></path>",
+ "MessageSquare": "<path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"></path>",
+ "ScanText": "<path d=\"M3 7V5a2 2 0 0 1 2-2h2\"></path><path d=\"M17 3h2a2 2 0 0 1 2 2v2\"></path><path d=\"M21 17v2a2 2 0 0 1-2 2h-2\"></path><path d=\"M7 21H5a2 2 0 0 1-2-2v-2\"></path><path d=\"M7 8h8\"></path><path d=\"M7 12h10\"></path><path d=\"M7 16h6\"></path>",
+ "RotateCcw": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"></path><path d=\"M3 3v5h5\"></path>",
+ "Menu": "<line x1=\"4\" x2=\"20\" y1=\"12\" y2=\"12\"></line><line x1=\"4\" x2=\"20\" y1=\"6\" y2=\"6\"></line><line x1=\"4\" x2=\"20\" y1=\"18\" y2=\"18\"></line>",
+ "SlidersHorizontal": "<line x1=\"21\" x2=\"14\" y1=\"4\" y2=\"4\"></line><line x1=\"10\" x2=\"3\" y1=\"4\" y2=\"4\"></line><line x1=\"21\" x2=\"12\" y1=\"12\" y2=\"12\"></line><line x1=\"8\" x2=\"3\" y1=\"12\" y2=\"12\"></line><line x1=\"21\" x2=\"16\" y1=\"20\" y2=\"20\"></line><line x1=\"12\" x2=\"3\" y1=\"20\" y2=\"20\"></line><line x1=\"14\" x2=\"14\" y1=\"2\" y2=\"6\"></line><line x1=\"8\" x2=\"8\" y1=\"10\" y2=\"14\"></line><line x1=\"16\" x2=\"16\" y1=\"18\" y2=\"22\"></line>",
+ "CheckCheck": "<path d=\"M18 6 7 17l-5-5\"></path><path d=\"m22 10-7.5 7.5L13 16\"></path>",
+ "TriangleAlert": "<path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"></path><path d=\"M12 9v4\"></path><path d=\"M12 17h.01\"></path>",
+ "FileCheck2": "<path d=\"M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><path d=\"m3 15 2 2 4-4\"></path>",
+ "BookMarked": "<path d=\"M10 2v8l3-3 3 3V2\"></path><path d=\"M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20\"></path>",
+ "Database": "<ellipse cx=\"12\" cy=\"5\" rx=\"9\" ry=\"3\"></ellipse><path d=\"M3 5V19A9 3 0 0 0 21 19V5\"></path><path d=\"M3 12A9 3 0 0 0 21 12\"></path>",
+ "Waves": "<path d=\"M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path><path d=\"M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path><path d=\"M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path>",
+ "Route": "<circle cx=\"6\" cy=\"19\" r=\"3\"></circle><path d=\"M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15\"></path><circle cx=\"18\" cy=\"5\" r=\"3\"></circle>",
+ "ListChecks": "<path d=\"m3 17 2 2 4-4\"></path><path d=\"m3 7 2 2 4-4\"></path><path d=\"M13 6h8\"></path><path d=\"M13 12h8\"></path><path d=\"M13 18h8\"></path>",
+ "FileClock": "<path d=\"M16 22h2a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><circle cx=\"8\" cy=\"16\" r=\"6\"></circle><path d=\"M9.5 17.5 8 16.25V14\"></path>",
+ "ShieldAlert": "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"></path><path d=\"M12 8v4\"></path><path d=\"M12 16h.01\"></path>",
+ "History": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"></path><path d=\"M3 3v5h5\"></path><path d=\"M12 7v5l4 2\"></path>",
+ "ChevronUp": "<path d=\"m18 15-6-6-6 6\"></path>",
+ "Compass": "<path d=\"m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z\"></path><circle cx=\"12\" cy=\"12\" r=\"10\"></circle>",
+ "ClipboardList": "<rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\"></rect><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\"></path><path d=\"M12 11h4\"></path><path d=\"M12 16h4\"></path><path d=\"M8 11h.01\"></path><path d=\"M8 16h.01\"></path>"
+};
+const $ = sel => document.querySelector(sel);
+const $$ = sel => Array.from(document.querySelectorAll(sel));
+const esc = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const icon = (name,size=17) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+const mark = '<svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><path fill="#235aea" d="M3 6Q3 3 6 3h12c8 0 14 5 15 12C20 8 16 25 3 18Z"/><path fill="#21b9cd" d="M3 21c12 6 19-12 30-3C25 14 18 33 3 26z"/><path fill="#1447c4" d="M3 29c14 5 22-12 30-8-1 7-7 12-15 12H6q-3 0-3-4"/></svg>';
+const btn = (act,text,cls='',attrs='')=>`<button type="button" class="${cls}" data-a="${act}" ${attrs}>${text}</button>`;
+const tool = (a,k,t,ex='',n=17)=>btn(a,icon(k,n),'tool '+ex,`aria-label="${t}" data-tip="${t}"`);
+const tabs = (action,options,current,name)=>`<div role="group" aria-label="${name}" class="tabs">${options.map(([id,label,i])=>btn(action+':'+id,(i?icon(i,15):'')+label,'',`aria-pressed="${current===id}"`)).join('')}</div>`;
+const warning = s=>`<div class="warning">${icon('CircleAlert',17)}<span>${s}</span></div>`;
+const sections={home:['工作台','LayoutDashboard'],library:['知识库管理','LibraryBig'],chat:['智能问答','MessagesSquare'],research:['深度研究','Telescope'],trace:['运行追踪','Activity'],lab:['评测实验室','FlaskConical'],profile:['个人中心','UserRound'],admin:['系统管理','ShieldCheck']};
+const layouts=[['read','阅读','AlignLeft'],['pair','对照','Columns2'],['dev','分析','CodeXml']];
+const docs=[
+ {title:'海洋碳循环原理.pdf',v:'v3',page:24,head:'2.1  海洋碳汇的形成',lead:'大气和海洋之间不断交换二氧化碳。',hit:'当海洋吸收的碳多于释放的碳时，就形成了海洋碳汇。溶解度泵和生物泵是向深海输送碳的两条主要路径。',tail:'前者依赖海水的物理性质，后者则与海洋中的生命活动有关。',date:'12 月 10 日'},
+ {title:'物理海洋学讲义.pdf',v:'v2',page:56,head:'4.3  温度与气体溶解度',lead:'海水温度会影响气体的溶解度。',hit:'相同条件下，低温海水能溶解更多二氧化碳。在高纬度海区，冷却后变密的表层水下沉，将溶解的无机碳带入深海。',tail:'水团重新回到表层时，部分碳还可能返回大气。',date:'12 月 8 日'},
+ {title:'海洋生态学笔记.docx',v:'v1',page:18,head:'3.2  生物泵与颗粒沉降',lead:'海洋表层有充足的光照。',hit:'浮游植物通过光合作用把无机碳转化为有机物。部分有机颗粒沉降到深层，在分解过程中重新释放无机碳。',tail:'大多数颗粒在到达海底前就会分解，只有很少一部分最终埋藏在沉积物中。',date:'12 月 6 日'}
+];
+const samples=[
+ {title:'海洋碳汇的形成机制',q:'海洋是如何吸收和储存二氧化碳的？',ids:[0,1,2],time:'14:32',id:'DB-82C4',next:[1,2]},
+ {title:'海水温度与碳吸收',q:'海水变暖会影响碳吸收吗？',ids:[1],time:'13:26',id:'DB-771B',next:[2,0]},
+ {title:'深海储碳的时间尺度',q:'进入深海的碳会永久保存吗？',ids:[1,2],time:'昨天',id:'DB-513F',next:[0,1]},
+ {title:'近岸观测数据对比',q:'两次近岸观测的结果有何不同？',ids:[],time:'周四',id:'DB-14A2',error:'中途断开，未收到完成确认。现有片段不能作为完整结论。',next:[0]},
+ {title:'来源已不可访问',q:'来源已不可访问',ids:[],time:'周三',error:'你已不在原知识库中。这轮回答和引用已隐藏。',next:[],blocked:true}
+];
+samples.forEach((r,i)=>Object.assign(r,{idx:i,scope:i===4?[]:[0,1,2],strict:false}));
+const narrow=matchMedia('(max-width: 980px)'), drawer=matchMedia('(max-width: 780px)');
+const s={page:'chat',turn:samples[0],mode:narrow.matches?'read':'pair',src:0,collapsed:false,menu:false,scope:[0,1,2],strict:false,draft:'',saved:new Set(),votes:new Map(),admin:false,library:'docs',compact:false,trace:null,task:0,lab:0};
+const current=()=>s.turn;
+const recentTurns=()=>[...samples.slice(5).reverse(),...samples.slice(0,5)].slice(0,6);
+const refName=i=>docs[i].title;
+const position=i=>`${docs[i].v} · 第 ${docs[i].page} 页`;
+function rail(){
+ const nav=key=>btn('go:'+key,icon(sections[key][1],18)+sections[key][0],'navitem '+(s.page===key?'current':''),s.page===key?'aria-current="page"':'');
+ const list=keys=>keys.map(nav).join('');
+ const inDev=s.page==='chat'&&s.mode==='dev';
+ return `<aside class="rail" aria-label="主导航"><div class="identity">${mark}DeepBlue Brain${tool('fold',drawer.matches?'X':'PanelLeftClose','收起侧栏')}</div>
+ <div class="row new">${btn('new',icon('SquarePen')+'新建对话','primary grow')}${tool('search','Search','搜索会话和资料','btn')}</div>
+ <nav class="railscroll">${list(['home','library','chat','research'])}<h3>开发工具</h3>${list(['trace','lab'])}
+ ${inDev?`<h3>本轮资料范围</h3><section class="scope-list">${(current()?.scope||s.scope).map(i=>`<div><p class="row">${icon('FileText',15)}${refName(i)}</p><span class="muted">${docs[i].v}</span></div>`).join('')||'无可用资料'}</section>`:`<h3>最近会话</h3>${recentTurns().map(r=>btn('open:'+samples.indexOf(r),icon(r.blocked?'ShieldAlert':'MessageSquare',15)+`<span class="clip">${esc(r.title)}</span>`,'recent '+(current()===r&&s.page==='chat'?'on':''))).join('')}`}</nav>
+ <div class="foot">${s.admin?nav('admin'):''}${btn('go:profile',`<span class="avatar">林</span><span class="grow"><b>林知远</b><small>原型 v1 · 示例数据</small></span>${icon('Settings',17)}`,'user','aria-label="个人中心"')}</div></aside>`;
+}
+function bar(){
+ const chat=s.page==='chat', t=current();
+ return `<header class="bar"><div class="crumb">${drawer.matches||s.collapsed?tool('fold',drawer.matches?'Menu':'PanelLeftOpen','打开侧栏'):''}<strong>${sections[s.page][0]}</strong>${chat&&t?`<span class="row grow trail">${icon('ChevronRight',15)}<span class="muted clip">${esc(t.title)}</span>${!t.blocked?tool('save',s.saved.has(t)?'BookmarkCheck':'Bookmark',s.saved.has(t)?'取消收藏':'收藏会话',s.saved.has(t)?'on':'',16):''}</span>`:''}</div>
+ ${chat?tabs('mode',layouts,s.mode,'显示布局'):`<div class="meta">${icon('Layers3',15)} 设计原型 · 合成示例</div>`}</header>`;
+}
+function cite(i,t){
+ const no=t.ids.indexOf(i)+1;
+ if(!no) return '';
+ return btn('cite:'+i,no,'cite '+(s.mode==='pair'&&s.src===i?'sel':''),`aria-label="引用 ${no}，${refName(i)}" data-tip="${refName(i)} · ${position(i)}"`);
+}
+function answer(t){
+ const c=i=>cite(i,t);
+ if(t.error) return warning(t.error);
+ switch(t.idx){
+ case 0:return `<p>海洋通过海气交换吸收二氧化碳。当吸收量超过释放量时，海洋就成为<strong>碳汇</strong>。把碳从海面带到深处，主要靠两种机制：<strong>溶解度泵</strong>和<span class="tail"><strong>生物泵</strong>。${c(0)}</span></p>
+ <h2>溶解度泵：海水把碳带到深处</h2>
+ <p>冷水比暖水能溶解更多二氧化碳。在高纬度海区，表层海水冷却、密度增大，随之下沉，把溶解的无机碳<span class="tail">带入深海。${c(1)}</span></p>
+ <h2>生物泵：有机颗粒携带碳下沉</h2>
+ <p>浮游植物通过光合作用把无机碳转化为有机物。部分有机颗粒沉入深海，分解时<span class="tail">释放无机碳。${c(2)}</span></p>
+ <table class="matrix"><thead><tr><th>对比维度</th><th>溶解度泵</th><th>生物泵</th></tr></thead><tbody><tr><td>主要动力</td><td>海水冷却与下沉</td><td>光合作用与颗粒沉降</td></tr><tr><td>运输形态</td><td>溶解无机碳</td><td>颗粒有机碳</td></tr></tbody></table>`;
+ case 1:return `<p>会。在其他条件相同的情况下，海水温度升高，二氧化碳的溶解度就会<span class="tail">下降。${c(1)}</span></p><h2>能否估算变化幅度？</h2><p>这份讲义没有给出特定海域的温度、盐度和观测记录，无法估算实际吸收量会减少多少。</p>`;
+ case 2:return `<p>不一定。水团重新回到表层时，部分溶解的碳可能<span class="tail">回到大气。${c(1)}</span></p><p>有机颗粒也大多会在下沉时分解，只有少量碳最终埋藏在<span class="tail">海底沉积物中。${c(2)}</span></p><h2>资料没有给出统一的储存年限</h2><p>这两份资料都没有提供不同水团的周转时间，不能据此断言所有碳都能长期封存。</p>`;
+ default:return '<p>这个问题和资料范围没有匹配的预设回答。离线原型没有检索文档或调用模型。</p>';
+ }
+}
+function suggestions(indices){return indices.length?`<div class="suggest">${current()?'':'<h3>示例问题</h3>'}<div class="row">${indices.map(i=>btn('ask:'+i,esc(samples[i].q)+icon('ArrowUpRight',14))).join('')}</div></div>`:''}
+function story(t){
+ if(!t) return `<div class="empty">${mark}<h1>想从资料中了解什么？</h1><p class="muted">海洋科学 · 已选 ${s.scope.length} 份文档</p>${suggestions([0,1,2])}</div>`;
+ if(t.blocked) return `<h1>${t.q}</h1><br>${warning(t.error)}`;
+ return `<h1>${esc(t.q)}</h1><div class="meta byline">${btn('bound',icon('LibraryBig',15)+'海洋科学 · 本轮 '+t.scope.length+' 份资料'+icon('ChevronDown',13),'bound')}<span class="rule"></span>${t.strict?'严格回答':'智能回答'}<span class="rule"></span>${t.time}</div>
+ <div class="row voice">${mark}DeepBlue<span class="grow"></span>${t.demo?'<small>离线示例</small>':''}</div>
+ <div class="body">${answer(t)}</div><div class="actions">
+ ${t.ids.length?btn('cite:'+t.ids[0],icon('BookOpen',16)+t.ids.length+' 份来源'+icon('ChevronRight',13),'source')+'<i class="rule"></i>'+tool('copy','Copy','复制回答')+tool('vote:yes','ThumbsUp','有帮助',s.votes.get(t)==='yes'?'on':'')+tool('vote:no','ThumbsDown','需要核对',s.votes.get(t)==='no'?'on':''):btn('retry',icon('RotateCcw',15)+'修改问题','link')}
+ ${t.id?s.mode==='dev'?tool('trace','Activity','查看本次运行'):tool('more','Ellipsis','更多操作'):''}${t.ids.length?'<span class="grow"></span>'+btn('toResearch',icon('Telescope',16)+'深入研究','link'):''}</div>${suggestions(t.next)}`;
+}
+function composer(){return `<div class="measure composer-area"><div class="composer"><textarea id="q" maxlength="500" aria-label="提问" placeholder="${current()?'继续提问，或核对资料中的细节…':'向海洋科学知识库提问…'}">${esc(s.draft)}</textarea><div class="tools">${btn('scope',icon('LibraryBig',15)+'海洋科学 · '+s.scope.length+icon('ChevronDown',13))}${btn('strategy',icon(s.strict?'BookOpen':'Waves',15)+(s.strict?'严格回答':'智能回答')+icon('ChevronDown',13))}${btn('send',icon('ArrowUp',19),'primary','aria-label="发送问题" '+(s.draft.trim()?'':'disabled'))}</div></div></div>`}
+
+// A self-contained textbook figure for the synthetic source, not a retrieved page.
+function drawOcean(canvas){
+ if(!canvas || canvas.dataset.drawn) return;
+ canvas.dataset.drawn='1'; const g=canvas.getContext('2d'); g.scale(2,2);
+ let seed=12;const rnd=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+ const fill=(p,c)=>{g.fillStyle=c;g.fill(new Path2D(p))};
+ const line=(p,c,w=1)=>{g.strokeStyle=c;g.lineWidth=w;g.stroke(new Path2D(p))};
+ const grad=(from,to,stops)=>{const v=g.createLinearGradient(0,from,0,to);stops.forEach(([n,c])=>v.addColorStop(n,c));return v};
+ g.fillStyle=grad(0,90,[[0,'#9cd9f6'],[1,'#fff8df']]);g.fillRect(0,0,600,300);
+ for(let i=0;i<25;i++){const x=(i%2?46:537)+rnd()*90-50,y=47+rnd()*14;g.fillStyle='#ffffff75';g.beginPath();g.ellipse(x,y,16+rnd()*26,2+rnd()*6,0,0,7);g.fill()}
+ for(let j=0;j<3;j++){
+ let p='M0 100';for(let x=0;x<=600;x+=2){let y=97-(Math.max(0,Math.abs(x-314)-128))*(.31-j*.056)*(1+Math.sin(x/27+j)*.24+Math.sin(x/7)*.11)+rnd()*3+j*4;p+=' L'+x+' '+y}fill(p+' L600 100Z',['#95c5d7','#609eba','#336f91'][j])}
+ const surf=x=>91+Math.sin(x/33)*3+Math.sin(x/9)*1.5+Math.cos(x/4)*1.1;
+ let wave='M0 90';for(let x=0;x<=600;x++)wave+=' L'+x+' '+surf(x);
+ fill(wave+' L600 300L0 300Z',grad(88,300,[[0,'#55d9df'],[.13,'#1ba8c8'],[.56,'#1167a1'],[1,'#0c366b']]));
+ for(let i=0;i<90;i++){let x=rnd()*600;fill(`M${x} 95 l${7+rnd()*25} 0 -78 ${80+rnd()*130}Z`,'#bffeff09')}
+ for(let i=0;i<520;i++){let x=rnd()*600,y=surf(x)+rnd()**2*20;line(`M${x} ${y}l${rnd()*14+2} 0`,'#e4ffff62',rnd()*2)}
+ line(wave,'#fff',2);
+ for(let i=0;i<950;i++){const x=rnd()*600,y=115+rnd()*175;g.fillStyle='#e6feff54';g.fillRect(x,y,1.45,1.45)}
+ for(let i=0;i<140;i++){let x=432+(rnd()-.5)*153,y=110+Math.pow(rnd(),2)*142;g.fillStyle=i%3?'#8de4ba':'#f9ebad';g.beginPath();g.ellipse(x,y,rnd()*4+1,rnd()*2+.8,rnd()*5,0,7);g.fill()}
+ fill('M0 144 Q36 158 61 236T200 284Q281 264 341 278T500 255 Q532 248 565 189L600 169V300H0Z','#154274');
+ fill('M0 181 Q34 216 50 258T225 292Q280 279 360 289T500 276 Q545 278 600 206V300H0Z','#102f59');
+ const label=(x,y,txt,color='#fff',size=21)=>{g.fillStyle=color;g.font='600 '+size+'px "Microsoft YaHei UI", sans-serif';g.textAlign='center';g.fillText(txt,x,y)};
+ label(300,38,'大气 CO₂','#265578',24);
+ for(let x of [167,434]){line(`M${x} 43v38`,'#32628a',3);fill(`M${x-7} 73h14l-7 11z`,'#32628a')}
+ line('M165 118C145 152 117 218 193 232S260 231 271 231','#e0ffff',4);fill('M264 222l18 8 -16 10Z','#e0ffff');
+ line('M434 118L434 230','#edffff',4);fill('M425 222h18l-9 16Z','#eaffff');
+ label(220,180,'溶解度泵');label(373,180,'生物泵');label(299,266,'深 层 海 水','#b7ebfc',18);
+}
+function paper(i,full=false){
+ const d=docs[i];
+ return `<article class="paper"><h3>${d.head}</h3><p>${d.lead}<mark>${d.hit}</mark>${full?d.tail:''}</p>${i===0?'<figure><canvas width="1200" height="600" role="img" aria-label="大气中的二氧化碳经溶解度泵和生物泵输送到深层海水"></canvas><figcaption>图 2-1　海洋碳泵作用示意图</figcaption></figure>':full?'':`<p>${d.tail}</p>`}</article>`;
+}
+function refs(t){
+ return t.ids.map((i,n)=>{
+ const selected=i===s.src;
+ return `<section class="ref" id="source-${i}">${btn('ref:'+i,`<span class="num ${selected?'sel':''}">${n+1}</span><span class="grow"><b>${refName(i)}</b><small>${position(i)}</small></span>${icon(selected?'ChevronUp':'ChevronDown',16)}`,'refbtn',`aria-expanded="${selected}"`)}${selected?`<div class="extract"><div class="claim"><small>回答原句</small><p></p></div>${paper(i)}<div class="row spread">${btn('paper:'+i,'查看原文'+icon('ArrowUpRight',14),'link')}${tool('quote:'+i,'Copy','复制引文', '',15)}</div></div>`:''}</section>`;
+ }).join('');
+}
+function steps(t){
+ const trace=t.id==='DB-82C4'?['检索召回','向量与关键词检索合并后，共 12 个候选片段。','上下文选择','6 个片段进入重排，3 个片段送入模型。']:['检索召回','候选数量未记录。','上下文选择',t.error?'上下文未记录。':t.ids.length+' 个片段送入模型。'];
+ const lines=[['范围确认','海洋科学 · '+t.scope.length+' 份文档 · '+(t.strict?'严格回答':'智能回答')],trace.slice(0,2),trace.slice(2),t.error?['完成未确认',t.error]:['回答完成',t.ids.length+' 处引用，尚未逐句验证。']];
+ return `<ul class="steps">${lines.map(([k,v],i)=>`<li>${icon(t.error&&i===3?'CircleAlert':'CircleCheck',17)}<strong>${k}</strong><p>${v}</p></li>`).join('')}</ul>`;
+}
+function docline(i,n){return btn('paper:'+i,`<span class="num">${n+1}</span><span class="grow">${refName(i)}<small>${position(i)}</small></span>${icon('ArrowUpRight',15)}`,'docline')}
+function inspector(t){
+ const dev=s.mode==='dev',available=t&&!t.blocked;
+ return `<aside class="inspector" aria-label="${dev?'开发分析':'引用来源'}"><div class="refhead">${icon(dev?'Activity':'BookOpen',18)}<h2>${dev?'运行分析':'引用来源'}</h2>${!dev&&available?`<span class="count">${t.ids.length}</span>`:''}<span class="grow"></span>${dev&&t?.id?tool('trace','Maximize2','打开运行追踪','',15):''}${tool('back','X','返回回答', '',18)}</div>
+ <div class="refscroll">${!available||(!dev&&!t.ids.length)||(dev&&!t.id)?`<div class="no-source">${icon('FileClock',27)}${t?.blocked?'来源已不可访问':!t?'暂无问答记录':dev?'离线示例没有运行记录':t.error?'未确认引用':'暂无可用引用'}${btn('back','返回问答','link')}</div>`:dev?`<section class="tech"><div class="meta spread"><code>${t.id}</code><span class="status ${t.error?'warm':'good'}">${t.error?'未确认':'已完成'}</span></div>${steps(t)}${t.ids.length?'<h3>本次引用</h3>'+t.ids.map(docline).join(''):''}${btn('trace','完整运行记录'+icon('ArrowUpRight',15),'link space')}</section>`:refs(t)}</div></aside>`;
+}
+function chat(){
+ const t=current();
+ return `<section class="shell ${s.mode==='read'?'solo':''}"><section class="mainchat"><div class="thread"><div class="measure story">${story(t)}</div></div>${composer()}</section>${s.mode==='read'?'':inspector(t)}</section>`;
+}
+
+const title=(h,sub,actions='')=>`<div class="title row spread"><div><h1>${h}</h1><p>${sub}</p></div>${actions}</div>`;
+const state=(label,clr='good')=>`<span class="state ${clr}">${label}</span>`;
+const entry=(a,i,h,sub,tag='')=>btn(a,`${i}<span class="grow"><b>${esc(h)}</b><span class="meta">${esc(sub)}</span></span>${tag}${icon('ChevronRight',16)}`,'entry');
+const rows=html=>`<section class="entries">${html||'<div class="notfound">暂无记录</div>'}</section>`;
+const fileIcon=i=>`<span class="fileicon ${i===2?'doc':''}">${icon('FileText',19)}</span>`;
+const historyRow=t=>entry('open:'+samples.indexOf(t),icon(t.blocked?'ShieldAlert':'MessageSquare'),t.title,t.blocked?'授权已变更':'海洋科学 · '+t.time,t.error?state(t.blocked?'不可访问':'未确认','warm'):state(t.ids.length+' 份来源','muted'));
+function home(){
+ return title('林知远的工作台','个人空间 · 海洋科学',btn('new',icon('SquarePen',16)+'新建对话','primary'))+
+ `<div class="two-col"><div><h2>正在进行</h2>${rows(entry('go:research',icon('Telescope'),'两种碳泵的储碳条件','研究任务 · 缺少观测数据',state('待补充','warm'))+entry('failed',icon('FileClock'),'物理海洋学讲义.pdf','版本 v3 更新失败',state('v2 可用')))}</div><div><h2>我的知识库</h2>${rows(entry('go:library',icon('LibraryBig'),'海洋科学','3 份已发布文档 · 所有者',state('12 月 10 日','muted')))}</div></div><h2>最近会话</h2>${rows(recentTurns().map(historyRow).join(''))}${s.saved.size?'<h2>已收藏</h2>'+rows([...s.saved].map(historyRow).join('')):''}`;
+}
+function library(){
+ return title('海洋科学','个人知识库 · 所有者 · 3 份文档',btn('new',icon('MessagesSquare',16)+'在库中提问','primary'))+tabs('library',[['docs','文档'],['jobs','处理记录'],['people','成员']],s.library,'知识库管理')+
+ (s.library==='docs'?rows(docs.map((d,i)=>entry('paper:'+i,fileIcon(i),d.title,d.v+' · '+d.date,state('已发布'))).join('')):s.library==='jobs'?rows(entry('failed',fileIcon(1),refName(1),'v3 · 12 月 11 日',state('解析失败','warm'))+docs.map((d,i)=>entry('paper:'+i,fileIcon(i),d.title,d.v+' · '+d.date,state('发布完成'))).join('')):rows('<div class="entry"><span class="avatar">林</span><span class="grow">林知远（我）</span>所有者</div>'));
+}
+function research(){
+ const r=s.research,ids=r?r.scope:[0,1,2];
+ return title(r?esc(r.q):'两种碳泵的储碳条件','海洋科学 · '+ids.length+' 份资料 · '+(r?'研究草稿':'任务 R-012'),r?btn('go:chat',icon('ArrowLeft',15)+'返回原问','btn'):btn('go:library',icon('LibraryBig',15)+'查看资料库','btn'))+
+ (r?`<h2>研究范围</h2>${rows(ids.map(docline).join(''))}<h2>交付形式</h2><p>按结论列出原文、分歧与待确认项。</p><div class="details">研究尚未启动。离线草稿不会调用模型或新增运行。</div>${btn('task','查看示例任务'+icon('ArrowRight',15),'link')}`:
+ `<div class="two-col"><div><h2>研究进度</h2><ul class="steps"><li>${icon('CircleCheck')}<strong>核对定义</strong><p>两种碳泵都将碳输送至深层海水。</p></li><li>${icon('CircleCheck')}<strong>逐项比较</strong><p>分别核对碳的形态、输送方式与去向。</p></li><li>${icon('CircleAlert')}<strong class="warm">等待补充观测范围</strong><p>还不能比较特定海域的年储碳量。</p></li></ul></div><div><h2>已有材料</h2>${rows(ids.map(docline).join(''))}</div></div><h2>待确认的问题</h2>${warning('资料中没有同一海域、同一年度的观测数据。需要先确定海域和年份，再补充原始观测记录。')}<div class="space">${btn('open:0','查看相关问答'+icon('ArrowUpRight',15),'link')}</div>`);
+}
+function tracePage(){
+ const t=s.trace;
+ if(!t)return title('我的运行记录','个人问答 · 合成记录')+rows(samples.filter(r=>r.id).map(r=>entry('run:'+samples.indexOf(r),icon('Activity'),r.title,r.id+' · '+r.time,state(r.error?'未确认':'已完成',r.error?'warm':'good'))).join(''));
+ return btn('go:trace',icon('ArrowLeft',15)+'全部运行','link')+`<div class="space">${title(esc(t.title),t.id+' · '+t.time,btn('return:'+samples.indexOf(t),'回到原消息'+icon('ArrowUpRight',15),'btn'))}</div>${t.error?warning(t.error):''}<div class="two-col"><div><h2>执行路径</h2>${steps(t)}</div><div><h2>原始问题</h2><p>${esc(t.q)}</p><h2 class="blockTitle">引用片段</h2>${rows(t.ids.map(docline).join(''))}</div></div>`;
+}
+function lab(){
+ const choices=[['0','全部样本'],['1','退化样本']];
+ const cases=[['Q01','海洋碳汇的定义','命中','命中'],['Q02','温度对溶解度的影响','未命中','命中'],['Q03','深海储碳时长','命中','未命中'],['Q04','碳的运输形态','未命中','命中']];
+ return title('检索策略对照','合成示例集 S-04 · 同一语料快照 · 4 题 · Top 3 证据命中')+`<table class="matrix"><thead><tr><th>方案</th><th>命中</th><th>失败</th><th>命中率</th></tr></thead><tbody><tr><td>向量检索</td><td>2 / 4</td><td>0</td><td>50%</td></tr><tr><td>混合检索</td><td>3 / 4</td><td>0</td><td>75%</td></tr></tbody></table>${warning('混合检索多命中 1 题，但 Q03 出现退化。4 道示例题不足以确定默认方案。')}<h2>逐题对照</h2>${tabs('lab',choices,String(s.lab),'样本筛选')}${rows(cases.filter((_,i)=>!s.lab||i===2).map(([id,q,a,b])=>entry('case:'+id,icon('ClipboardList'),id+' · '+q,'向量：'+a+'　混合：'+b,state(a===b?'持平':a==='命中'?'退化':'改善',a===b?'muted':a==='命中'?'warm':'good'))).join(''))}`;
+}
+function profile(){
+ return title('林知远','个人空间 · '+(s.admin?'系统管理员':'普通用户'))+`<h2>阅读偏好</h2><div class="pref"><span>回答正文</span>${tabs('density',[['normal','标准 15px'],['small','紧凑 14px']],s.compact?'small':'normal','正文字号')}</div><div class="pref"><span>问答布局</span>${tabs('mode',layouts,s.mode,'显示布局')}</div><div class="pref"><span>示例身份<small>仅用于本地界面预览</small></span>${tabs('role',[['member','普通用户'],['admin','系统管理员']],s.admin?'admin':'member','示例身份')}</div>${s.admin?btn('go:admin','打开系统管理'+icon('ArrowRight',16),'link space'):''}<h2>已收藏</h2>${rows([...s.saved].map(historyRow).join(''))}${btn('go:chat',icon('ArrowLeft',15)+'回到问答','link space')}`;
+}
+function admin(){
+ if(!s.admin) return warning('仅系统管理员可访问。');
+ return title('系统管理','示例环境 · 仅显示脱敏服务记录',btn('go:profile','个人中心','btn'))+`<h2>服务状态</h2>${rows(['问答服务','索引服务','任务处理'].map((x,i)=>`<div class="entry">${icon('Database')}<span class="grow">${x}</span>${state(i===2?'有异常':'就绪',i===2?'warm':'good')}</div>`).join(''))}<h2>任务异常</h2>${rows(entry('incident',icon('CircleAlert'),'JOB-7301','解析阶段 · 12 月 11 日',state('解析失败','warm')))}`;
+}
+const pages={home,library,research,trace:tracePage,lab,profile,admin};
+
+const modal=$('#modal');let noticeTimer,tipTimer;
+function toast(msg){
+ const el=$('#notice');el.textContent=msg;el.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>el.hidden=true,2300);
+}
+function dialog(title,html,cls=''){
+ modal.className=cls;modal.innerHTML=`<div class="bar"><h2 id="dtitle">${esc(title)}</h2>${tool('close','X','关闭')}</div><div class="inside">${html}</div>`;
+ if(!modal.open) modal.showModal();modal.scrollTop=0;modal.querySelectorAll('canvas').forEach(drawOcean);
+}
+function find(keyword=''){
+ const has=x=>x.toLowerCase().includes(keyword.toLowerCase().trim());
+ $('#results').innerHTML=docs.map((d,i)=>has(d.title)?docline(i,i):'').join('')+samples.filter(r=>has(r.title)||has(r.q)).map(historyRow).join('')||'<p class="notfound">没有匹配的会话或资料</p>';
+}
+function pickScope(){
+ dialog('下一问的资料范围',`<p class="muted">海洋科学 · 已发布版本</p>${docs.map((d,i)=>`<label class="choice"><input type="checkbox" name="doc" value="${i}" ${s.scope.includes(i)?'checked':''}><span><b>${d.title}</b><small>${d.v} · ${d.date}</small></span></label>`).join('')}<div class="wideLink space">${btn('go:library','知识库管理'+icon('ArrowUpRight',14),'link')}${btn('apply','应用范围','primary')}</div>`);
+}
+function pickStrategy(){
+ dialog('下一问的回答策略',`<label class="choice"><input type="radio" name="strategy" value="smart" ${s.strict?'':'checked'}><span><b>智能回答</b><small>资料优先，通用知识单独列出</small></span></label><label class="choice"><input type="radio" name="strategy" value="strict" ${s.strict?'checked':''}><span><b>严格回答</b><small>只依据已选资料，不作额外补充</small></span></label><div class="row space">${btn('useStrategy','确认','primary grow')}</div>`);
+}
+async function copyText(content){
+ try{await navigator.clipboard.writeText(content);toast('已复制')}catch{dialog('复制内容',`<textarea class="field" rows="7" readonly>${esc(content)}</textarea>`);$('.field').select()}
+}
+const app=$('#app');
+function render(focus){
+ const snap=$('.thread');if(snap&&snap.clientHeight)s.lastScroll=snap.scrollTop;
+ const railTop=$('.railscroll')?.scrollTop||0;
+ const pos=$('.page')?.scrollTop||0;
+ const inMenu=drawer.matches&&s.menu;
+ if(s.prev!==s.turn){s.prev=s.turn;s.lastScroll=0}
+ app.className=[!drawer.matches&&s.collapsed?'fold':'',inMenu?'open':'',s.compact?'compact':''].join(' ');
+ app.innerHTML=rail()+(inMenu?btn('fold','','shade','aria-label="关闭导航" tabindex="-1"'):'')+`<main ${inMenu?'inert':''}>${bar()}${s.page==='chat'?chat():`<div class="page"><div class="container">${pages[s.page]()}</div></div>`}</main>`;
+ if($('.thread'))$('.thread').scrollTop=s.lastScroll||0;
+ if($('.page')&&s.prevPage===s.page)$('.page').scrollTop=pos;
+ s.prevPage=s.page;
+ $('.railscroll').scrollTop=railTop;
+ app.querySelectorAll('canvas').forEach(drawOcean);
+ const claim=$('.claim p');
+ if(claim){const para=$(`.body [data-a="cite:${s.src}"]`)?.closest('p')?.cloneNode(true);para?.querySelector('.cite')?.remove();claim.textContent=para?.textContent||''}
+ const focusTarget=focus&&$(focus);if(focusTarget)focusTarget.focus({preventScroll:true});
+ if(s.mode==='pair'&&s.src>=0){const el=$('#source-'+s.src);if(el&&el.getBoundingClientRect().bottom>innerHeight)el.scrollIntoView({block:'start'})}
+}
+function openTurn(t,restore=false){
+ s.page='chat';s.menu=false;if(s.turn!==t)s.src=t?.ids[0]??-1;s.turn=t;s.draft='';
+ if(t&&!t.blocked){s.scope=[...t.scope];s.strict=t.strict}
+ if(!restore&&(narrow.matches||!t||!t.ids.length))s.mode='read';
+ render(t?null:'#q');
+}
+function send(q){
+ if(!q.trim())return;
+ const base=samples.slice(0,3).find(t=>t.q===q.trim()&&t.ids.every(i=>s.scope.includes(i)));
+ const record={idx:base?.idx??-1,title:base?.title||q.trim(),q:q.trim(),time:'刚刚',scope:[...s.scope],strict:s.strict,ids:base?.ids||[],next:base?.next||[0,1,2],demo:true};
+ samples.push(record);openTurn(record);
+}
+function showTip(e){
+ const b=e.target.closest('[data-tip]');if(!b||modal.open)return;
+ clearTimeout(tipTimer);tipTimer=setTimeout(()=>{
+ if(!b.isConnected)return;const tip=$('#tip');tip.textContent=b.dataset.tip;tip.hidden=false;
+ const r=b.getBoundingClientRect();tip.style.left=Math.max(6,Math.min(innerWidth-tip.offsetWidth-6,r.x+r.width/2-tip.offsetWidth/2))+'px';tip.style.top=(r.y>58?r.y-tip.offsetHeight-7:r.bottom+7)+'px';
+ },360);
+}
+function hideTip(){clearTimeout(tipTimer);$('#tip').hidden=true}
+for(const event of ['mouseover','focusin']) document.addEventListener(event,showTip);
+for(const event of ['mouseout','focusout','scroll','pointerdown']) document.addEventListener(event,hideTip,true);
+document.addEventListener('input',e=>{
+ if(e.target.id==='q'){s.draft=e.target.value;$('[data-a="send"]').disabled=!s.draft.trim()}
+ if(e.target.id==='search')find(e.target.value);
+ if(e.target.name==='doc')$('[data-a="apply"]').disabled=!$('input[name=doc]:checked');
+});
+document.addEventListener('keydown',e=>{
+ if(e.isComposing)return;
+ if(e.key==='Escape'&&!modal.open){if(s.menu){s.menu=false;render('main [data-a="fold"]')}else if(s.page==='chat'&&s.mode!=='read')backToAnswer()}
+ if(e.target.id==='q'&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();send(s.draft)}
+});
+function backToAnswer(){s.mode='read';render(s.src>=0?`.cite[data-a="cite:${s.src}"]`:'[data-a="mode:read"]')}
+function act(a,value,b){
+ const i=Number(value),t=current();
+ const focus=`[data-a="${b.dataset.a}"]`;
+ switch(a){
+ case 'close':modal.close();return;
+ case 'fold':if(drawer.matches){s.menu=!s.menu;render(s.menu?'.rail [data-a="fold"]':'main [data-a="fold"]')}else{s.collapsed=!s.collapsed;render(s.collapsed?'main [data-a="fold"]':'.rail [data-a="fold"]')}return;
+ case 'new':openTurn(null);return;
+ case 'open':case 'return':modal.close();openTurn(samples[i],a==='return'&&!narrow.matches);return;
+ case 'search':dialog('搜索', '<input class="field" id="search" aria-label="搜索会话或资料" placeholder="搜索会话或资料…" autocomplete="off"><div id="results"></div>');find();$('#search').focus();return;
+ case 'go':modal.close();if(value==='admin'&&!s.admin)return;s.page=value;s.menu=false;s.trace=null;if(value==='research')s.research=null;break;
+ case 'mode':s.mode=value;if(s.src<0)s.src=t?.ids[0]??-1;render(focus);return;
+ case 'back':backToAnswer();return;
+ case 'cite':case 'ref':s.mode='pair';s.src=a==='ref'&&s.src===i?-1:i;render(a==='ref'||narrow.matches?`[data-a="ref:${i}"]`:focus);return;
+ case 'paper':dialog(refName(i),`<div class="meta spread">${position(i)}<span>原文节选 · 合成示例</span></div>${paper(i,true)}`,'sheet');return;
+ case 'save':if(s.saved.has(t))s.saved.delete(t);else s.saved.add(t);toast(s.saved.has(t)?'已加入收藏':'已取消收藏');render(focus);return;
+ case 'vote':if(s.votes.get(t)===value)s.votes.delete(t);else s.votes.set(t,value);toast(s.votes.has(t)?'本页已标记':'已撤销标记');render(focus);return;
+ case 'copy':copyText($('.body').innerText+'\n'+t.ids.map((n,k)=>'['+(k+1)+'] '+refName(n)+' · '+position(n)).join('\n'));return;
+ case 'quote':copyText(docs[i].hit+'\n'+refName(i)+' · '+position(i));return;
+ case 'ask':send(samples[i].q);return;
+ case 'send':send(s.draft);return;
+ case 'retry':s.draft=t.q;render('#q');return;
+ case 'bound':dialog('本轮资料范围',`<p class="muted">海洋科学 · ${t.strict?'严格回答':'智能回答'} · ${t.scope.length} 份资料</p>${rows(t.scope.map((j)=>entry('paper:'+j,fileIcon(j),refName(j),docs[j].v,state(t.ids.includes(j)?'已引用':'未引用','muted'))).join(''))}`);return;
+ case 'more':dialog('本次回答',entry('trace',icon('Activity'),'查看本次运行',t.id));return;
+ case 'scope':pickScope();return;
+ case 'strategy':pickStrategy();return;
+ case 'apply':s.scope=$$('input[name=doc]:checked').map(el=>Number(el.value));modal.close();render('#q');return;
+ case 'useStrategy':s.strict=$('input[name=strategy]:checked').value==='strict';modal.close();render('#q');return;
+ case 'toResearch':s.research=t;s.page='research';break;
+ case 'task':s.research=null;break;
+ case 'trace':case 'run':modal.close();s.trace=a==='trace'?t:samples[i];s.page='trace';break;
+ case 'library':s.library=value;render(focus);return;
+ case 'failed':dialog('新版解析失败',warning('v3 未发布，当前仍使用 v2。')+`<p class="space">物理海洋学讲义.pdf 未提取到正文。请检查原件是否包含可选取的文字。</p>${btn('paper:1','查看当前版本'+icon('ArrowUpRight',14),'link space')}`);return;
+ case 'incident':dialog('JOB-7301',warning('解析失败 · NO_TEXT')+'<p class="space">未提取到正文，未发布新版本。</p>');return;
+ case 'lab':s.lab=i;render(focus);return;
+ case 'case':dialog('样本 '+value,`<div class="meta">独立合成基准 · 前 3 条候选</div><h2 class="space">目标段落排名</h2><p class="space">${({Q01:'向量第 1 名，混合第 1 名。',Q02:'向量第 5 名，混合第 2 名。',Q03:'向量第 2 名，混合第 4 名。混合检索把目标段落排到了截断位置之后。',Q04:'向量第 6 名，混合第 3 名。'})[value]}</p>`);return;
+ case 'role':s.admin=value==='admin';render(focus);return;
+ case 'density':s.compact=value==='small';render(focus);return;
+ }
+ render();
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button[data-a]');if(!b)return;
+ hideTip();const [a,v]=b.dataset.a.split(':');act(a,v,b);
+});
+modal.addEventListener('click',e=>{if(e.target===modal&&e.clientX!==0){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)modal.close()}});
+for(const media of [drawer,narrow])media.addEventListener('change',()=>{s.menu=false;if(narrow.matches)s.mode='read';render()});
+render();
+
+
+</script>
+</body>
+</html>

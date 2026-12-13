@@ -6,7 +6,6 @@
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 import json
-import re
 
 try:
     from .logger import get_logger
@@ -27,6 +26,71 @@ class Citation:
     source_doc: str    # 来源文档编号（如doc_1）
     source_file: str   # 来源文件名
     confidence: float = 1.0  # 置信度
+
+
+class InlineCitations:
+    """增量读取 [doc_N]，只保留未闭合的标记，编号与传输分包无关。"""
+    _prefix = '[doc_'
+
+    def __init__(self, documents):
+        self.documents = {f'doc_{i}': d for i, d in enumerate(documents, 1)}
+        self.numbers = {}
+        self.sources = []
+        self._chunks = {}
+        self._pending = ''
+        self._oversized = False
+        self.has_body = False
+
+    def _reference(self, name):
+        doc = self.documents.get(name)
+        if doc is None:
+            return ''
+        key = doc.get('id') or name
+        if key not in self._chunks:
+            self.sources.append(name)
+            self._chunks[key] = len(self.sources)
+        self.numbers[name] = self._chunks[key]
+        return f'[{self.numbers[name]}]'
+
+    def feed(self, text: str) -> str:
+        output = []
+        for char in text:
+            pending = self._pending
+            if self._oversized:
+                if char.isdecimal():
+                    continue
+                self._oversized = False
+                if char == ']':
+                    continue
+            if pending.startswith(self._prefix):
+                if char.isdecimal():
+                    if len(pending) >= 24:
+                        self._oversized = True
+                        self._pending = ''
+                    else:
+                        self._pending += char
+                    continue
+                if char == ']' and pending != self._prefix:
+                    output.append(self._reference(pending[1:]))
+                    self._pending = ''
+                    continue
+            elif self._prefix.startswith(pending + char):
+                self._pending += char
+                continue
+            if pending:
+                self.has_body = True
+                output.append(pending)
+            self._pending = '[' if char == '[' else ''
+            if not self._pending:
+                self.has_body |= not char.isspace()
+                output.append(char)
+        return ''.join(output)
+
+    def finish(self) -> str:
+        # 保留普通未闭合文本，不为其分配证据。
+        tail, self._pending = self._pending, ''
+        self.has_body |= bool(tail.strip())
+        return tail
 
 
 class CitationManager:
@@ -162,83 +226,13 @@ class CitationManager:
                 'error': '文档列表为空'
             }
 
-        # 映射doc_id到实际文档
-        doc_map = {
-            f"doc_{i+1}": doc
-            for i, doc in enumerate(documents)
-        }
-
-        # 提取所有引用标记 [doc_X]
-        citation_pattern = r'\[doc_(\d+)\]'
-        citations = []
-        cited_docs = set()
-
-        # 找到所有引用
-        for match in re.finditer(citation_pattern, response):
-            doc_id = f"doc_{match.group(1)}"
-            if doc_id in doc_map:
-                cited_docs.add(doc_id)
-
-        # 按首次出现顺序给每个被引 chunk 分配稳定编号。
-        # 同一 chunk 多次被引用共享同一个编号 —— 这是关键：
-        # 此前每个 [doc_X] 都被替换成 "[来源: 文件名]"，同一 chunk 被引三次
-        # 就出现三段冗长且重复的文本，既占版面又不传达新信息。
-        #
-        # 编号按 chunk_id 而非 doc_X 去重：不同 doc_X 可能指向同一 chunk
-        # （检索返回重复项时），此时也应共享编号。
-        chunk_to_number: Dict[str, int] = {}
-        doc_to_number: Dict[str, int] = {}
-
-        for match in re.finditer(citation_pattern, response):
-            doc_id = f"doc_{match.group(1)}"
-            doc = doc_map.get(doc_id)
-            if doc is None:
-                continue
-            chunk_key = doc.get('id') or doc['metadata'].get('file', doc_id)
-            if chunk_key not in chunk_to_number:
-                chunk_to_number[chunk_key] = len(chunk_to_number) + 1
-            doc_to_number[doc_id] = chunk_to_number[chunk_key]
-
-        # citations 按编号顺序返回，前端据此渲染末尾来源列表。
-        # 每个编号只出现一条，不再按 doc_X 重复。
-        number_to_doc: Dict[int, str] = {}
-        for doc_id, number in doc_to_number.items():
-            number_to_doc.setdefault(number, doc_id)
-
-        for number in sorted(number_to_doc):
-            doc = doc_map[number_to_doc[number]]
-            citations.append(Citation(
-                sentence="",  # 内联模式下不需要具体句子
-                source_doc=number_to_doc[number],
-                source_file=doc['metadata'].get('file', 'unknown'),
-                confidence=1.0
-            ))
-
-        # 格式化答案：把 [doc_X] 换成紧凑角标 [n]。
-        # 只做编号映射，不拼接文件名 —— 呈现形式交给前端决定，
-        # 后端在这里塞长文本会让展示层无法改样式。
-        def replace_citation(match):
-            doc_id = f"doc_{match.group(1)}"
-            number = doc_to_number.get(doc_id)
-            return f"[{number}]" if number else ""
-
-        formatted_answer = re.sub(citation_pattern, replace_citation, response)
-
-        result = {
-            'answer': response,  # 保留原始答案（带[doc_X]标记）
-            'citations': citations,
-            'formatted_answer': formatted_answer,  # 紧凑角标形式 [1][2]
-            'parse_success': True,
-            'cited_count': len(chunk_to_number),
-            # doc_X -> 角标编号，供上层把 citations 与文本标记对齐
-            'doc_numbers': doc_to_number,
-        }
-
-        logger.info(
-            f"内联引用解析成功：{len(chunk_to_number)} 个唯一 chunk，"
-            f"{len(doc_to_number)} 个 doc 编号"
-        )
-        return result
+        parser = InlineCitations(documents)
+        formatted = parser.feed(response) + parser.finish()
+        citations = [Citation(sentence='', source_doc=name,
+                              source_file=parser.documents[name].get('metadata', {}).get('file', 'unknown'))
+                     for name in parser.sources]
+        return dict(answer=response, citations=citations, formatted_answer=formatted,
+                    parse_success=True, cited_count=len(citations), doc_numbers=parser.numbers)
 
     def parse_citation_response(
         self,

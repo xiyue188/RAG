@@ -1,29 +1,17 @@
-import type { LogEntry, KnowledgeFile } from '@/types';
+import type { LogEntry, KnowledgeFile, AnswerSource, AnswerStatus } from '@/types';
 
-// 初始欢迎日志
-export const INITIAL_LOGS_WELCOME: LogEntry[] = [
-  {
-    id: 'init-1',
-    timestamp: Date.now(),
-    type: 'info',
-    stage: 'SYS',
-    message: 'System Initialized. Kernel v4.2.0 active.'
-  },
-  {
-    id: 'init-2',
-    timestamp: Date.now() + 100,
-    type: 'success',
-    stage: 'SYS',
-    message: 'Vector Database connected.'
-  },
-  {
-    id: 'init-3',
-    timestamp: Date.now() + 200,
-    type: 'info',
-    stage: 'SYS',
-    message: 'FastAPI Backend ready at http://localhost:8000'
-  }
-];
+export const ANSWER_SOURCE: Record<AnswerSource, string> = {
+  documents: '已提供文档上下文，结论待核对',
+  general: '通用知识，未找到可用文档依据',
+  disabled: '通用知识，未启用检索',
+};
+
+export const ANSWER_STATUS: Record<AnswerStatus, string> = {
+  streaming: '正在接收', complete: '已完成', failed: '回答失败',
+  unconfirmed: '完成状态未确认', stopped: '已停止接收',
+};
+
+
 
 // 示例场景数据（医疗指南示例）
 const MEDICAL_GUIDE_TEXT = `

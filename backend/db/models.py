@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -34,6 +35,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -434,3 +436,34 @@ class IngestTask(Base):
     finished_at: Mapped[Optional[datetime]] = mapped_column(
         UtcDateTime, nullable=True
     )
+
+
+class Document(Base):
+    """Logical identity within one library. A filename is not a replacement token."""
+    __tablename__ = "documents"
+    __table_args__ = (UniqueConstraint("kb_id", "filename", name="uq_library_filename"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kb_id: Mapped[str] = mapped_column(String(36))
+    filename: Mapped[str] = mapped_column(String(512))
+
+
+class DocumentVersion(Base):
+    """Only verified versions are recorded. Retired versions keep their evidence IDs."""
+    __tablename__ = "document_versions"
+    __table_args__ = (
+        CheckConstraint("chunk_count > 0", name="ck_version_has_chunks"),
+        Index("uq_document_active_version", "document_id", unique=True,
+              sqlite_where=text("active = 1"), postgresql_where=text("active")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.id"))
+    active: Mapped[bool] = mapped_column(
+        Boolean(create_constraint=True, name="ck_version_active"), default=False
+    )
+    source_sha256: Mapped[str] = mapped_column(String(64))
+    collection_name: Mapped[str] = mapped_column(String(512))
+    chunk_count: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+    task_id: Mapped[Optional[str]] = mapped_column(ForeignKey("ingest_tasks.id"), unique=True)

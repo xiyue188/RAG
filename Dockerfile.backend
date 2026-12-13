@@ -18,7 +18,7 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
 
 # 创建非root用户
 RUN useradd -m -u 1000 app && \
-    mkdir -p /app && \
+    mkdir -p /app/data && \
     chown -R app:app /app
 
 WORKDIR /app
@@ -51,12 +51,12 @@ ENV PATH=/home/app/.local/bin:$PATH
 # 切换到非root用户
 USER app
 
-# 健康检查
+# 就绪检查；/live 只表示进程存活。
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()" || exit 1
 
 # 暴露端口
 EXPOSE 8000
 
-# 启动命令
-CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 单副本：迁移和服务共用 config.DATABASE_URL。失败时保留退出码，不启动服务。
+CMD ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1"]

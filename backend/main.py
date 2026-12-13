@@ -3,21 +3,23 @@ FastAPI主应用
 六边形架构 - Web适配层入口点
 """
 
+import asyncio
 import sys
-import io
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from contextlib import asynccontextmanager
 
-# 解决Windows GBK编码问题
-if sys.platform == "win32":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
 
-# 添加项目根目录到路径（仅在入口点设置一次）
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from backend.cache import redis_client
+from backend.db import session as db_session
 from backend.settings import (
     CORS_ORIGINS, BACKEND_HOST, BACKEND_PORT,
     DATABASE_URL, RATE_LIMIT_PER_MINUTE,
@@ -25,56 +27,36 @@ from backend.settings import (
 from backend.rate_limit import RateLimitMiddleware
 from backend.env_validation import validate_env, get_env_info
 
-# 验证环境变量（启动时立即执行）
-validate_env()
-env_info = get_env_info()
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期管理
-
-    启动时只**探测**依赖，不因它们不可用而拒绝启动：
-
-    - 数据库不通 → 记日志继续。问答落库失败只记日志不影响回答，
-      会话回填失败退化为新会话；启动即退出反而让整个服务不可用。
-    - Redis 不通 → 同上，且这是设计要求：限流降级放行、缓存降级穿透。
-
-    **不在这里建表。** 建表只有 `alembic upgrade head` 一条路径 ——
-    启动时跑 `create_all` 会与迁移形成两个真相源，模型改了却只跑
-    create_all 就会得到旧表（它不更新已存在的表），而且多副本同时启动
-    时并发建表会互相撞上。
-    """
-    from backend.cache import redis_client
-    from backend.db import session as db_session
+    """未迁移只开放探针。显式升级后重启，避免接收无人消费的任务。"""
     from backend.services import ingest_service
 
-    db_ok = await db_session.healthcheck()
-    redis_ok = await redis_client.ping()
+    validate_env()
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(db_session.dispose_engine)
+        stack.push_async_callback(redis_client.close)
+        db_ok = await db_session.readiness()
+        redis_ok = await redis_client.ping()
+        if db_ok:
+            stack.push_async_callback(ingest_service.stop)
+            await ingest_service.start()
 
-    # 后台摄入：worker 消费上传队列；清扫器启动即扫一次，把上次进程
-    # 遗留的超时任务标 error，之后定期扫
-    await ingest_service.start()
-
-    print("=" * 60)
-    print("DeepBlue Intelligence API starting...")
-    print(f"  Docs:   http://localhost:{BACKEND_PORT}/docs")
-    print(f"  SSE:    http://localhost:{BACKEND_PORT}/api/v1/chat/stream")
-    print(f"  REST:   http://localhost:{BACKEND_PORT}/api/v1/chat/message")
-    print(f"  LLM:    {env_info['llm_provider']}")
-    print(f"  Rate Limit: {RATE_LIMIT_PER_MINUTE} requests/minute per IP")
-    # 只打方言，不打完整连接串 —— 后者含密码
-    print(f"  DB:     {DATABASE_URL.split('://')[0]} {'ok' if db_ok else 'unavailable'}")
-    print(f"  Redis:  {'ok' if redis_ok else 'unavailable (降级运行)'}")
-    print("=" * 60)
-
-    yield
-
-    # 反序关闭。不关连接池会在进程退出时报 "Event loop is closed" ——
-    # 连接的析构逻辑跑在已关闭的事件循环上。
-    await ingest_service.stop()
-    await redis_client.close()
-    await db_session.dispose_engine()
+        print("DeepBlue Intelligence API starting...")
+        print(f"  Docs:   http://localhost:{BACKEND_PORT}/docs")
+        print(f"  LLM:    {get_env_info()['llm_provider']}")
+        print(f"  Rate Limit: {RATE_LIMIT_PER_MINUTE} requests/minute per IP")
+        db_status = "ok" if db_ok else "not ready; check migrations and restart"
+        print(f"  DB:     {DATABASE_URL.split('://')[0]} {db_status}")
+        print(f"  Redis:  {'ok' if redis_ok else 'degraded'}")
+        app.state.probe_lock = asyncio.Lock()
+        app.state.worker_started = app.state.ready = db_ok
+        try:
+            yield
+        finally:
+            app.state.worker_started = app.state.ready = False
+            app.state.probe_lock = None
     print("DeepBlue Intelligence API stopped.")
 
 
@@ -99,16 +81,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 速率限制中间件
-# 取配置值而非写死 30：写死会让 .env 里改了 RATE_LIMIT_PER_MINUTE 不生效，
-# 而启动日志又照着配置打印，两者对不上时排查会绕远路
-app.add_middleware(RateLimitMiddleware, requests_per_minute=RATE_LIMIT_PER_MINUTE)
+
+class _RequestGate(RateLimitMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path in {"/live", "/health"}:
+            return await call_next(request)
+        if not getattr(request.app.state, "ready", False):
+            return JSONResponse({"detail": "Service not ready"}, status_code=503)
+        return await super().dispatch(request, call_next)
+
+
+app.add_middleware(_RequestGate, requests_per_minute=RATE_LIMIT_PER_MINUTE)
 
 # 注册路由
 from backend.api import routes, sse, upload
 from backend.schemas import ErrorResponse, ErrorDetail
-from fastapi.responses import JSONResponse
-from fastapi import status
 
 app.include_router(routes.router, prefix="/api/v1", tags=["REST API"])
 app.include_router(sse.router, prefix="/api/v1", tags=["SSE Stream"])
@@ -168,23 +155,28 @@ async def root():
     }
 
 
+@app.get("/live", tags=["System"])
+async def live():
+    return {"status": "alive"}
+
+
 @app.get("/health", tags=["System"])
-async def health_check():
-    """健康检查。
-
-    **依赖不可用时仍返回 200。** 这个端点是容器编排的存活探针 ——
-    返回非 200 会让 Docker 重启容器，而重启一个"数据库连不上"的进程
-    解决不了任何问题，只会让服务在重启循环里彻底不可用。
-    组件状态放在响应体里，由监控去判断该告警哪一个。
-    """
-    from backend.cache import redis_client
-    from backend.db import session as db_session
-
+async def health_check(request: Request, response: Response):
+    state = request.app.state
+    lock = getattr(state, "probe_lock", None)
+    if lock is None:
+        return JSONResponse({"status": "not_ready"}, status_code=503)
+    # 串行发布探针结果，避免较早的慢探针覆盖已发现的结构漂移。
+    async with lock:
+        db_ok = await db_session.readiness()
+        ready = state.ready = db_ok and state.worker_started
+    if not ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {
-        "status": "healthy",
+        "status": "healthy" if ready else "not_ready",
         "version": "1.0.0",
         "components": {
-            "database": "ok" if await db_session.healthcheck() else "unavailable",
+            "database": "ok" if db_ok else "unavailable",
             # Redis 不可用不影响正确性（限流放行、缓存穿透），
             # 因此这里是 degraded 而非 unavailable
             "redis": "ok" if await redis_client.ping() else "degraded",

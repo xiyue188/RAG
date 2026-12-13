@@ -3,7 +3,7 @@
 """
 
 from pydantic import BaseModel, Field
-from typing import List, Dict, Optional, Any
+from typing import List, Literal, Optional
 from datetime import datetime
 
 # ==================== 请求模型 ====================
@@ -41,6 +41,8 @@ class ChunkInfo(BaseModel):
 
 class DocumentInfo(BaseModel):
     """文档信息（含切片）"""
+    document_id: str
+    version_id: str
     file: str = Field(..., description="文件名")
     category: str = Field(..., description="分类")
     chunks: Optional[List[ChunkInfo]] = Field(None, description="文档切片列表（可选）")
@@ -48,6 +50,7 @@ class DocumentInfo(BaseModel):
 
 class CitationInfo(BaseModel):
     """引用信息"""
+    number: int = Field(..., strict=True, gt=0, description="与正文角标对应的引用编号")
     chunk_id: Optional[str] = Field(None, description="向量库切片ID")
     doc_id: str = Field(..., description="文档ID")
     file: str = Field(..., description="文件名")
@@ -58,6 +61,12 @@ class CitationInfo(BaseModel):
         description="相关性，[0,1] 越大越相关，由 rag.scoring 统一计算"
     )
 
+class AnswerMetadata(BaseModel):
+    """已提交回答的公开标识与上下文来源。"""
+    trace_id: str = Field(..., strict=True, pattern=r"\S")
+    source: Literal["documents", "general", "disabled"]
+
+
 class QueryResponse(BaseModel):
     """对话查询响应"""
     session_id: str = Field(..., description="会话ID")
@@ -65,7 +74,7 @@ class QueryResponse(BaseModel):
     resolved_question: Optional[str] = Field(None, description="消解后的问题")
     answer: str = Field(..., description="回答内容")
     citations: List[CitationInfo] = Field(default_factory=list, description="引用列表")
-    metadata: Dict[str, Any] = Field(default_factory=dict, description="元数据")
+    metadata: AnswerMetadata
 
 class DocumentListResponse(BaseModel):
     """文档列表响应"""

@@ -40,7 +40,8 @@ services:
     healthcheck:
       # pg_isready 只探测"能否接受连接"，不建连接不查表，代价极低。
       # 带 -U/-d 是必须的：不带会用容器内默认用户名探测而误报失败
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-raguser} -d ${POSTGRES_DB:-ragdb}"]
+      # 首次初始化的临时实例只监听本地 socket，必须等正式实例接受 TCP 连接。
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-raguser} -d ${POSTGRES_DB:-ragdb}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -106,12 +107,13 @@ services:
       # 持久化数据（bind mount，数据保存在宿主机目录）
       - ./chroma_db:/app/chroma_db
       - ./data/documents:/app/data/documents
+      - ./data/originals:/app/data/originals
       - ./logs:/app/logs
       - ./models:/home/app/.cache/huggingface
-    restart: unless-stopped
+    # 沿用镜像的单副本迁移入口。失败后保留现场，不循环执行迁移。
+    restart: "no"
     healthcheck:
-      # 用 Python 做健康检查（容器内已有 Python，不需要 curl）
-      # 路径是 /health，不是 /api/health
+      # 前端依赖后端就绪，不能以 /live 存活代替 /health。
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"]
       interval: 30s
       timeout: 10s

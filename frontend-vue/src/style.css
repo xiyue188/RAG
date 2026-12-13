@@ -7,6 +7,10 @@ html {
   font-size: 24px;
 }
 
+@media (max-width: 1279px) {
+  html { font-size: 16px; }
+}
+
 /* 自定义全局样式 */
 body {
   margin: 0;

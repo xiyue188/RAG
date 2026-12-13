@@ -42,14 +42,15 @@ export const CITATION_MARKER_CLASS = 'citation-marker';
  * @returns 净化后的 HTML，角标形如
  *          `<sup class="citation-marker" data-citation="1">[1]</sup>`
  */
-export function renderMarkdown(text: string): string {
+export function renderMarkdown(text: string, citationNumbers: number[] = []): string {
   const html = marked.parse(text, { async: false }) as string;
 
   // 只匹配纯数字方括号，避免误伤正文里的 [注]、[见附录] 等
   const withMarkers = html.replace(
     /\[(\d{1,3})\]/g,
-    (_m, n) =>
-      `<sup class="${CITATION_MARKER_CLASS}" data-citation="${n}">[${n}]</sup>`
+    (match, n) => citationNumbers.includes(Number(n))
+      ? `<sup class="${CITATION_MARKER_CLASS}" data-citation="${n}">[${n}]</sup>`
+      : match
   );
 
   return DOMPurify.sanitize(withMarkers, {

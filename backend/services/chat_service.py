@@ -4,17 +4,18 @@
 """
 
 import uuid
-import re
 import asyncio
-import queue
-import threading
+from contextlib import aclosing
 from collections import OrderedDict
 from typing import Any, Dict, AsyncIterator, List, Optional
 import time
 
-from rag import Retriever, LLMClient, VectorDB, Embedder
+from rag import Retriever, LLMClient, Embedder
+from backend.services.document_service import get_vectordb
+from backend.services.retrieval_snapshot import retrieval_snapshot
 from rag.conversation import ConversationManager, ReferenceResolver
 from rag.llm import assess_context
+from rag.citation import InlineCitations
 from rag.logger import get_logger
 # compute_relevance 仍用于给引用卡片补展示字段（检索层没给 relevance 时）。
 # has_relevance_signal 不再在此处使用 —— 可答性判断已交回 assess_context。
@@ -40,25 +41,12 @@ async def _persist_run_async(
     citations: List[Dict],
     total_ms: int,
     first_token_ms: Optional[int],
-) -> None:
-    """一次 Q&A 结束后落库：session + run + evidence + 两条 message。
-
-    失败只记日志，不抛异常 —— SSE 流不能因为落库问题中断。
-    所有写入在同一个 session_scope() 事务里：要么全提交，要么全回滚。
-    没有部分成功的状态。
-
-    **调用时机**：在 `done` 事件 yield 之前。此时 full_answer 已完整累积，
-    citations 已抽取，results 已固定。
-    """
-    # 延迟导入：避免模块加载时循环依赖（session_scope 导入 config，
-    # config 在测试里可能比 chat_service 更早被 mock）
+) -> str:
+    """提交完整一轮后返回可回查的 trace_id；提交确认丢失时核对同一轮。"""
     from backend.db.session import session_scope
-    from backend.repositories import (
-        EvidenceRepository,
-        RunRepository,
-        SessionRepository,
-    )
+    from backend.repositories import EvidenceRepository, RunRepository, SessionRepository
 
+    trace_id = str(uuid.uuid4())
     try:
         async with session_scope() as db:
             session_repo = SessionRepository(db)
@@ -72,7 +60,7 @@ async def _persist_run_async(
             run = await run_repo.create(
                 query=query,
                 session_id=session_id,
-                route=route,
+                route=route, trace_id=trace_id,
             )
 
             # 3. 批量写证据。bulk_insert 要求 chunk_id 字段名，
@@ -87,7 +75,7 @@ async def _persist_run_async(
                 }
                 for r in results
             ]
-            evidence_rows = await evidence_repo.bulk_insert(run.id, normed)
+            await evidence_repo.bulk_insert(run.id, normed)
 
             # 4. 把答案实际引用的 chunk 标记为 used_in_answer=True
             cited_ids = [c["chunk_id"] for c in citations if c.get("chunk_id")]
@@ -114,68 +102,64 @@ async def _persist_run_async(
                 total_ms=total_ms,
                 first_token_ms=first_token_ms,
             )
-
     except Exception:
-        # 只记日志，不向上抛。落库失败不能让用户已收到的回答消失。
-        logger.warning("run 落库失败（session=%s），对话不受影响", session_id, exc_info=True)
+        async with session_scope() as check:
+            saved = await RunRepository(check).get_by_trace(trace_id)
+        if not saved or saved.status != 'ok' or saved.session_id != session_id:
+            raise
+    return trace_id
 
 
 async def _load_history_async(session_id: str, limit: Optional[int]) -> List[Dict[str, Any]]:
-    """从 messages 表读会话历史，按时间正序。
-
-    数据库不可用时返回空列表并记日志：读不到历史只是丢了上下文，
-    不该让整次问答失败。调用方据此退化为一个新会话。
-    """
+    """查无消息与无法读取消息是两个不同结果。"""
+    from sqlalchemy import select
+    from backend.db.models import Run
     from backend.db.session import session_scope
     from backend.repositories import SessionRepository
 
-    try:
-        async with session_scope() as db:
-            rows = await SessionRepository(db).history(session_id, limit=limit)
-            return [
-                {
-                    "role": m.role,
-                    "content": m.content,
-                    "metadata": {"run_id": m.run_id} if m.run_id else {},
-                    "timestamp": m.created_at.isoformat(),
-                }
-                for m in rows
-            ]
-    except Exception:
-        logger.warning("读取会话历史失败（session=%s），按新会话处理", session_id, exc_info=True)
-        return []
+    async with session_scope() as db:
+        rows = await SessionRepository(db).history(session_id, limit=limit)
+        run_ids = [m.run_id for m in rows if m.run_id is not None]
+        traces = dict((await db.execute(select(Run.id, Run.trace_id).where(
+            Run.session_id == session_id, Run.id.in_(run_ids)))).all()) if run_ids else {}
+        return [dict(role=m.role, content=m.content, timestamp=m.created_at.isoformat(),
+                     metadata={'run_id': m.run_id, 'trace_id': traces.get(m.run_id)} if m.run_id else {})
+                for m in rows]
 
 
 async def _sync_generator_to_async(sync_gen_factory) -> AsyncIterator:
-    """
-    将同步生成器转换为异步迭代器。
+    """一次只拉取一段。取消后不再消费，正在进行的 SDK 读取结束后关闭。"""
+    stream = iter(sync_gen_factory())
+    end = object()
+    loop = asyncio.get_running_loop()
+    pending = None
 
-    使用 Queue + Thread 模式：后台线程运行同步生成器，
-    主协程通过 asyncio.to_thread 非阻塞地从队列消费。
-
-    参数:
-        sync_gen_factory: 无参函数，调用后返回同步生成器
-    """
-    chunk_queue = queue.Queue()
-
-    def _producer():
+    def close():
         try:
-            for item in sync_gen_factory():
-                chunk_queue.put(('data', item))
-            chunk_queue.put(('done', None))
-        except Exception as e:
-            chunk_queue.put(('error', e))
+            if hasattr(stream, 'close'):
+                stream.close()
+        except Exception as exc:
+            logger.warning('Stream cleanup failed: %s', type(exc).__name__)
 
-    thread = threading.Thread(target=_producer, daemon=True)
-    thread.start()
+    def after_read(future):
+        if not future.cancelled():
+            future.exception()  # 消费迟到的 SDK 异常，不覆盖原取消信号。
+        loop.run_in_executor(None, close)
 
-    while True:
-        signal, value = await asyncio.to_thread(chunk_queue.get)
-        if signal == 'done':
-            break
-        elif signal == 'error':
-            raise value
-        yield value
+    try:
+        while True:
+            pending = loop.run_in_executor(None, next, stream, end)
+            item = await asyncio.shield(pending)
+            pending = None
+            if item is end:
+                return
+            yield item
+    finally:
+        # next() 正在另一线程执行时调用 generator.close() 会失败。
+        if pending is not None:
+            pending.add_done_callback(after_read)
+        else:
+            await asyncio.to_thread(close)
 
 
 class ChatService:
@@ -199,13 +183,14 @@ class ChatService:
 
     def __init__(self):
         logger.info("初始化ChatService...")
-        self.vectordb = VectorDB()
+        self.vectordb = get_vectordb()
         self.embedder = Embedder()
         self.llm = LLMClient()
         self.retriever = Retriever(self.vectordb, self.embedder, self.llm)
 
         self.sessions: "OrderedDict[str, ConversationManager]" = OrderedDict()
         self.resolvers: Dict[str, ReferenceResolver] = {}
+        self._active: set[str] = set()
         logger.info("ChatService初始化完成")
 
     @staticmethod
@@ -254,43 +239,23 @@ class ChatService:
         enable_citation: bool = True
     ) -> AsyncIterator[Dict]:
         """
-        流式回答（异步生成器）
-
-        事件类型（完整 RAG 工作流）:
-            1. connected - 会话已连接
-            2. resolved - 问题消解（原始 → 解析后）
-            3. retrieval_status - 开始检索
-            4. multi_query_start - 多查询扩展开始
-            5. multi_query_done - 多查询扩展完成（含变体）
-            6. hybrid_search_start - 混合检索开始
-            7. bm25_indexing - BM25 索引构建中
-            8. bm25_indexed - BM25 索引完成
-            9. rerank_start - Rerank 精排序开始
-           10. rerank_done - Rerank 精排序完成
-           11. retrieval_results - 检索结果详情（文件名+分数）
-           12. retrieval_done - 检索完成
-           13. generation_start - 开始生成答案
-           14. answer_chunk - 答案文本片段（逐字）
-           15. citations - 引用来源列表
-           16. done - 回答完成
-           17. error - 错误信息
+        每次回答仅在消息及证据提交后发送 done。失败以 error 结束，客户端取消不补发成功。
         """
-        logger.info(f"[{session_id}] 收到问题: {question}")
-
         session_id = self.ensure_session_id(session_id)
-        conversation = await self._get_conversation(session_id)
-        resolver = self.resolvers[session_id]
-
-        yield {"type": "connected", "data": {"session_id": session_id}}
-
-        # 计时与落库所需的上下文变量。
-        # 放在 try 外面，这样即使 try 内部分支赋值，finally / 落库代码都能拿到。
-        _t0: float = time.monotonic()
-        _first_token_time: Optional[float] = None
-        _route: str = "smart"   # citation | smart，在分支决策时更新
-        citations: List[Dict] = []  # 引用模式下会被 _citations 内部事件填充
-
+        if session_id in self._active:
+            yield {'type': 'error', 'data': {'code': 'busy', 'message': '当前会话仍在处理，请稍后再试'}}
+            return
+        self._active.add(session_id)
+        _t0 = time.monotonic()
+        _first_token_time = None
+        citations = []
+        trace_id = None
+        stage = 'history'
         try:
+            conversation = await self._get_conversation(session_id)
+            resolver = self.resolvers[session_id]
+            yield {'type': 'connected', 'data': {'session_id': session_id}}
+            stage = 'retrieval'
             # 1. 指代消解
             resolved_question = await asyncio.to_thread(resolver.resolve, question)
             yield {
@@ -344,8 +309,9 @@ class ChatService:
                     }
                     logger.info(f"[{session_id}] 已发送 multi_query_start 事件")
 
+                scoped = await retrieval_snapshot(self.retriever)
                 advanced_result = await asyncio.to_thread(
-                    self.retriever.retrieve_advanced,
+                    scoped.retrieve_advanced,
                     retrieval_query,
                     enable_multi_query=enable_multi_query,
                     enable_rerank=enable_rerank,
@@ -380,16 +346,7 @@ class ChatService:
                             "rrf_k": RRF_K
                         }
                     }
-                    # BM25 索引构建（模拟）
-                    doc_count = self.vectordb.get_collection().count()
-                    yield {
-                        "type": "bm25_indexing",
-                        "data": {"doc_count": doc_count}
-                    }
-                    yield {
-                        "type": "bm25_indexed",
-                        "data": {"doc_count": doc_count}
-                    }
+
 
                 # 2.4 Rerank 精排序
                 if enable_rerank and stats.get('rerank_candidates', 0) > 0:
@@ -458,7 +415,7 @@ class ChatService:
 
             conversation_context = conversation.get_context_for_llm(max_turns=4)
             full_answer = ""
-            full_prompt = ""  # 用于 Prompt Inspector
+            stage = "generation"
 
             # 可答性判断由 rag.llm.assess_context 负责 —— 那是唯一实现。
             #
@@ -478,111 +435,57 @@ class ChatService:
                 f"use_context={should_use_context}"
             )
 
-            # 如果有高质量检索结果且启用引用，使用引用模式
-            if enable_citation and should_use_context:
-                _route = "citation"
-                async for event in self._stream_with_citations(
-                    resolved_question, results, conversation_context
-                ):
-                    if event["type"] == "answer_chunk":
-                        if _first_token_time is None:
-                            _first_token_time = time.monotonic()
-                        full_answer += event["data"]["content"]
-                    elif event["type"] == "_citations":
-                        citations = event["data"]
-                        continue  # 内部事件，不向外发送
-                    elif event["type"] == "_metadata":
-                        # 捕获 prompt（内部事件）
-                        full_prompt = event["data"].get("full_prompt", "")
-                        logger.info(f"[{session_id}] [DEBUG] 收到_metadata事件，full_prompt长度: {len(full_prompt)}")
-                        continue
-                    yield event
-
-                if citations:
-                    yield {"type": "citations", "data": {"citations": citations}}
-
-                if not full_answer.strip():
-                    logger.warning(
-                        f"[{session_id}] 引用流式生成完成但答案为空，切换到非流式补偿生成"
-                    )
-                    fallback_text = await asyncio.to_thread(
-                        self.llm.generate,
-                        full_prompt,
-                    )
-                    fallback_text = (fallback_text or "").strip()
-
-                    if fallback_text:
-                        if _first_token_time is None:
-                            _first_token_time = time.monotonic()
-                        full_answer = fallback_text
-                        yield {"type": "answer_chunk", "data": {"content": fallback_text}}
-                    else:
-                        raise RuntimeError("LLM 生成完成，但返回内容为空，请检查当前模型配置。")
+            source = 'documents' if should_use_context else ('general' if use_retrieval else 'disabled')
+            cite = enable_citation and should_use_context
+            if cite:
+                stream = self._stream_with_citations(resolved_question, results, conversation_context)
             else:
-                # 使用智能模式（混合式RAG：有好结果用文档，无结果或差结果用通用知识）
-                _route = "smart"
-                logger.info(f"[{session_id}] 使用智能模式（混合式RAG）")
-                # 不传 answerable_min：answer_smart_stream 内部同样调
-                # assess_context，其默认值就是 config 里那个。编排层把阈值
-                # 读出来再传进去，只是给"两处不一致"制造机会。
-                async for chunk in _sync_generator_to_async(
-                    lambda: self.llm.answer_smart_stream(
-                        resolved_question,
-                        results,
-                        conversation_context=conversation_context
-                    )
-                ):
-                    # 跳过元数据字典（但捕获 full_prompt）
-                    if isinstance(chunk, dict):
-                        metadata = chunk
-                        full_prompt = metadata.get('full_prompt', '')
-                        logger.info(f"[{session_id}] 智能模式: {metadata.get('mode')} - {metadata.get('reason')}")
+                stream = self._stream_smart(resolved_question, results, conversation_context)
+            async with aclosing(stream):
+                async for event in stream:
+                    if event['type'] == '_citations':
+                        citations = event['data']
                         continue
-
                     if _first_token_time is None:
                         _first_token_time = time.monotonic()
-                    full_answer += chunk
-                    yield {"type": "answer_chunk", "data": {"content": chunk}}
+                    full_answer += event['data']['content']
+                    yield event
+            if not full_answer.strip():
+                raise RuntimeError('empty generation')
+            if citations:
+                yield {'type': 'citations', 'data': {'citations': citations}}
 
-            # 4. 保存对话历史（统一处理，使用原始question）
+            stage = 'persistence'
+            trace_id = await _persist_run_async(
+                session_id=session_id, query=question, route='citation' if cite else 'smart',
+                results=results, full_answer=full_answer, citations=citations,
+                total_ms=int((time.monotonic() - _t0) * 1000),
+                first_token_ms=int((_first_token_time - _t0) * 1000),
+            )
             conversation.add_user_message(question)
             conversation.add_assistant_message(full_answer)
-            logger.info(f"[{session_id}] 回答完成，长度: {len(full_answer)}")
-            logger.info(f"[{session_id}] [DEBUG] 发送done事件，full_prompt长度: {len(full_prompt)}")
+            yield {'type': 'done', 'data': {'success': True, 'trace_id': trace_id, 'source': source}}
+        except Exception as exc:
+            logger.warning('Answer interrupted at %s: %s', stage, type(exc).__name__)
+            messages = {'history': '会话历史读取失败，请稍后重试',
+                        'retrieval': '检索未完成，请核对知识库状态',
+                        'generation': '回答生成中断，内容不完整',
+                        'persistence': '回答已生成，但未确认保存，请核对会话历史'}
+            yield {'type': 'error', 'data': {'code': stage, 'message': messages[stage]}}
+        finally:
+            self._active.discard(session_id)
+            # 取消可能恰逢 COMMIT；下轮从权威存储读回，不沿用未确认状态。
+            if stage == 'persistence' and trace_id is None:
+                self.sessions.pop(session_id, None)
+                self.resolvers.pop(session_id, None)
 
-            # 5. 异步落库（session / run / evidence / messages）。
-            #    失败只记日志，不中断 SSE 流 —— 用户已收到的回答不能因此丢失。
-            total_ms = int((time.monotonic() - _t0) * 1000)
-            first_token_ms = (
-                int((_first_token_time - _t0) * 1000)
-                if _first_token_time is not None
-                else None
-            )
-            await _persist_run_async(
-                session_id=session_id,
-                query=question,
-                route=_route,
-                results=results,
-                full_answer=full_answer,
-                citations=citations,
-                total_ms=total_ms,
-                first_token_ms=first_token_ms,
-            )
-
-            yield {"type": "done", "data": {"success": True, "full_prompt": full_prompt}}
-
-        except Exception as e:
-            import traceback
-            error_detail = traceback.format_exc()
-            logger.error(f"[{session_id}] 错误: {str(e)}\n{error_detail}")
-            yield {
-                "type": "error",
-                "data": {
-                    "message": str(e),
-                    "error_type": type(e).__name__,
-                    "detail": error_detail[:500]  # 限制长度
-                }
-            }
+    async def _stream_smart(self, question, results, conversation_context):
+        tokens = _sync_generator_to_async(lambda: self.llm.answer_smart_stream(
+            question, results, conversation_context=conversation_context))
+        async with aclosing(tokens):
+            async for token in tokens:
+                if isinstance(token, str) and token:
+                    yield {'type': 'answer_chunk', 'data': {'content': token}}
 
     async def _stream_with_citations(
         self,
@@ -590,112 +493,36 @@ class ChatService:
         results: List[Dict],
         conversation_context: str
     ) -> AsyncIterator[Dict]:
-        """
-        引用模式的流式输出 + 实时替换 [doc_X] 标记。
-
-        生成事件:
-            answer_chunk: 替换后的文本片段
-            _citations: 内部事件，收集到的引用列表
-            _metadata: 内部事件，包含 full_prompt
-        """
-        # 🎯 使用实际的 chunk ID（来自向量数据库），而不是临时的 doc_1, doc_2
-        doc_map = {}
-        for i, r in enumerate(results):
-            doc_num = f"doc_{i+1}"
-            chunk_id = r.get('id', doc_num)
-            doc_map[doc_num] = {
-                'chunk_id': chunk_id,
-                'file': r.get('metadata', {}).get('file', 'unknown'),
-                'category': r.get('metadata', {}).get('category', 'unknown'),
-                # 修复：检索结果用 'document' 字段存原文，不是 'content'
-                'content': r.get('document', ''),
-                # 引用卡片展示的相关性，与检索面板同一口径
-                'relevance': (
-                    r['relevance'] if isinstance(r.get('relevance'), (int, float))
-                    else compute_relevance(r)
-                ),
-            }
+        """流式答案和全量解析共享首次出现编号。"""
+        parser = InlineCitations(results)
+        tokens = _sync_generator_to_async(lambda: self.llm.answer_with_citations_stream(
+            question, results, conversation_context))
+        async with aclosing(tokens):
+            async for token in tokens:
+                if isinstance(token, dict):
+                    continue
+                text = parser.feed(token)
+                if text:
+                    yield {'type': 'answer_chunk', 'data': {'content': text}}
+        tail = parser.finish()
+        if not parser.has_body:
+            raise RuntimeError('missing answer body')
+        if tail:
+            yield {'type': 'answer_chunk', 'data': {'content': tail}}
 
         citations = []
-        buffer = ""
-        full_prompt = ""
-
-        # 角标编号按 chunk_id 去重：同一 chunk 被引多次共享同一编号。
-        # 此前每个 [doc_X] 都替换成 "[来源: 文件名]"，同一 chunk 引三次
-        # 就出现三段冗长重复的文本，占版面且不传达新信息。
-        chunk_to_number = {}
-        # citations 与角标编号一一对应，每个编号只推一条
-        emitted_numbers = set()
-
-        def number_for(chunk_id: str) -> int:
-            if chunk_id not in chunk_to_number:
-                chunk_to_number[chunk_id] = len(chunk_to_number) + 1
-            return chunk_to_number[chunk_id]
-
-        async for chunk in _sync_generator_to_async(
-            lambda: self.llm.answer_with_citations_stream(
-                question, results, conversation_context
-            )
-        ):
-            # 捕获元数据字典中的 full_prompt
-            if isinstance(chunk, dict):
-                prompt_value = chunk.get('full_prompt', '')
-                if prompt_value:
-                    full_prompt = prompt_value
-                logger.info(f"[DEBUG] 捕获到元数据，full_prompt 长度: {len(prompt_value)} 字符 (已保存: {len(full_prompt)})")
-                continue
-
-            buffer += chunk
-
-            # 尝试匹配 [doc_X] 标记
-            match = re.search(r'\[doc_(\d+)\]', buffer)
-            if match:
-                doc_id = f"doc_{match.group(1)}"
-                doc_info = doc_map.get(doc_id, {})
-                pre_match = buffer[:match.start()]
-
-                if doc_info:
-                    chunk_id = doc_info.get('chunk_id', doc_id)
-                    number = number_for(chunk_id)
-                    # 只输出紧凑角标，不拼文件名 —— 呈现形式交给前端，
-                    # 后端塞长文本会让展示层无法改样式
-                    output_chunk = pre_match + f"[{number}]"
-
-                    # 每个编号只推一条 citation，前端据 number 建立映射
-                    if number not in emitted_numbers:
-                        emitted_numbers.add(number)
-                        citations.append({
-                            "number": number,
-                            "chunk_id": chunk_id,
-                            "doc_id": doc_id,
-                            "file": doc_info.get('file', 'unknown'),
-                            "category": doc_info.get('category', 'unknown'),
-                            "content": doc_info.get('content', ''),
-                            "relevance": doc_info.get('relevance', 0.0),
-                        })
-                else:
-                    # 模型引用了不存在的 doc_X，丢弃该标记而非原样输出
-                    output_chunk = pre_match
-
-                yield {"type": "answer_chunk", "data": {"content": output_chunk}}
-                buffer = buffer[match.end():]
-
-            elif len(buffer) > 20 and '[' not in buffer[-10:]:
-                output = buffer[:-10]
-                yield {"type": "answer_chunk", "data": {"content": output}}
-                buffer = buffer[-10:]
-
-        # 输出剩余buffer
-        if buffer:
-            yield {"type": "answer_chunk", "data": {"content": buffer}}
-
-        # 发送内部引用事件
+        for name in parser.sources:
+            doc = parser.documents[name]
+            meta = doc.get('metadata', {})
+            relevance = doc.get('relevance')
+            citations.append({
+                'number': parser.numbers[name], 'chunk_id': doc['id'], 'doc_id': name,
+                'file': meta.get('file', 'unknown'), 'category': meta.get('category', 'unknown'),
+                'content': doc.get('document', ''),
+                'relevance': relevance if isinstance(relevance, (int, float)) else compute_relevance(doc),
+            })
         if citations:
-            yield {"type": "_citations", "data": citations}
-
-        # 发送内部 prompt 事件
-        if full_prompt:
-            yield {"type": "_metadata", "data": {"full_prompt": full_prompt}}
+            yield {'type': '_citations', 'data': citations}
 
     async def get_session_history(self, session_id: str) -> List[Dict[str, Any]]:
         """完整会话历史，以数据库为准。重启后仍可读（验收 C5）。"""
@@ -710,13 +537,17 @@ class ChatService:
         from backend.db.session import session_scope
         from backend.repositories import SessionRepository
 
-        in_memory = self.sessions.pop(session_id, None) is not None
-        self.resolvers.pop(session_id, None)
-        async with session_scope() as db:
-            in_db = await SessionRepository(db).clear(session_id)
-        if in_memory or in_db:
-            logger.info(f"清空会话: {session_id}")
-        return in_memory or in_db
+        if session_id in self._active:
+            raise ValueError('会话处理中，请稍后再清空')
+        self._active.add(session_id)
+        try:
+            in_memory = self.sessions.pop(session_id, None) is not None
+            self.resolvers.pop(session_id, None)
+            async with session_scope() as db:
+                in_db = await SessionRepository(db).clear(session_id)
+            return in_memory or in_db
+        finally:
+            self._active.discard(session_id)
 
     async def count_active_sessions(self, within_seconds: int = 3600) -> int:
         """近期活跃会话数，以数据库为准；数据库不可用时退回内存计数。"""

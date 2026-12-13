@@ -6,7 +6,7 @@
   C5  messages 表留 user/assistant 两条记录，新 session_scope 后仍可读
 
 附加：
-  - 落库失败不向上抛（不中断 SSE 流）
+  - 落库失败不能发成功终态
   - 双路由（citation / smart）均落库，route 字段值正确
 """
 
@@ -151,12 +151,12 @@ async def test_c5_messages_persisted(db):
 
 
 # ---------------------------------------------------------------------------
-# 落库失败不抛异常（SSE 不中断）
+# 落库失败由服务层转换为明确的错误终态
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_persist_failure_does_not_raise(db, monkeypatch):
-    """模拟 session_scope 抛异常，验证 _persist_run_async 静默吞掉。"""
+async def test_persist_failure_reaches_caller(db, monkeypatch):
+    """模拟 session_scope 抛异常，验证 _persist_run_async 不会伪造成功。"""
     from contextlib import asynccontextmanager
     import backend.db.session as db_session_module
 
@@ -167,17 +167,17 @@ async def test_persist_failure_does_not_raise(db, monkeypatch):
 
     monkeypatch.setattr(db_session_module, "session_scope", _bad_scope)
 
-    # 不应抛出
-    await _persist_run_async(
-        session_id="sess-err",
-        query="x",
-        route="smart",
-        results=[],
-        full_answer="y",
-        citations=[],
-        total_ms=0,
-        first_token_ms=None,
-    )
+    with pytest.raises(RuntimeError, match='数据库故障'):
+        await _persist_run_async(
+            session_id="sess-err",
+            query="x",
+            route="smart",
+            results=[],
+            full_answer="y",
+            citations=[],
+            total_ms=0,
+            first_token_ms=None,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +253,7 @@ def _fresh_service():
     service = ChatService.__new__(ChatService)
     service.sessions = OrderedDict()
     service.resolvers = {}
+    service._active = set()
     return service
 
 
@@ -333,8 +334,8 @@ async def test_clear_session_keeps_runs(db):
 
 
 @pytest.mark.asyncio
-async def test_rehydrate_degrades_when_database_down(db, monkeypatch):
-    """读历史失败时退化为新会话，不让问答失败。"""
+async def test_rehydrate_does_not_cache_false_empty_history(db, monkeypatch):
+    """读取失败与历史为空不同，不能缓存一次错误的空会话。"""
     from contextlib import asynccontextmanager
     import backend.db.session as db_session_module
 
@@ -345,5 +346,7 @@ async def test_rehydrate_degrades_when_database_down(db, monkeypatch):
 
     monkeypatch.setattr(db_session_module, "session_scope", _bad_scope)
 
-    conversation = await _fresh_service()._get_conversation("sess-down")
-    assert conversation.history == []
+    service = _fresh_service()
+    with pytest.raises(RuntimeError, match='数据库故障'):
+        await service._get_conversation('sess-down')
+    assert not service.sessions

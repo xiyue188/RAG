@@ -68,6 +68,7 @@ backend/logs/
 # 运行时数据（不提交到 git，服务器上单独管理）
 chroma_db/
 data/documents/
+data/originals/
 
 # 临时文件
 *.tmp

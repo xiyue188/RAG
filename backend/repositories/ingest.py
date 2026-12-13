@@ -4,16 +4,18 @@
 打数据库不划算；但 Redis 可丢弃，所以"这个任务到底完成没有"必须落 PG。
 
 T6 的异步摄入依赖本模块：upload 建任务后立即返回 task_id，
-后台 worker 取任务、跑摄入、写终态。
+后台 worker 认领任务，发布器在切换文档版本的同一事务中确认完成。
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import Optional, Sequence
 
 from sqlalchemy import select, update
 
+import config
 from ..db.models import IngestTask, utcnow
 from .base import BaseRepository
 
@@ -65,23 +67,29 @@ class IngestTaskRepository(BaseRepository):
         return result.rowcount > 0
 
     async def mark_done(self, task_id: str, *, chunk_count: int) -> bool:
-        """running → done，记录切片数。"""
+        """仅未过期的 running → done。返回 False 时发布器必须回滚版本切换。"""
+        now = utcnow()
+        # 与 fail_stale 的 < 互补；两次清扫之间过期也不能发布。
+        cutoff = now - timedelta(seconds=config.INGEST_STALE_SECONDS)
         result = await self.session.execute(
             update(IngestTask)
-            .where(IngestTask.id == task_id)
-            .values(status="done", chunk_count=chunk_count, finished_at=utcnow())
+            .where(
+                IngestTask.id == task_id,
+                IngestTask.status == "running",
+                IngestTask.created_at >= cutoff,
+            )
+            .values(status="done", chunk_count=chunk_count, finished_at=now)
         )
         return result.rowcount > 0
 
     async def mark_error(self, task_id: str, *, error: str) -> bool:
-        """标记失败。
+        """仅 pending / running → error，保留已提交的终态及其原因。
 
-        error 存全文不截断：摄入失败的原因往往在异常链末尾，
-        截断会把最有用的部分切掉。列类型是 Text 不是 varchar。
+        error 将原样返回给调用端，服务层只应传入可公开的错误说明。
         """
         result = await self.session.execute(
             update(IngestTask)
-            .where(IngestTask.id == task_id)
+            .where(IngestTask.id == task_id, IngestTask.status.in_(("pending", "running")))
             .values(status="error", error=error, finished_at=utcnow())
         )
         return result.rowcount > 0
@@ -125,15 +133,14 @@ class IngestTaskRepository(BaseRepository):
         一条 UPDATE 完成，不先查再逐行改：避免 N+1，也避免查询与更新之间
         任务状态已变的窗口。
         """
-        from datetime import timedelta
-
-        cutoff = utcnow() - timedelta(seconds=older_than_seconds)
+        now = utcnow()
+        cutoff = now - timedelta(seconds=older_than_seconds)
         result = await self.session.execute(
             update(IngestTask)
             .where(
                 IngestTask.status.in_(("pending", "running")),
                 IngestTask.created_at < cutoff,
             )
-            .values(status="error", error=error, finished_at=utcnow())
+            .values(status="error", error=error, finished_at=now)
         )
         return result.rowcount

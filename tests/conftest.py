@@ -11,13 +11,47 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# 集合阶段就会 import config；不能等到 fixture 才隔离本机配置。
+os.environ.update(HF_HUB_OFFLINE="1", LOG_DIR="", REDIS_ENABLED="false",
+                  DATABASE_URL="sqlite+aiosqlite:///:memory:")
+for provider in ("OPENAI", "ANTHROPIC", "ZHIPU", "QWEN"):
+    os.environ.pop(f"{provider}_API_KEY", None)
+with patch("dotenv.load_dotenv", return_value=False):
+    import config as test_config
+
+# 真实 Chroma 测试必须显式指定临时目录。禁止意外退回项目默认库。
+test_config.CHROMA_DB_PATH = None
+
+
+@pytest.fixture(autouse=True)
+def isolated_services(monkeypatch, tmp_path):
+    """禁止真实外连；默认的持久化目标也必须是临时目录。"""
+    import socket
+
+    attempted = []
+    original = socket.socket.connect
+
+    def offline(sock, address):
+        # Windows asyncio uses a local TCP socket pair for its wakeup pipe.
+        if sock.family in (socket.AF_INET, socket.AF_INET6) and address[0] not in ("127.0.0.1", "::1"):
+            attempted.append(sock.family)
+            raise AssertionError("unexpected external connection in offline test")
+        return original(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    monkeypatch.setattr(test_config, "ORIGINALS_DIR", tmp_path / "originals", raising=False)
+    yield
+    assert not attempted, "external connection attempt was swallowed"
 
 
 @pytest.fixture

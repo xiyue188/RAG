@@ -30,7 +30,7 @@ EXPECTED_TABLES = {
     "sessions", "messages",
     "runs", "run_steps", "tool_calls", "evidence", "citations",
     "feedback", "eval_runs", "eval_results",
-    "ingest_tasks",
+    "ingest_tasks", "documents", "document_versions",
 }
 
 
@@ -195,3 +195,58 @@ class TestConfig:
             if line.strip().startswith("sqlalchemy.url")
         ]
         assert not active, f"ini 里有写死的连接串: {active}"
+
+
+def test_upgrade_keeps_old_runs_and_enforces_active_version(alembic_cfg):
+    from contextlib import closing
+
+    command.upgrade(alembic_cfg, "85b38f6f3e90")
+    path = alembic_cfg.attributes["_test_db_path"]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("insert into runs(trace_id,query,status,created_at) "
+                     "values('prior','old','ok','2026-10-13')")
+    command.upgrade(alembic_cfg, "head")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("pragma foreign_keys=on")
+        assert conn.execute("select trace_id from runs").fetchall() == [('prior',)]
+        create = 'insert into documents(id,kb_id,filename) values(?,?,?)'
+        conn.execute(create, ('a', 'one', 'same.md'))
+        conn.execute(create, ('b', 'two', 'same.md'))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(create, ('c', 'one', 'same.md'))
+        publish = ("insert into document_versions(id,document_id,active,source_sha256,"
+                   "collection_name,chunk_count,created_at) values(?,?,?,'sha','test',1,'2026-12-12')")
+        conn.execute(publish, ('v1', 'a', 1))
+        conn.execute(publish, ('v2', 'a', 0))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(publish, ('v3', 'a', 1))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(publish, ('v4', 'missing', 0))
+        conn.execute("insert into ingest_tasks(id,filename,size_bytes,category,status,created_at) "
+                     "values('task','same.md',1,'uploaded','done','2026-12-12')")
+        conn.execute("update document_versions set task_id='task' where id='v1'")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("update document_versions set task_id='task' where id='v2'")
+    with pytest.raises(RuntimeError, match="non-empty"):
+        command.downgrade(alembic_cfg, "85b38f6f3e90")
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("select count(*) from document_versions").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("bad_flag", [True, False], ids=["active-2", "orphan"])
+def test_corrupt_sqlite_cannot_hide_versions(alembic_cfg, bad_flag):
+    from contextlib import closing
+
+    command.upgrade(alembic_cfg, "head")
+    path = alembic_cfg.attributes["_test_db_path"]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("pragma foreign_keys=off")
+        sql = ("insert into document_versions(id,document_id,active,source_sha256,"
+               "collection_name,chunk_count,created_at) values('v','bad',?,'sha','test',1,'2026-12-12')")
+        if bad_flag:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(sql, (2,))
+            return
+        conn.execute(sql, (1,))
+    with pytest.raises(RuntimeError, match="non-empty"):
+        command.downgrade(alembic_cfg, "85b38f6f3e90")

@@ -76,17 +76,11 @@
 
 这一条“实时检索日志流”是项目最核心的白盒化入口。
 
-### 提示词原文溯源
+### 回答来源与追踪
 
-每次回答结束后，你都可以展开 `Prompt Inspector`，直接看到后端实际送入模型的完整 Prompt，包括：
+回答同时标记本轮是否给模型提供了文档上下文，区分无可用文档时的通用回答和主动关闭检索。来源不是事实核验结论。保存成功后可在分析面板核对追踪 ID、来源与引用数；对外事件不回传完整提示词。
 
-- 用户原始问题
-- 指代消解后的问题
-- 被拼入上下文的原始文档片段
-- 引用要求
-- 对话历史上下文
-
-这会让“模型为什么这么答”从猜测变成可验证的事实。
+流中收到正文不等于完成。问答只认带追踪 ID 的成功终态；断流、失败或主动停止时可能保留部分文本，请先核对历史。停止接收不保证外部提供商已经停算。上传需同时核对单文件回执及批次结果。
 
 ### 原文证据卡片
 
@@ -116,7 +110,7 @@
 - SSE 流式上传进度
 - 多轮对话与简单指代消解
 - 引用追踪与原文弹窗
-- Prompt Inspector
+- 回答来源与追踪摘要
 - 实时检索质量与相似度展示
 - FastAPI Swagger 接口文档
 - Docker Compose 启动
@@ -173,7 +167,7 @@ Browser
 frontend-vue/
   - LibraryPanel: 上传、删除、查看文档 chunk
   - ChatPanel: 流式对话、引用标记、原文证据卡片
-  - BrainPanel: 实时日志流、相似度仪表、Prompt Inspector
+  - BrainPanel: 实时日志流、相似度仪表、回答追踪摘要
   |
   |  /api/*
   v
@@ -199,6 +193,11 @@ rag/
 
 ## 快速开始
 
+> **仅用于全新环境或隔离副本。** 有旧数据时，升级或启动新镜像前先停写，对关系库、
+> `chroma_db/`、`data/documents/` 和 `data/originals/`（如有）做同一时点的快照备份，
+> 在隔离环境验证恢复。不要把下列命令指向真实库、原卷或原目录。
+> Alembic 只升级关系库结构，**未接管旧集合**，不会从 Chroma 自动认领、回填或重建文档版本。
+
 ### 1. 克隆项目
 
 ```bash
@@ -209,7 +208,7 @@ cd RAG
 ### 2. 配置环境变量
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 ```
 
 推荐先用智谱作为默认演示模型：
@@ -230,14 +229,31 @@ OPENAI_MODEL=gpt-4.1-mini
 
 ### 3. 本地开发启动
 
-后端：
+后端（项目根目录，Bash）。首次演练使用新临时 SQLite 文件。在同一终端、同一虚拟环境中，
+迁移与服务都从 `config.DATABASE_URL` 取库地址；迁移失败就停下，不能跳过或另换空库启动。
 
 ```bash
 python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
+source venv/bin/activate
+python -m pip install -r requirements.txt
+
+db_dir=$(mktemp -d) &&
+export DATABASE_URL="sqlite+aiosqlite:///$db_dir/app.db" &&
+python -m alembic upgrade head &&
 python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 ```
+
+Windows PowerShell 可用 `.\venv\Scripts\Activate.ps1` 激活环境。装好依赖后执行：
+
+```powershell
+$db = [IO.Path]::GetTempFileName().Replace('\', '/')
+$env:DATABASE_URL = "sqlite+aiosqlite:///$db"
+python -m alembic upgrade head
+if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000 }
+```
+
+重启核对数据时保留同一个 `DATABASE_URL`，不要重新生成临时路径。使用独立工作目录，
+仅切换关系库不会隔离 Chroma 和原件。
 
 前端：
 
@@ -251,19 +267,41 @@ npm run dev
 
 - 前端: `http://localhost:3000`
 - 后端接口文档: `http://localhost:8000/docs`
-- 健康检查: `http://localhost:8000/health`
+- 就绪: `http://localhost:8000/health`；存活: `http://localhost:8000/live`
 
-### 4. Docker 启动
+### 4. Docker 启动（单副本）
+
+使用支持 `up --wait --wait-timeout` 的 Docker Compose 插件。配置独立的 `POSTGRES_PASSWORD`
+和未使用过的 `COMPOSE_PROJECT_NAME`，核实 `postgres_data` 卷及以下宿主机目录均为新建或隔离副本。
+项目名只隔离命名卷，不隔离绑定目录或固定容器名。确保目录可由容器用户（UID 1000）写入。
 
 ```bash
-docker compose up -d --build
+mkdir -p chroma_db data/documents data/originals logs models
+docker compose up -d --build --wait --wait-timeout 240
 ```
+
+也可在同样的前提下用 `bash deploy.sh --confirm-isolated` 或 `deploy.bat --confirm-isolated`。
+该参数仅表示已人工核实隔离，不会自动备份或隔离数据。
+
+Compose 把后端的 `DATABASE_URL` 指向 `postgres:5432`，覆盖本地地址。每次后端容器启动时，
+镜像先用这份配置执行 `python -m alembic upgrade head`，成功才启动单进程 Uvicorn。
+迁移失败则后端退出，不自动重试。检查 `docker compose logs backend`，保留失败现场，
+不要删卷或绕过迁移。前端依赖后端 `/health` 就绪，不以 `/live` 代替。
+旧版后端即使缺表也可能返回 200，不能用旧探针验收新版迁移。
+
+原件目录 `./data/originals/` 持久挂载到 `/app/data/originals/`，不打入镜像，也不要提交到 Git。
 
 启动后访问：
 
 - 前端: `http://localhost`
 - 后端接口文档: `http://localhost:8000/docs`
-- 健康检查: `http://localhost:8000/health`
+- 就绪: `http://localhost:8000/health`；存活: `http://localhost:8000/live`
+
+## 文档版本与升级边界
+
+本地工作区只列出关系库已发布的活动版本，使用带模型标识的独立 Chroma 集合。**旧脚本索引不会自动出现在工作区**，空列表不表示原件已删除。旧数据请先核对一致备份，勿直接重建或清库。实验脚本用于独立空集合，不用于替换工作区文档。
+
+同名替换需要确认，单次只传一个文件，三个上传端点均使用查询参数 `document_id` 和 `expected_version`（来自列表的 `version_id`）。删除仅从活动列表和后续检索移除，历史切片及原件保留。中断时先刷新核对，异步任务查最终状态。详见 [版本发布决策](docs/decisions/ADR-007-document-publication.md)。
 
 ## 推荐体验路径
 
@@ -273,7 +311,7 @@ docker compose up -d --build
 4. 在中间对话框发问。
 5. 观察右侧实时检索日志流，确认命中文档和生成状态。
 6. 点击回答中的来源标记，查看原文证据卡片。
-7. 展开 Prompt Inspector，查看真实发送给模型的提示词。
+7. 在分析面板核对本轮回答来源、状态、引用数量和追踪 ID。
 
 ## 配置说明
 
@@ -331,9 +369,12 @@ ALLOWED_ORIGINS=http://localhost,http://localhost:3000
 - `POST /api/v1/documents/upload/stream`: SSE 流式文档上传。
 - `POST /api/v1/documents/upload`: 同步文档上传。
 - `GET /api/v1/documents?include_chunks=true`: 查看文档与 chunk 列表。
-- `DELETE /api/v1/documents/{file_name}`: 删除文档。
+- `GET /api/v1/documents/{file_name}/chunks?expected_version=...`：核对版本后预览。
+- `DELETE /api/v1/documents/{file_name}?expected_version=...`：退役指定版本，冲突返回 409。
+- `POST /api/v1/documents/upload/async`：返回任务；`GET /api/v1/documents/tasks/{task_id}`：查询结果。
 - `GET /api/v1/stats`: 查看系统统计。
-- `GET /health`: 健康检查。
+- `GET /health`: M2.5-03 就绪契约，关系库不可用、结构或迁移版本不符时应返回 503。
+- `GET /live`: M2.5-03 进程存活检查，不代表数据库就绪。
 
 
 ## 目录说明
@@ -344,6 +385,7 @@ rag-project/
   rag/                  RAG 核心逻辑
   frontend-vue/         Vue 前端
   data/documents/       示例/本地文档目录
+  data/originals/       文档原件持久目录
   chroma_db/            本地 ChromaDB 数据目录
   scripts/              调试和验证脚本
   config.py             配置入口

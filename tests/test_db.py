@@ -59,13 +59,13 @@ class TestSchema:
             "sessions", "messages",
             "runs", "run_steps", "tool_calls", "evidence", "citations",
             "feedback", "eval_runs", "eval_results",
-            "ingest_tasks",
+            "ingest_tasks", "documents", "document_versions",
         }
         assert expected <= set(names), f"缺表: {expected - set(names)}"
 
     def test_metadata_table_count(self):
-        """11 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
-        assert len(Base.metadata.tables) == 11
+        """13 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
+        assert len(Base.metadata.tables) == 13
 
 
 # ============================================================
@@ -538,7 +538,7 @@ class TestHealthcheck:
         assert await db.healthcheck() is True
 
     @pytest.mark.asyncio
-    async def test_healthcheck_returns_false_when_unreachable(self, monkeypatch):
+    async def test_healthcheck_returns_false_when_unreachable(self, monkeypatch, tmp_path):
         """库连不上时返回 False 而不是抛异常。
 
         健康检查抛异常会让 /health 端点自己 500，
@@ -550,7 +550,7 @@ class TestHealthcheck:
         # 指向一个不存在的目录，建连接必失败
         monkeypatch.setattr(
             config, "DATABASE_URL",
-            "sqlite+aiosqlite:///./__no_such_dir__/x.db",
+            f"sqlite+aiosqlite:///{(tmp_path / 'absent' / 'x.db').as_posix()}",
         )
         monkeypatch.setattr(db_session, "_engine", None)
         monkeypatch.setattr(db_session, "_sessionmaker", None)
