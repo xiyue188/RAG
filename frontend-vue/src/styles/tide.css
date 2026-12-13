@@ -1,0 +1,133 @@
+.tide {
+ --sheet: #fafaf7; --page: #fffefa; --rail: #eef2f2; --light: #f3f5f3; --soft: #eaf0f0;
+ --ink: #192f40; --text: #283f4d; --muted: #52636d; --line: #dce2df; --rule: #c9d3d4;
+ --brass: #90632e; --hairline: #d4c6aa; --rail-ink: #2c5268;
+ --blue: #195493; --spine: #12385b; --fold: #148a92; --sun: #eb733e; --wash: #dcecf6;
+ --teal: #08674f; --amber: #904717; --highlight: #ffedaa; --nav: 248px; --pane: clamp(359px,34%,514px);
+ --gutter: clamp(30px,3.8vw,82px); --ui: 14px; --copy: 15px;
+ --title-face: 'Noto Serif SC','Source Han Serif SC','Songti SC','STSong','SimSun',serif;
+ --display: Georgia,'Times New Roman',serif;
+}
+.tide[data-look=pine] {
+ --sheet: #f9faf5; --page: #fffef9; --rail: #eff2ea; --light: #f2f5ee; --soft: #e8efe5;
+ --ink: #1c342a; --text: #314438; --muted: #50665b; --line: #dbe1d6; --rule: #c9d3c6;
+ --blue: #145441; --fold: #428672; --sun: #bb7931; --spine: #0a3e34; --wash: #dcedde;
+ --rail-ink: #234d3c; --highlight: #daedc8;
+}
+* { box-sizing:border-box; letter-spacing:0 }
+
+.tide {
+  --bottom-space: 61px;
+  --form-space: 48px;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  overflow: auto;
+  background: var(--sheet);
+  color: var(--ink);
+  font: var(--ui)/1.6 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Preserve V1's vertical alignment after removing the preview controls. Short screens
+   give up this space before the form itself starts scrolling. */
+.tide:not(.compact)::after { content: ''; flex: 0 1 var(--bottom-space) }
+.tide:has(#access)::after { flex-basis: calc(var(--bottom-space) + var(--form-space)) }
+header, main { flex: none }
+header button, .logo { flex: none }
+h1, h2, p { margin: 0 }
+button svg, .input svg { width: 18px; height: 18px; stroke-width: 1.75; flex: none }
+
+button,input { font:inherit; color:inherit }
+button { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:36px; background:transparent; padding:5px 10px; border:0; border-radius:6px; cursor:pointer }
+button:hover { color:var(--blue); background:var(--soft) }
+button:focus-visible { outline:2px solid var(--blue); outline-offset:3px }
+button:disabled { cursor:wait }
+header,.row,.logo,.input,.caption { display:flex; align-items:center }
+header,.row { justify-content:space-between; gap:8px }
+header { padding:20px 34px 10px }
+.logo { gap:8px }
+.brand { width:36px; height:36px }
+.wordmark { font:bold 19px/1.25 var(--display);color:var(--spine);white-space:nowrap }
+.wordmark span { font-weight:400 }
+#palette { color:var(--rail-ink) }
+main { width:min(380px,100% - 40px); margin:auto; padding:18px 0 52px; text-align:center }
+#print { width:min(100%,42dvh); height:auto; display:block; margin:0 auto 17px }
+h1 { font:460 32px/1.45 var(--title-face); color:var(--spine) }
+.caption { gap:12px; margin:10px 0 26px; justify-content:center; color:var(--brass); font:italic 16px/1.3 var(--display) }
+.caption:before,.caption:after { content:''; width:42px; height:1px; background:var(--hairline) }
+form { text-align:left }
+label { font-weight:500; color:var(--ink) }
+.input { margin:7px 0 18px; padding:0 12px; gap:11px; height:48px; border:1px solid var(--rule); border-radius:7px; background:var(--page); color:var(--muted) }
+.input:focus-within { border-color:var(--brass); box-shadow:0 0 0 1px var(--hairline) }
+input:not([type=checkbox]) { color:var(--ink); outline:0; background:transparent; padding:0; height:100%; flex:1; min-width:0; border:0; font-size:15px }
+input::placeholder { color:var(--muted);font-size:14px }
+.input button { margin-right:-7px; padding:7px; width:36px }
+#help { min-height:unset; padding:0; font-size:13px; color:var(--blue) }
+.primary { color:white; background:var(--blue); font-weight:500 }
+.primary:hover,.primary:disabled { color:white; background:var(--spine) }
+.wide { width:100%; min-height:46px; margin-top:8px; gap:9px; font-size:15px }
+#error:empty, #notice:empty { display: none }
+#notice,#error { color:var(--amber); margin:0 0 12px; font-size:13px; text-align:left }
+#notice { color:var(--rail-ink); text-align:center }
+#uncertain p { margin:12px 0 22px; color:var(--text) }
+#uncertain h1 { font-size:26px }
+dialog { color:var(--ink); padding:22px 24px; border:1px solid var(--line); background:var(--page); border-radius:8px; box-shadow:0 14px 46px #0002; width:min(380px,100% - 32px) }
+dialog::backdrop { background:#11293440 }
+dialog h2 { font:570 20px/1.45 var(--title-face) }
+dialog p { margin:15px 0 22px; font-size:14px; color:var(--text); line-height:1.85 }
+.end { justify-content:flex-end }
+.end button { min-width:76px }
+.row:not(.end) .close { padding:0; width:36px; margin-right:-7px }
+.themes { gap:12px; margin:18px 0; display:flex }
+.themes button { flex:1; height:52px; border:1px solid var(--rule); color:var(--tone) }
+.themes button:before { background:var(--tone); width:16px; height:16px; border-radius:50%; content:'' }
+.themes button[aria-pressed=true] { outline:2px solid var(--tone); outline-offset:1px }
+#atlas { --tone:#195493; background:#eef2f2 }
+#pine { --tone:#145441; background:#eff2ea }
+#illustrated { accent-color:var(--blue); width:17px; height:17px }
+
+.compact { overflow: hidden }
+.compact header { padding: 8px 20px; border-bottom: 1px solid var(--line) }
+.compact .brand { width: 29px; height: 29px }
+.compact .wordmark { font-size: 17px }
+.account { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text) }
+#workspace { flex: 1; min-height: 0; min-width: 0; overflow: auto }
+#workspace > :slotted(*) { max-width: 100%; max-height: 100% }
+
+@media (max-width: 600px) {
+  .tide { --bottom-space: 56px }
+  header { padding: 13px 16px 0 }
+  .wordmark { font-size: 17px }
+  .brand { width: 30px; height: 30px }
+  main { padding-block: 18px }
+  h1 { font-size: 28px }
+  .caption { margin-bottom: 20px }
+  input:not([type=checkbox]) { font-size: 16px }
+  .compact header { padding: 6px 12px; gap: 4px }
+  .compact button { width: 36px; padding: 0 }
+  .compact button span { display: none }
+}
+@media (max-width: 360px) {
+  #palette span, .compact .wordmark { display: none }
+  .wordmark { font-size: 16px }
+}
+@media (max-height: 760px) {
+  .tide { --bottom-space: 44px; --form-space: 42px }
+  #print { width: min(80%,35dvh); margin-bottom: 7px }
+  main { padding-block: 10px }
+  .caption { margin: 4px 0 16px }
+  .input { margin: 5px 0 12px; height: 44px }
+  header { padding-block: 10px 0 }
+  h1 { font-size: 27px }
+}
+@media (max-height: 610px) {
+  #print { width: 145px }
+  .caption { font-size: 14px }
+  .wide { min-height: 40px }
+}
+@media (max-height: 490px) {
+  #print { display: none }
+}
