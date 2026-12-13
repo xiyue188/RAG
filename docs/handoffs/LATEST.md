@@ -1,27 +1,22 @@
-# 交接 · 2026-12-13 · UI-05 潮页工作区 V5 待看稿
+# 交接 · 2026-12-13 · M3A-06 登录 V1 待看稿
 
-打开 [V5](../prototypes/DeepBlue-Brain-v5.html) 查看问答对照，点「新建对话」看两种外观的连续纸色。点击示例进入问答，核对引用，切到「分析」看同一次运行。在「知识库管理」中点击封皮试封，点击题名看原文。关闭装饰后保留文档图标与原文入口。问答、身份和运行记录均为合成示例，试封仅使用文件名，关闭即清除。
+[当前队列](../../STATUS.md) · [身份详规](../plans/M3A-06-identity.md) · [登录 V1](../prototypes/DeepBlue-Brain-login-v1.html) · [审查与复验](../reviews/2026-12-13-M3A-06.md) · [ADR-008](../decisions/ADR-008-local-identity.md)。
 
-[视觉规范](../../DESIGN.md) 已接入项目协作和[界面确认关卡](../plans/PROTOCOL.md#界面确认关卡)。[V4 反馈](../plans/UI-04-atelier.md)确认手绘原画、题名方向和 A+B 封皮策略。V5 等待确认纸色、面板和目录排版。[详规与验证](../plans/UI-05-workspace.md)包括旧稿反例、原画比对、布局与交互。技术检查可运行 `node docs/prototypes/check-workspace.cjs`。本轮未改正式 Vue、后端或资料，未新增产品依赖。
+## 先看稿
 
-### 回到主线
+所有者已确认 [V5 工作区](../prototypes/DeepBlue-Brain-v5.html) 和[潮页视觉基线](../../DESIGN.md)。登录 V1 可直接本地打开，只输入示例数据。试用「填入示例账号」进入，检查过期、断网、退出未确认及重试。切换海图蓝和松墨绿，核对手绘开关与窄屏。样稿里的示例账号、示例欢迎页和故障模拟仅供看稿。
 
-V5 看稿后进入 M3A-06，沿用现有规范准备登录、退出与会话过期的具体界面。先核对 [Session](../../backend/db/models.py) 和 [聊天接口](../../backend/api/routes.py)。当前 Session 第 121 行表示聊天上下文，历史与清空入口第 89、100 行仅收聊天会话 ID。登录会话需单独建模。首批反例包括两个测试账号的私人会话相互隔离、退出后旧登录凭据失效、首个账号无法自动认领旧资料。先在空库或合成副本确认恢复及归属规则。正式实现和真实迁移按范围单独授权。
+正式 Vue 未修改。根据所有者逐页先看稿的要求，明确确认登录 V1 的登录、帮助、过期、退出和失败恢复后，按详规 06.4 从反例开始。新工作区状态另行看稿。整体 06 联合验收后续 07 和 08。
 
-## M2.5 可信基础
+## 从哪里读代码
 
-**本地隔离验收通过。** 旧业务起点 42bdd0a；此前审查、协作规则、产品定位、路线、报告初稿和手册已在六个中文提交中推送，远端 main 为 99efcf6。M2.5 代码与新记录仍在本地 codex/m2.5-trust-baseline 工作区，未提交、未推送。先看 git status 和新增文件，不要把 main 当成这份开发结果。
+1. 主应用 [main.py](../../backend/main.py) 根据 AUTH_ORIGIN 选择身份模式。已有账号却缺配置时不得匿名访问。登录模式暂时不启动旧摄入服务。开户命令与本机限制见 [README](../../README.md)。
+2. [auth.py](../../backend/api/auth.py) 负责浏览器登录协议，[identity.py](../../backend/services/identity.py) 负责口令与登录记录。[access.py](../../backend/api/access.py) 在业务入口核实账号、聊天归属和来源，跟踪最后一段响应是否被清空或退出操作取消。
+3. [聊天服务](../../backend/services/chat_service.py) 生成时不持写锁，写入与清空用调用方事务复核。追问不得重新建立已清空的会话。运行单独关联 owner_id。[流式协议](../../backend/api/sse.py) 在生成器清理后核对登录、聊天与同一 trace_id。
+4. 迁移版本 302abc10da25 → b391ce7a4d62 → c782ab91e405，共 15 张业务表。只在隔离数据中验证。不得向已有私有库自动填充所有者。真实迁移、线上环境与模型调用均未授权。
 
-## 继续工作
+## 状态和复现
 
-1. 按 [CLAUDE](../../CLAUDE.md) 与 [协作约定](../../AGENTS.md) 启动；[STATUS](../../STATUS.md) 是唯一当前队列。定位、权限和后续研究参见[产品](../PRODUCT.md)、[总计划](../ROADMAP.md)、[研究设计](../AGENT-RESEARCH.md)及 [ADR-006](../decisions/ADR-006-product-scope.md)。旧路线不再执行。每个单元继续遵循[工作协议](../plans/PROTOCOL.md)。
-2. 阅读[本轮审查](../reviews/2026-12-12-M2.5.md)及 [ADR-007](../decisions/ADR-007-document-publication.md)。调试从 upload → streaming_ingestion → publication → retrieval_snapshot → chat_service → checked_chat_events → Vue useChat 顺序读。文档绑定 document_id + version_id，活动版本及任务终态由 SQL 决定。回答成功认 trace_id，不能用 SSE 连接结束或角标数量证明。
-3. 下一阶段 M3A-06 先写详规，再确认。未授权触碰旧库、个人原件、真实模型、远端服务器。优先决定旧资料无人认领时如何隔离；撤权时区分当前检索、会话与历史证据。权限开关和研究 Agent 尚未完成。
+此前 90 个文件分 23 次中文提交，最后为 584bead。当前分支为 codex/m2.5-trust-baseline。本轮 V5 定稿记录及 M3A-06 新增工程与文档在工作区，先查 git status 和未跟踪文件。没有推送或合并。按[本轮审查](../reviews/2026-12-13-M3A-06.md)复验。临时浏览器和数据库联测地址不作为运行入口。
 
-## 如何复验 M2.5
-
-仓库根运行 venv/Scripts/python.exe -m pytest tests/ -q、node --test tests/chat_ui.mjs frontend-vue/tests/sse.test.mjs；frontend-vue 下执行本地 vue-tsc --noEmit 和 npm run build。优先复跑 tests/test_publication_integration.py、tests/test_stream_citations.py。启动新业务库需先 Alembic 升级，未验证的真实库存禁止直接迁移。
-
-M2.5 验收时曾使用独立临时预览 127.0.0.1:17325。该地址不保证持续可用。它不依赖本机 .env，使用合成示例和固定向量、摘录型模型替身；只验证交互和数据一致性，重启预览入口另建隔离目录，不是正式演示部署。浏览器与 API 看到同一原文 ID，历史按追踪 ID 核对。实际 PG、容器、真实语义质量和付费调用未测。
-
-[离线手册](../handbook.html)与[课程初稿](../course/DeepBlue-Brain-企业专业实务-初稿.docx)为此前记录。报告截图、模型对照和上线描述必须等后续实测，不能把本地替身当成课程最终成效。
+历史证据参见 [M2.5 审查](../reviews/2026-12-12-M2.5.md)、[版本发布决策](../decisions/ADR-007-document-publication.md)、[课程初稿](../course/DeepBlue-Brain-企业专业实务-初稿.docx)。报告继续区分本地替身、正式功能和未验证目标。

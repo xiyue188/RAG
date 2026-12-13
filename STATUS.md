@@ -2,15 +2,17 @@
 
 ## 当前位置 · 2026-12-13
 
-[第二版路线](docs/ROADMAP.md)生效。上轮资料已推送至 main@99efcf6；业务起点 42bdd0a。按所有者本轮授权，M2.5 单元逐项规划、验证、深审复验后自动续项；不迁移现库、不动未指定的私人数据，不自动提交或上线。
+[第二版路线](docs/ROADMAP.md)生效。M2.5 与 V1 至 V5 原有 90 个文件已在本地分 23 次中文提交，范围为 99efcf6..584bead。所有者确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html) 定稿，[潮页](DESIGN.md) 成为后续界面基线。2026-12-13 授权启动 M3A，逐单元完成详规、反例、实施、验证、审查、修复和交接。未迁移在用库，未部署或推送。
+
+本轮最终回归中后端 722 项、前端 90 项、Vue 类型检查、临时构建与登录原型 8 组浏览器检查通过。另有 PostgreSQL 事务专项和 Chrome 双账号重启联测。详情及未验项见[审查记录](docs/reviews/2026-12-13-M3A-06.md)。
 
 ## 下一步：唯一当前队列
 
-**M2.5 本地隔离验收通过，停在里程碑边界。** [01 恢复](docs/plans/M2.5-01-baseline.md) · [02 解析](docs/plans/M2.5-02-extraction.md) · [03 迁移](docs/plans/M2.5-03-schema.md) · [04 版本发布](docs/plans/M2.5-04-publication.md) · [05 可靠流](docs/plans/M2.5-05-stream.md) · [联合审查](docs/reviews/2026-12-12-M2.5.md)。后端 605、前端 90 通过，Vue 类型与构建、真实本机端口浏览器联测通过。替身不代表真实模型效果，存量恢复和迁移未放行。
+**M3A-06 进行中，登录 V1 待看稿。** [身份详规](docs/plans/M3A-06-identity.md) · [登录样稿](docs/prototypes/DeepBlue-Brain-login-v1.html) · [身份决策](docs/decisions/ADR-008-local-identity.md) · [审查和复验](docs/reviews/2026-12-13-M3A-06.md)。已接入服务端身份、退出失效、私人聊天和独立运行归属。旧行保持未归属。登录模式下只支持显式关闭检索的私人问答，禁止读取单机 local 和摄入任务。正式 Vue 仍使用现有单机界面。
 
-**当前 UI-05 · [工作区 HTML 原型 V5](docs/prototypes/DeepBlue-Brain-v5.html) 待所有者看稿。** [潮页视觉规范](DESIGN.md) · [详规和复验](docs/plans/UI-05-workspace.md) · [V4 反馈](docs/plans/UI-04-atelier.md)。沿用潮页、蓝绿两种主题、调色盘、手绘、15px 正文和桌面对照。V5 统一顶栏与主区纸色，精修问答、分析及资料目录。封皮 A+B 方向已确认，本稿仅本地文件名试封。按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)确认 V5 视觉范围后回归主线，无需再选风格。正式页面按各自任务单独看稿。
+按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)先确认登录 V1 的登录、帮助、退出、过期及失败恢复范围。获页面实现授权后，从详规 06.4 的客户端反例开始。退出后必须清空私有状态并拒绝迟到响应。确认前不改正式界面。完成 06 联合验收后自动转 07 库成员、文档范围与撤权，再进入 08 版本预览与任务管理。真实资料归属迁移需另行批准。
 
-下一项为 **M3A-06 账号、登录会话与归属迁移详规**。优先验证登录身份和聊天会话独立、会话读写隔离、退出失效、无人认领的旧资料隔离与恢复。配套登录与会话失效样稿沿用潮页规范。尚未授权实施或迁移。当前 local 仍为单机范围，文档开关不能限制实际检索，暂不作多用户发布。
+**M2.5 本地隔离验收通过。** [01 恢复](docs/plans/M2.5-01-baseline.md) · [02 解析](docs/plans/M2.5-02-extraction.md) · [03 迁移](docs/plans/M2.5-03-schema.md) · [04 版本发布](docs/plans/M2.5-04-publication.md) · [05 可靠流](docs/plans/M2.5-05-stream.md) · [联合审查](docs/reviews/2026-12-12-M2.5.md)。当时后端 605、前端 90 通过。替身不代表真实模型效果。存量恢复和迁移未放行。
 
 [产品](docs/PRODUCT.md) · [协议](docs/plans/PROTOCOL.md) · [审查基线](docs/reviews/2026-12-12.md) · [交接](docs/handoffs/LATEST.md)。以下旧编号仅供溯源。
 
