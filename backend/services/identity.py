@@ -168,16 +168,26 @@ async def current_user(
     token: str | None, *, touch: bool = True, answer: tuple[str, str] | None = None,
 ) -> Principal | None:
     """Recheck streaming requests without extending the idle deadline."""
+    if not touch:
+        status = await session_status(token, answer=answer)
+        return status[0] if status else None
+    if not token or not _TOKEN.fullmatch(token):
+        return None
+    if answer is not None:
+        raise ValueError('Answer confirmation cannot refresh a login')
+    async with db.session_scope() as session:
+        return await locked_user(session, token, touch=True)
+
+
+async def session_status(token: str | None, *, answer: tuple[str, str] | None = None) -> tuple[Principal, int] | None:
+    """Return the account and remaining milliseconds from the same passive read."""
     if not token or not _TOKEN.fullmatch(token):
         return None
     async with db.session_scope() as session:
-        if touch:
-            if answer is not None:
-                raise ValueError('Answer confirmation cannot refresh a login')
-            return await locked_user(session, token, touch=True)
         await session.connection()
         now = utcnow()
-        valid = (select(User.id, User.username, User.role).join(LoginSession)
+        valid = (select(User.id, User.username, User.role, LoginSession.last_seen_at,
+                        LoginSession.expires_at).join(LoginSession)
                  .where(LoginSession.token_hash == _token_hash(token), User.active.is_(True),
                         LoginSession.last_seen_at > now - _IDLE, LoginSession.expires_at > now))
         if answer is not None:
@@ -193,7 +203,8 @@ async def current_user(
             return None
         if answer is not None and not row.bound:
             raise AnswerUnavailable
-        return Principal(row.id, row.username, row.role)
+        until = min(row.expires_at, row.last_seen_at + _IDLE)
+        return Principal(row.id, row.username, row.role), int((until - now).total_seconds() * 1000)
 
 
 async def logout(token: str | None) -> None:

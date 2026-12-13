@@ -51,6 +51,43 @@ async def test_access_gate_exists():
     assert importlib.util.find_spec('backend.api.access'), 'Identity is not enforced at the service entry'
 
 
+async def test_mode_requires_positive_confirmation(db):
+    async with client(application(None)) as old, client(application()) as private:
+        for http, mode in ((private, 'account'), (old, 'local')):
+            response = await http.get(BASE + '/auth/mode')
+            assert response.json() == {'mode': mode}
+            assert response.headers['cache-control'] == 'no-store'
+        await sign_in(private, 'alice')
+        assert (await old.get(BASE + '/auth/mode')).status_code == 503
+        assert (await private.get(BASE + '/auth/mode')).json() == {'mode': 'account'}
+
+
+async def test_tab_owner_is_only_a_precondition(db, monkeypatch):
+    service(monkeypatch)
+    async with client(application()) as http:
+        uid = await sign_in(http, 'alice')
+        stale = {'X-Workspace-User': 'previous-user'}
+        assert (await http.post(BASE + '/chat/stream', json=QUESTION, headers=stale)).status_code == 401
+        assert (await http.post(BASE + '/auth/logout', headers=stale)).status_code == 409
+        assert (await http.get(BASE + '/auth/me')).json()['id'] == uid
+        assert (await http.post(BASE + '/auth/logout', headers={'X-Workspace-User': uid})).status_code == 204
+        async with db.session_scope() as sql:
+            assert await sql.scalar(select(Run.id)) is None
+
+
+async def test_passive_me_does_not_extend_idle_time(db, monkeypatch):
+    from datetime import timedelta
+    async with client(application()) as http:
+        await sign_in(http, 'alice')
+        start = identity.utcnow()
+        monkeypatch.setattr(identity, 'utcnow', lambda: start + timedelta(minutes=28))
+        check = await http.get(BASE + '/auth/me')
+        assert check.status_code == 200
+        assert 0 < int(check.headers['x-session-remaining-ms']) <= 120000
+        monkeypatch.setattr(identity, 'utcnow', lambda: start + timedelta(minutes=31))
+        assert (await http.get(BASE + '/auth/me')).status_code == 401
+
+
 async def test_no_users_mode_cannot_reopen_user_data(db):
     async with client(application(None)) as old:
         assert (await old.get(BASE + '/config/thresholds')).status_code == 200

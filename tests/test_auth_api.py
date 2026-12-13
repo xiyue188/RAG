@@ -99,7 +99,7 @@ async def test_http_is_an_explicit_loopback_exception(db):
         assert (await client.get(BASE + '/me')).status_code == 200
 
 
-@pytest.mark.parametrize(('op', 'func'), [('login', 'login'), ('me', 'current_user'), ('logout', 'logout')])
+@pytest.mark.parametrize(('op', 'func'), [('login', 'login'), ('me', 'session_status'), ('logout', 'logout')])
 async def test_outage_is_not_an_invalid_login_or_a_confirmed_logout(db, monkeypatch, op, func):
     from backend.services import identity
     failure = AsyncMock(side_effect=RuntimeError('private test details'))

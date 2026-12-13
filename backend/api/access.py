@@ -14,7 +14,7 @@ from backend.services import identity
 logger = logging.getLogger(__name__)
 _PREFIX = '/api/v1'
 _PUBLIC = {'/live', '/health', '/', '/docs', '/redoc', '/openapi.json', '/docs/oauth2-redirect'}
-_AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout')}
+_AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout', 'mode')}
 
 
 @dataclass(eq=False, repr=False)
@@ -111,7 +111,8 @@ class IdentityGate:
             return 405, 'post_required'
         token = request.cookies.get(cookie_name(self.origin))
         actor = await identity.current_user(token)
-        if actor is None:
+        expected = request.headers.getlist('x-workspace-user')
+        if actor is None or (expected and expected != [actor.id]):
             return 401, 'authentication_required'
         if not (path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream', _PREFIX + '/config/thresholds'}
                 or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/'))):
@@ -162,6 +163,11 @@ class IdentityGate:
 
 def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = False) -> None:
     from backend.api import routes, sse, upload
+
+    @app.get(_PREFIX + '/auth/mode')
+    async def workspace_mode():
+        # Local requests still pass the empty-account check in IdentityGate.
+        return JSONResponse({'mode': 'account' if origin else 'local'}, headers={'Cache-Control': 'no-store'})
 
     if origin is not None:
         app.include_router(auth_router(origin, allow_local_http=allow_local_http), prefix=_PREFIX)

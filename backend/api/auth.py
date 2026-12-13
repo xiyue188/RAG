@@ -83,19 +83,28 @@ def auth_router(origin: str, *, allow_local_http: bool = False) -> APIRouter:
     @router.get("/me")
     async def me(request: Request) -> Response:
         try:
-            user = await identity.current_user(request.cookies.get(cookie))
+            state = await identity.session_status(request.cookies.get(cookie))
         except Exception as exc:
             return _failure(exc)
-        if user is None:
+        if state is None:
             return _error(401, "authentication_required")
-        return _profile(user)
+        user, remaining_ms = state
+        response = _profile(user)
+        response.headers['X-Session-Remaining-Ms'] = str(remaining_ms)
+        return response
 
     @router.post("/logout", status_code=204)
     async def logout(request: Request) -> Response:
         if request.headers.getlist("origin") != [origin]:
             return _error(403, "origin_denied")
         try:
-            await identity.logout(request.cookies.get(cookie))
+            token = request.cookies.get(cookie)
+            expected = request.headers.getlist('x-workspace-user')
+            if expected:
+                actor = await identity.current_user(token, touch=False)
+                if actor and expected != [actor.id]:
+                    return _error(409, 'account_changed')
+            await identity.logout(token)
         except Exception as exc:
             return _failure(exc)
         response = Response(status_code=204, headers=_NO_STORE)
