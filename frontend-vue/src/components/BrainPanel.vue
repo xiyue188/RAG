@@ -81,24 +81,28 @@
       </div>
     </div>
 
-    <!-- Prompt Inspector -->
+    <!-- 当前轮次摘要 -->
     <div class="border-t border-deep-800 bg-deep-950">
       <button
-        @click="isPromptOpen = !isPromptOpen"
+        :aria-expanded="isSummaryOpen"
+        @click="isSummaryOpen = !isSummaryOpen"
         class="w-full p-3 flex items-center justify-between text-slate-400 hover:text-slate-200 hover:bg-deep-800 transition-colors"
       >
         <div class="flex items-center gap-2">
-          <Code :size="18" />
-          <span class="text-sm tracking-wider">提示词检视</span>
+          <ListTree :size="18" />
+          <span class="text-sm">追踪摘要</span>
         </div>
-        <component :is="isPromptOpen ? ChevronDown : ChevronRight" :size="16" />
+        <component :is="isSummaryOpen ? ChevronDown : ChevronRight" :size="16" />
       </button>
 
-      <div
-        v-if="isPromptOpen"
-        class="p-4 bg-black/60 border-t border-deep-800 h-48 overflow-y-auto"
-      >
-        <pre class="whitespace-pre-wrap text-xs text-green-400/80 font-mono">{{ lastPrompt || '// 暂无提示词...' }}</pre>
+      <div v-if="isSummaryOpen" class="p-3 border-t border-deep-800 text-sm text-slate-300 max-h-[35dvh] overflow-y-auto">
+        <dl v-if="answer?.status" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2">
+          <dt>状态</dt><dd>{{ ANSWER_STATUS[answer.status] }}</dd>
+          <dt>来源</dt><dd>{{ answer.source ? ANSWER_SOURCE[answer.source] : '未确认' }}</dd>
+          <dt>引用</dt><dd>{{ answer.status === 'complete' ? answer.citations?.length ?? 0 : '未确认' }}</dd>
+          <dt>追踪 ID</dt><dd class="break-all select-all text-neon-blue">{{ answer.traceId || '未确认' }}</dd>
+        </dl>
+        <p v-else>暂无问答记录</p>
       </div>
     </div>
   </div>
@@ -106,8 +110,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, nextTick } from 'vue';
-import { Terminal, Code, ChevronDown, ChevronRight, Cpu } from 'lucide-vue-next';
-import type { LogEntry } from '@/types';
+import { Terminal, ListTree, ChevronDown, ChevronRight, Cpu } from 'lucide-vue-next';
+import { ANSWER_SOURCE, ANSWER_STATUS } from '@/constants';
+import type { LogEntry, Message } from '@/types';
 import { useThresholds } from '@/composables/useThresholds';
 
 interface Props {
@@ -115,13 +120,13 @@ interface Props {
   currentRelevance: number;
   /** relevance 的计算依据，决定这个百分比的物理含义 */
   relevanceBasis?: 'rerank' | 'cosine' | null;
-  lastPrompt: string | null;
+  answer?: Message;
   ragStatus: string;
 }
 
 const props = defineProps<Props>();
 
-const isPromptOpen = ref(false);
+const isSummaryOpen = ref(false);
 const logsContainer = ref<HTMLDivElement>();
 
 // 相关性百分比（0-100）

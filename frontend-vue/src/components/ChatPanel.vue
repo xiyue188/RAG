@@ -11,35 +11,39 @@
     />
 
     <!-- Header / Mode Switch -->
-    <div class="relative z-10 p-4 border-b border-deep-800 flex justify-between items-center bg-deep-950/80 backdrop-blur">
-      <div class="flex items-center gap-3">
-        <div class="w-2 h-2 rounded-full bg-neon-green animate-pulse" />
-        <h1 class="font-bold text-lg text-slate-100 tracking-tight">深蓝智脑</h1>
-      </div>
+    <div class="relative z-10 p-3 border-b border-deep-800 flex gap-2 items-center bg-deep-950/80 backdrop-blur">
+      <h1 class="font-bold text-lg text-slate-100 mr-auto">深蓝智脑</h1>
 
       <!-- RAG Toggle -->
       <button
         @click.stop="$emit('toggleRag')"
+        :aria-pressed="isRagEnabled"
+        :disabled="isThinking"
         :class="[
-          'flex items-center gap-3 px-4 py-2 rounded-full border transition-all duration-300',
+          'flex items-center gap-2 px-3 py-2 rounded-full border transition-colors disabled:opacity-60',
           isRagEnabled
             ? 'bg-neon-blue/10 border-neon-blue text-neon-blue shadow-[0_0_15px_rgba(6,182,212,0.3)]'
             : 'bg-deep-800 border-deep-700 text-slate-400 hover:border-slate-500'
         ]"
       >
         <span class="text-sm font-mono font-bold">
-          {{ isRagEnabled ? 'RAG系统：在线' : 'RAG系统：离线' }}
+          {{ isRagEnabled ? '检索已开' : '检索已关' }}
         </span>
-        <component :is="isRagEnabled ? Zap : Shield" :size="16" :class="{ 'fill-current': isRagEnabled }" />
+        <component :is="isRagEnabled ? Search : SearchX" :size="16" />
+      </button>
+      <button title="清空本页对话" aria-label="清空本页对话" :disabled="!messages.length"
+        class="flex h-10 w-10 items-center justify-center rounded text-slate-400 hover:text-red-400 disabled:opacity-40"
+        @click="confirmClear">
+        <Trash2 :size="18" />
       </button>
     </div>
 
     <!-- Messages Area -->
-    <div ref="messagesContainer" class="flex-1 overflow-y-auto p-6 space-y-6 relative z-10">
+    <div ref="messagesContainer" class="flex-1 overflow-y-auto p-3 space-y-4 relative z-10 [overflow-wrap:anywhere]">
       <div
-        v-for="msg in messages"
+        v-for="(msg, index) in messages"
         :key="msg.id"
-        :class="['flex gap-4', msg.role === 'user' ? 'justify-end' : 'justify-start']"
+        :class="['flex gap-2', msg.role === 'user' ? 'justify-end' : 'justify-start']"
       >
         <!-- AI Avatar -->
         <div
@@ -52,28 +56,12 @@
         <!-- Message Bubble -->
         <div
           :class="[
-            'max-w-[80%] rounded-lg p-4 border shadow-xl',
+            'min-w-0 max-w-[84%] rounded-lg p-3 border shadow-xl',
             msg.role === 'user'
               ? 'bg-deep-800 border-deep-700 text-slate-200'
               : 'bg-black/40 border-deep-800 text-slate-300'
           ]"
         >
-          <!-- AI Status Badge -->
-          <div
-            v-if="msg.role === 'ai' && !msg.ragEnabled"
-            class="flex items-center gap-2 mb-2 text-amber-500/80 text-xs font-mono border-b border-amber-500/20 pb-1"
-          >
-            <AlertTriangle :size="12" />
-            通用知识
-          </div>
-          <div
-            v-if="msg.role === 'ai' && msg.ragEnabled"
-            class="flex items-center gap-2 mb-2 text-neon-blue/80 text-xs font-mono border-b border-neon-blue/20 pb-1"
-          >
-            <Shield :size="12" />
-            知识库检索
-          </div>
-
           <!-- 用户消息：纯文本。不渲染用户输入的 markdown ——
                用户打的 * 或 # 应当原样显示，那是内容不是格式。 -->
           <div
@@ -94,6 +82,22 @@
             @mouseout="$emit('citationHover', null)"
           />
 
+          <div
+            v-if="msg.status" role="status"
+            class="flex items-center gap-2 text-xs"
+            :class="[msg.content && 'mt-2 pt-2 border-t border-deep-800',
+              msg.status === 'failed' ? 'text-red-400' : msg.status === 'streaming' || msg.source === 'documents' ? 'text-neon-blue' : 'text-amber-400']"
+          >
+            <LoaderCircle v-if="msg.status === 'streaming'" class="animate-spin shrink-0" :size="15" />
+            <FileText v-else-if="msg.source === 'documents'" class="shrink-0" :size="15" />
+            <AlertTriangle v-else class="shrink-0" :size="15" />
+            <span>
+              {{ msg.source ? ANSWER_SOURCE[msg.source] : ANSWER_STATUS[msg.status] }}<template
+                v-if="msg.failureHint">：{{ msg.failureHint }}</template><template
+                v-else-if="msg.content && msg.status !== 'complete' && msg.status !== 'streaming'">，仅保留已接收片段</template>
+            </span>
+          </div>
+
           <!-- 末尾来源列表：正文只留紧凑角标，文件名集中在这里，
                避免同一来源在正文中反复出现长文本 -->
           <div
@@ -107,7 +111,7 @@
               v-for="detail in msg.citationDetails"
               :key="detail.number ?? detail.chunkId"
               class="flex items-center gap-2 text-xs cursor-pointer group"
-              @click="handleSourceListClick($event, detail)"
+              @click.stop="handleSourceListClick($event, detail, msg)"
               @mouseenter="detail.chunkId && $emit('citationHover', detail.chunkId)"
               @mouseleave="$emit('citationHover', null)"
             >
@@ -119,12 +123,18 @@
               </span>
               <span
                 v-if="detail.relevance !== undefined"
+                title="与问题的相关性，不代表结论已核验"
                 :class="['font-mono text-[0.65rem] shrink-0', relevanceColorClass(detail.relevance)]"
               >
                 ({{ Math.round(detail.relevance * 100) }}%)
               </span>
             </div>
           </div>
+          <button v-if="msg.role === 'ai' && index === messages.length - 1 && !isThinking && msg.status !== 'complete'"
+            class="mt-2 inline-flex items-center gap-1 text-sm text-neon-blue hover:text-cyan-300"
+            @click="emit('retryLast')">
+            <RotateCcw :size="15" />重新提问
+          </button>
         </div>
 
         <!-- User Avatar -->
@@ -136,20 +146,6 @@
         </div>
       </div>
 
-      <!-- Thinking Indicator -->
-      <div v-if="isThinking" class="flex gap-4 justify-start animate-pulse">
-        <div class="w-8 h-8 rounded bg-deep-800 border border-deep-700 flex items-center justify-center shrink-0">
-          <Bot :size="20" class="text-neon-blue" />
-        </div>
-        <div class="bg-black/40 border border-deep-800 rounded-lg p-4 flex items-center gap-2">
-          <div
-            v-for="i in 3"
-            :key="i"
-            class="w-2 h-2 bg-neon-blue rounded-full animate-bounce"
-            :style="{ animationDelay: `${(i - 1) * 150}ms` }"
-          />
-        </div>
-      </div>
     </div>
 
     <!-- Input Area -->
@@ -159,10 +155,16 @@
           v-model="inputText"
           type="text"
           :disabled="isThinking"
-          :placeholder="isRagEnabled ? '请提问关于文档的问题...' : '请提问通用问题...'"
-          class="flex-1 bg-deep-950 border border-deep-700 rounded-lg px-4 py-3 text-base text-slate-200 focus:outline-none focus:border-neon-blue focus:shadow-[0_0_15px_rgba(6,182,212,0.1)] transition-all placeholder:text-slate-600"
+          aria-label="问题"
+          :placeholder="isRagEnabled ? '输入文档问题…' : '输入通用问题…'"
+          class="flex-1 min-w-0 bg-deep-950 border border-deep-700 rounded-lg px-3 py-3 text-base text-slate-200 focus:outline-none focus:border-neon-blue focus:shadow-[0_0_15px_rgba(6,182,212,0.1)] transition-all placeholder:text-slate-500"
         />
+        <button v-if="isThinking" type="button" @click="emit('stopReceiving')" title="停止接收" aria-label="停止接收"
+          class="p-3 rounded-lg bg-amber-400 text-deep-950 hover:bg-amber-300">
+          <Square :size="20" class="fill-current" />
+        </button>
         <button
+          v-else title="发送" aria-label="发送"
           type="submit"
           :disabled="!inputText.trim() || isThinking"
           class="bg-neon-blue hover:bg-cyan-400 text-deep-950 font-bold p-3 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -179,7 +181,7 @@
              只有这样内容区才会收缩并出现滚动条，否则内容溢出被裁掉。 -->
         <div
           v-if="activeCitation"
-          class="fixed z-[9999] w-96 max-w-[calc(100vw-2rem)] flex flex-col bg-deep-900 border border-neon-blue/40 rounded-xl shadow-2xl shadow-black/60 overflow-hidden"
+          class="fixed z-[9999] w-[384px] max-w-[calc(100vw-24px)] flex flex-col bg-deep-900 border border-neon-blue/40 rounded-lg shadow-2xl shadow-black/60 overflow-hidden"
           :style="cardPositionStyle"
           @click.stop
         >
@@ -295,7 +297,8 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, nextTick } from 'vue';
-import { Send, Zap, Shield, User, Bot, AlertTriangle, FileText, X } from 'lucide-vue-next';
+import { Send, Search, SearchX, User, Bot, AlertTriangle, FileText, X, Square, Trash2, LoaderCircle, RotateCcw } from 'lucide-vue-next';
+import { ANSWER_SOURCE, ANSWER_STATUS } from '@/constants';
 import type { Message, CitationDetail } from '@/types';
 import {
   renderMarkdown,
@@ -322,32 +325,22 @@ interface Props {
   isThinking: boolean;
   /** chunkId → { content, sourceName } 映射（降级用，主要路径是 citationDetails） */
   chunkMap?: Record<string, ChunkInfo>;
-  /** relevance 的计算依据，决定引用卡片里那个百分比的物理含义 */
-  relevanceBasis?: 'rerank' | 'cosine' | null;
+  active: boolean;
 }
 
 interface Emits {
   (e: 'toggleRag'): void;
   (e: 'sendMessage', text: string): void;
+  (e: 'stopReceiving'): void;
+  (e: 'clearChat'): void;
+  (e: 'retryLast'): void;
   (e: 'citationHover', id: string | null): void;
 }
 
-interface ContentPart {
-  type: 'text' | 'citation';
-  /** 标记原文，如 "[来源: filename.md]" 或 "[1]" */
-  content: string;
-  chunkId?: string;
-  /** 角标序号（从1开始） */
-  index?: number;
-  /** 引用内容（直接来自后端 citationDetails，精准对应每条引用） */
-  citationContent?: string;
-  /** 引用文件名（来自后端 citationDetails） */
-  citationFile?: string;
-  /** 该证据与查询的相关性，[0,1]（来自后端 citationDetails） */
-  citationRelevance?: number;
-}
-
 interface ActiveCitation {
+  messageId: string;
+  query: string;
+  basis?: Message['relevanceBasis'];
   chunkId: string;
   content: string;
   sourceName: string;
@@ -370,7 +363,7 @@ const activeCitation = ref<ActiveCitation | null>(null);
 
 // ─── 卡片定位计算（fixed，相对于 viewport）────────────────────────────────────
 
-/** 卡片宽度（px），需与模板宽度 w-96(384px) 对应 */
+/** 卡片宽度（px），与模板对应 */
 const CARD_WIDTH = 384;
 /** 卡片与角标之间的间距 */
 const CARD_OFFSET_Y = 10;
@@ -467,20 +460,20 @@ const arrowLeft = computed(() => {
 
 // ─── Citation 点击处理 ─────────────────────────────────────────────────────────
 
-const handleCitationClick = (event: MouseEvent, part: ContentPart) => {
-  const el = event.currentTarget as HTMLElement;
+const handleSourceListClick = (event: MouseEvent, detail: CitationDetail, msg: Message) => {
+  const el = (event.target as HTMLElement).closest('.citation-marker') || event.currentTarget as HTMLElement;
   const triggerRect = el.getBoundingClientRect();
-  const chunkId = part.chunkId || '';
+  const chunkId = detail.chunkId;
 
   // 点击同一个角标 → 关闭
-  if (activeCitation.value?.chunkId === chunkId && chunkId) {
+  if (activeCitation.value?.messageId === msg.id && activeCitation.value.chunkId === chunkId) {
     closeCitationCard();
     return;
   }
 
   // 优先1：后端直接发来的 citationDetails（精准、不受路径格式影响）
-  let content = part.citationContent || '';
-  let sourceName = part.citationFile || '';
+  let content = detail.content;
+  let sourceName = detail.file;
 
   // 优先2：chunkMap（降级，通过 chunkId 查找）
   if (!content && chunkId && props.chunkMap?.[chunkId]) {
@@ -496,11 +489,14 @@ const handleCitationClick = (event: MouseEvent, part: ContentPart) => {
   }
 
   activeCitation.value = {
+    messageId: msg.id,
+    query: props.messages[props.messages.indexOf(msg) - 1]?.content ?? '',
+    basis: msg.relevanceBasis,
     chunkId,
     content,
     sourceName,
-    index: part.index ?? 0,
-    relevance: part.citationRelevance,
+    index: detail.number ?? 0,
+    relevance: detail.relevance,
     triggerRect,
   };
 
@@ -509,43 +505,26 @@ const handleCitationClick = (event: MouseEvent, part: ContentPart) => {
 };
 
 const closeCitationCard = () => {
+  if (activeCitation.value) emit('citationHover', null);
   activeCitation.value = null;
 };
 
-/** 从末尾来源列表点击，与点击正文角标等效 */
-const handleSourceListClick = (event: MouseEvent, detail: CitationDetail) => {
-  handleCitationClick(event, {
-    type: 'citation',
-    content: String(detail.number ?? ''),
-    chunkId: detail.chunkId,
-    index: detail.number ?? 0,
-    citationContent: detail.content,
-    citationFile: detail.file,
-    citationRelevance: detail.relevance,
-  });
+const confirmClear = () => {
+  if (!window.confirm('清空本页对话并开启新会话？这不会删除服务端历史。')) return;
+  inputText.value = '';
+  closeCitationCard();
+  emit('clearChat');
 };
 
-// ─── AI 消息渲染（markdown + 角标） ────────────────────────────────────────────
-
-/**
- * 触发本次引用的用户提问。
- *
- * 取最后一条 user 消息而非新增 prop：卡片总是在最新一轮回答里点开的，
- * 而 messages 已经在 props 中。多传一个 prop 只会多一处需要同步的状态。
- */
-const activeQuery = computed(() => {
-  for (let i = props.messages.length - 1; i >= 0; i--) {
-    if (props.messages[i].role === 'user') return props.messages[i].content;
-  }
-  return '';
-});
+watch(() => props.active, closeCitationCard);
+watch(() => props.messages.at(-1)?.status, closeCitationCard);
 
 /** 原文按提问词切分出的高亮片段 */
 const highlightedParts = computed<HighlightPart[]>(() => {
   if (!activeCitation.value) return [];
   return highlightTerms(
     activeCitation.value.content,
-    extractQueryTerms(activeQuery.value)
+    extractQueryTerms(activeCitation.value.query)
   );
 });
 
@@ -559,7 +538,8 @@ const detailByNumber = (msg: Message, n: number): CitationDetail | undefined =>
  * 流式过程中 content 不断增长，每次重新渲染。marked 对这个量级足够快，
  * 不做缓存以避免流式时显示滞后。
  */
-const renderAiMessage = (msg: Message): string => renderMarkdown(msg.content);
+const renderAiMessage = (msg: Message): string =>
+  renderMarkdown(msg.content, msg.citationDetails?.map((c, i) => c.number ?? i + 1) ?? []);
 
 /** 事件委托：点击正文中的角标 */
 const handleMarkdownClick = (event: MouseEvent, msg: Message) => {
@@ -567,7 +547,7 @@ const handleMarkdownClick = (event: MouseEvent, msg: Message) => {
   if (n === null) return;
   event.stopPropagation();
   const detail = detailByNumber(msg, n);
-  if (detail) handleSourceListClick(event, detail);
+  if (detail) handleSourceListClick(event, detail, msg);
 };
 
 /** 事件委托：悬停角标时高亮左侧对应 chunk */
@@ -604,7 +584,8 @@ const relevanceBarClass = (relevance: number): string => {
 
 /** 标题写明这个百分比是什么量，而不是含糊的"相关性" */
 const relevanceBasisLabel = computed(() =>
-  props.relevanceBasis === 'rerank' ? '精排相关概率' : '余弦相似度'
+  activeCitation.value?.basis === 'rerank' ? '精排相关概率' :
+    activeCitation.value?.basis === 'cosine' ? '余弦相似度' : '相关性'
 );
 
 /**
@@ -614,9 +595,10 @@ const relevanceBasisLabel = computed(() =>
  *   cosine —— 归一化向量的余弦距离线性映射到 [0,1]
  */
 const relevanceExplain = computed(() => {
-  if (props.relevanceBasis === 'rerank') {
-    return '由 cross-encoder 对（问题, 片段）联合打分后取 sigmoid，即模型估计的相关概率。';
+  if (activeCitation.value?.basis === 'rerank') {
+    return '精排模型估计的相关概率，不代表该片段支持回答中的结论。';
   }
+  if (!activeCitation.value?.basis) return '片段与问题的相关程度，不代表结论已核验。';
   return '由问题与片段的向量余弦距离换算（1 - d/2）。衡量语义接近程度，不等于该片段支持了这句话。';
 });
 
@@ -624,7 +606,7 @@ const relevanceExplain = computed(() => {
 // ─── 自动滚动 ──────────────────────────────────────────────────────────────────
 
 // 深度监听消息内容变化（流式输出时内容在变但数量不变）
-watch(() => props.messages, async () => {
+watch([() => props.active, () => props.messages], async () => {
   await nextTick();
   const el = messagesContainer.value;
   if (el) el.scrollTop = el.scrollHeight;
