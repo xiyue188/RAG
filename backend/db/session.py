@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncIterator, Optional
 
-from sqlalchemy import event
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import UniqueConstraint, event, inspect
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -200,7 +204,7 @@ async def dispose_engine() -> None:
 
 
 async def healthcheck() -> bool:
-    """探测数据库可用性，供 /health 端点使用。"""
+    """仅探测连通性，空库也能通过。"""
     from sqlalchemy import text
 
     try:
@@ -208,5 +212,48 @@ async def healthcheck() -> bool:
             await session.execute(text("SELECT 1"))
         return True
     except Exception as exc:  # noqa: BLE001 - 健康检查不应抛异常
-        logger.warning("数据库健康检查失败: %s", exc)
+        logger.warning("数据库健康检查失败: %s", type(exc).__name__)
+        return False
+
+
+def _schema_ready(conn: Connection) -> bool:
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    head = scripts.get_current_head()
+    if not head or MigrationContext.configure(conn).get_current_heads() != (head,):
+        return False
+
+    inspector = inspect(conn)
+    tables = Base.metadata.tables
+    columns = inspector.get_multi_columns(filter_names=list(tables))
+    where = f"{conn.dialect.name}_where"
+    for table in tables.values():
+        actual = columns.get((table.schema, table.name), ())
+        if not set(table.columns.keys()) <= {col["name"] for col in actual}:
+            return False
+
+        required = {tuple(c.columns.keys()) for c in table.constraints if isinstance(c, UniqueConstraint)}
+        if required and not required <= {
+            tuple(c["column_names"]) for c in inspector.get_unique_constraints(table.name)
+        }:
+            return False
+
+        # 同名索引也可能丢了唯一性，或把活动版本的过滤条件写反。
+        for index in table.indexes:
+            if index.unique and not any(
+                item["name"] == index.name and item["unique"]
+                and item["column_names"] == index.columns.keys()
+                and str(item.get("dialect_options", {}).get(where)) == str(index.dialect_kwargs.get(where))
+                for item in inspector.get_indexes(table.name)
+            ):
+                return False
+    return True
+
+
+async def readiness() -> bool:
+    """只读核对迁移和应用必需的结构，不自动建表或升级。"""
+    try:
+        async with get_engine().connect() as conn:
+            return await conn.run_sync(_schema_ready)
+    except Exception as exc:
+        logger.warning("数据库就绪检查失败: %s", type(exc).__name__)
         return False
