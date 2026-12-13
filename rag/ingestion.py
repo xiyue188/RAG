@@ -5,6 +5,7 @@
 
 import sys
 import hashlib
+from io import BytesIO
 import re
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
@@ -17,26 +18,60 @@ from typing import Optional, Dict, List
 from tqdm import tqdm
 
 
+def _read_docx_text(source: bytes) -> str:
+    from itertools import groupby
+
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    # 按正文顺序遍历实际节点，嵌套表自然展开，合并单元格不会按网格重复。
+    # 用段落节点分隔文字片段，保留 Paragraph.text 会跳过的行内控件内容。
+    body = Document(BytesIO(source)).element.body
+    run_tag = qn("w:r")
+    nodes = body.iter(qn("w:p"), run_tag)
+    paragraphs = []
+    for tag, group in groupby(nodes, key=lambda node: node.tag):
+        if tag == run_tag:
+            text = "".join(run.text for run in group).strip()
+            if text:
+                paragraphs.append(text)
+    if not paragraphs:
+        raise ValueError("DOCX 正文和表格中没有可提取的文本")
+    return "\n\n".join(paragraphs)
+
+
 def read_document_file(file_path: Path) -> str:
     """按扩展名读取文档文本，供同步和流式摄入共用。"""
-    suffix = file_path.suffix.lower()
+    return extract_document(file_path.read_bytes(), file_path.suffix)
+
+
+def extract_document(source: bytes, suffix: str) -> str:
+    """从已固定的原件读取，解析和存档不能重新打开两次路径。"""
+    suffix = suffix.lower()
 
     if suffix in {".md", ".txt"}:
-        return file_path.read_text(encoding=ENCODING)
+        return source.decode(ENCODING).replace("\r\n", "\n").replace("\r", "\n")
 
     if suffix == ".pdf":
         from pypdf import PdfReader
 
-        reader = PdfReader(str(file_path))
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
-        return "\n\n".join(page for page in pages if page)
+        pages = PdfReader(BytesIO(source)).pages
+        if not pages:
+            raise ValueError("PDF 没有可读取的页面")
+
+        texts = []
+        for index in range(len(pages)):
+            try:
+                text = (pages[index].extract_text() or "").strip()
+            except Exception as exc:
+                raise ValueError(f"PDF 第 {index + 1} 页文本提取失败") from exc
+            if not text:
+                raise ValueError(f"PDF 第 {index + 1} 页没有可提取的文本，扫描页请先进行 OCR")
+            texts.append(text)
+        return "\n\n".join(texts)
 
     if suffix == ".docx":
-        from docx import Document
-
-        document = Document(str(file_path))
-        paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
+        return _read_docx_text(source)
 
     raise ValueError(f"不支持的文件类型: {suffix}")
 
@@ -90,6 +125,14 @@ class DocumentIngestion:
         if not text or not text.strip():
             return 0
 
+        # 旧脚本没有活动版本事务，不能用删除补偿或依赖 Chroma 忽略重复 ID。
+        collection = self.vectordb.get_collection()
+        if collection.get(where={"doc_key": doc_id}, include=[])['ids'] or (
+            replace_existing and metadata and metadata.get("file") and
+            collection.get(where={"file": metadata["file"]}, include=[])['ids']
+        ):
+            raise ValueError("旧索引已有该文档，请在工作区按版本替换或使用独立空集合")
+
         # 1. 分块（结构感知切分 + header 元数据）
         chunk_pairs = [
             pair for pair in chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap)
@@ -121,9 +164,6 @@ class DocumentIngestion:
         ]
 
         # 4. 入库
-        if replace_existing and base_meta.get("file"):
-            self.vectordb.delete_by_file(base_meta["file"])
-
         self.vectordb.add(
             ids=ids,
             embeddings=embeddings,
