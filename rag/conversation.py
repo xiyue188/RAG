@@ -104,7 +104,7 @@ class ConversationManager:
         self.history.append(turn)
         self._trim_history()
 
-        logger.debug(f"Added user message: {text[:50]}...")
+        logger.debug("Added user message")
 
     def add_assistant_message(
         self,
@@ -121,7 +121,7 @@ class ConversationManager:
         self.history.append(turn)
         self._trim_history()
 
-        logger.debug(f"Added assistant message: {text[:50]}...")
+        logger.debug("Added assistant message")
 
     def get_recent_turns(self, n: int = 4) -> List[ConversationTurn]:
         """获取最近n轮对话"""
@@ -243,9 +243,9 @@ class ConversationManager:
                         if compound not in stop_words and compound not in entities:
                             entities.append(compound)
                             if j > i + 1:
-                                logger.debug(f"[实体提取] 复合名词: '{compound}' (合并了 {j-i} 个词, 词性: {'+'.join(compound_flags)})")
+                                logger.debug("[实体提取] 合并 %d 个词", j - i)
                             else:
-                                logger.debug(f"[实体提取] 单一名词: '{compound}' (词性: {flag})")
+                                logger.debug("[实体提取] 提取单一名词")
 
                     # 跳过已经处理的词
                     i = j
@@ -255,7 +255,7 @@ class ConversationManager:
         # 返回最多5个实体（最近提到的）
         result = entities[:5]
         if result:
-            logger.info(f"[实体提取] 从 {len(user_turns)} 轮对话中提取: {result}")
+            logger.info("[实体提取] 从 %d 轮对话中提取 %d 项", len(user_turns), len(result))
         else:
             logger.debug("[实体提取] 未提取到任何实体")
 
@@ -321,7 +321,7 @@ class ConversationManager:
                 turn = ConversationTurn.from_dict(turn_data)
                 self.history.append(turn)
             except (KeyError, ValueError) as e:
-                logger.error(f"Failed to load conversation turn: {e}")
+                logger.error("Failed to load conversation turn: %s", type(e).__name__)
 
         logger.info(f"Loaded conversation with {len(self.history)} turns")
 
@@ -385,12 +385,12 @@ class ReferenceResolver:
             输出: "宠物政策还有什么要求？"
         """
         if not self.has_pronoun(query):
-            logger.debug(f"[指代消解] 查询无代词，保持原样: '{query}'")
+            logger.debug("[指代消解] 查询无代词，保持原样")
             return query
 
         entities = self.conversation.extract_entities()
         if not entities:
-            logger.warning(f"[指代消解] 失败：无法从历史中提取实体。查询: '{query}'")
+            logger.debug("[指代消解] 无历史实体")
             return query
 
         # 选择最合适的实体（优先选择复合名词，即长度较长的）
@@ -405,10 +405,10 @@ class ReferenceResolver:
             if pronoun in resolved_query:
                 resolved_query = resolved_query.replace(pronoun, best_entity, 1)
                 replaced.append((pronoun, best_entity))
-                logger.info(f"[指代消解] ✓ 成功: '{query}' -> '{resolved_query}' (替换: {pronoun} → {best_entity})")
+                logger.info("[指代消解] 成功替换首个代词")
                 break  # 只替换第一个代词
 
         if not replaced:
-            logger.debug(f"[指代消解] 查询包含代词但未能消解: '{query}'")
+            logger.debug("[指代消解] 查询包含代词但未能消解")
 
         return resolved_query
