@@ -1,0 +1,96 @@
+// Exercise the actual built entry, including components that request data on mount.
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const root = path.resolve(process.argv[2] || path.join(__dirname, '../dist'));
+const origin = 'http://127.0.0.1:3000';
+
+async function check(browser, mode) {
+  const page = await browser.newPage();
+  const requests = [], errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    const name = url.pathname;
+    if (name === '/vite.svg' || name === '/favicon.ico') return route.fulfill({status:204});
+    if (name.startsWith('/api/')) {
+      requests.push(name);
+      if (mode === 'interrupted' || mode === 'cancel-check') {
+        if (name.endsWith('/mode')) return route.fulfill({json:{mode:'account'}});
+        if (name.endsWith('/me')) return route.fulfill({json:{id:'a',username:'alice',role:'user'}});
+        if (name.endsWith('/stream')) return route.fulfill({contentType:'text/event-stream',body:[
+          {type:'connected',data:{session_id:'one'}}, {type:'answer_chunk',data:{content:'开头'}},
+        ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('')});
+        if (name.endsWith('/history/one') && mode === 'cancel-check') {
+          if (requests.filter(n => n === name).length === 4) return;
+          return route.fulfill({status:404});
+        }
+        if (name.endsWith('/history/one') && requests.filter(n=>n===name).length === 1) return route.fulfill({status:404});
+        if (name.endsWith('/history/one')) return route.fulfill({json:{session_id:'one',history:[
+          {role:'user',content:'问题一'}, {role:'assistant',content:'开头和结尾',metadata:{trace_id:'confirmed'}},
+        ]}});
+      }
+      if (name.endsWith('/mode') && mode) return route.fulfill({ json: {mode} });
+      if (name.endsWith('/me')) return route.fulfill({ status:401 });
+      if (name.endsWith('/documents')) return route.fulfill({ json: { documents: [] } });
+      if (name.endsWith('/thresholds')) return route.fulfill({ json: { retrieval_min:0.35, answerable_min:0.75 } });
+      return route.fulfill({ status:503 });
+    }
+    return route.fulfill({path:path.join(root, name === '/' ? 'index.html' : name)});
+  });
+  await page.goto(origin);
+  await page.locator('#retry, #login, [aria-label="问题"]').first().waitFor({state:'attached', timeout:8000});
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(errors, []);
+  assert.equal(requests[0], '/api/v1/auth/mode', JSON.stringify(requests));
+  if (mode === 'interrupted') {
+    const input = page.getByLabel('问题', {exact:true});
+    await input.fill('问题一');
+    await input.press('Enter');
+    await page.getByText('开头和结尾', {exact:true}).first().waitFor({timeout:4000});
+    assert.equal(requests.filter(url => url.endsWith('/stream')).length, 1);
+    assert.equal(requests.filter(url => url.endsWith('/history/one')).length, 2);
+    assert.ok(!requests.includes('/api/v1/documents'));
+    assert.ok(!requests.includes('/api/v1/config/thresholds'));
+    assert.doesNotMatch(await page.locator('body').innerText(), /Top-1/);
+    await input.fill('未发送的草稿');
+    await page.route('**/auth/me', r => r.fulfill({status:503}), {times:1});
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForSelector('#retry');
+    assert.equal(await input.isVisible(), false);
+    await page.click('#retry');
+    await input.waitFor();
+    assert.equal(await input.inputValue(),'未发送的草稿');
+    assert.ok(await page.getByText('开头和结尾', {exact:true}).first().isVisible());
+  } else if (mode === 'cancel-check') {
+    const input = page.getByLabel('问题', {exact:true});
+    await input.fill('问题一');
+    await input.press('Enter');
+    const reads = () => requests.filter(n => n.endsWith('/history/one')).length;
+    for (let i = 0; i < 60 && reads() < 3; ++i) await page.waitForTimeout(80);
+    assert.equal(reads(), 3);
+    const pending = page.waitForRequest('**/history/one');
+    await page.getByRole('button', {name:'重新提问'}).click();
+    await pending;
+    await page.getByRole('button', {name:'停止接收'}).click();
+    await page.waitForLoadState('networkidle');
+    await page.waitForTimeout(150);
+    assert.equal(requests.filter(n => n.endsWith('/stream')).length, 1, '停止核对后不得重新生成');
+  } else if (mode === 'local') {
+    assert.ok(requests.includes('/api/v1/documents'));
+    assert.equal(await page.locator('[aria-label="问题"]').count(), 1);
+  } else {
+    assert.ok(requests.every(name => name.startsWith('/api/v1/auth/')));
+    assert.equal(await page.locator('[aria-label="问题"]').count(), 0);
+    assert.ok(await page.locator(mode ? '#login' : '#retry').isVisible());
+  }
+  console.log('PASS', mode || 'unavailable', requests);
+  await page.close();
+}
+
+(async () => {
+  const browser = await chromium.launch({executablePath:process.env.CHROME_PATH});
+  try { for (const mode of ['cancel-check', 'interrupted', null, 'account', 'local']) await check(browser, mode); }
+  finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

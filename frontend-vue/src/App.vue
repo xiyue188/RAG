@@ -1,143 +1,57 @@
-<template>
-  <div class="flex flex-col h-dvh w-screen overflow-hidden font-sans bg-deep-950 text-slate-200">
-    <nav aria-label="工作区" class="grid grid-cols-3 shrink-0 bg-deep-900 border-b border-deep-800 xl:hidden">
-      <button
-        v-for="tab in panels" :key="tab.name" :aria-pressed="panel === tab.name"
-        @click="panel = tab.name"
-        class="flex items-center justify-center gap-1 h-12 text-sm border-b-2"
-        :class="panel === tab.name ? 'text-neon-blue border-neon-blue' : 'text-slate-400 border-transparent'"
-      >
-        <component :is="tab.icon" :size="16" />{{ tab.name }}
-      </button>
-    </nav>
-    <!-- Main panels row -->
-    <div class="flex flex-1 overflow-hidden">
-      <!-- Library -->
-      <div class="w-full xl:block xl:w-1/4" :class="{ hidden: panel !== '知识库' }">
-        <LibraryPanel
-          :files="files"
-          :highlighted-chunk-ids="highlightedChunkIds"
-          :is-uploading="isUploading"
-          :upload-progress="uploadProgress"
-          @toggle-file="toggleFile"
-          @expand-file="loadDocumentChunks"
-          @upload="handleUpload"
-          @delete-file="handleDeleteFile"
-        />
-      </div>
-
-      <!-- Chat -->
-      <div class="flex-1 min-w-0 xl:block" :class="{ hidden: panel !== '问答' }">
-        <ChatPanel
-          :messages="messages"
-          :is-rag-enabled="isRagEnabled"
-          :is-thinking="isThinking"
-          :chunk-map="chunkMap"
-          :active="panel === '问答'"
-          @toggle-rag="toggleRag"
-          @send-message="sendMessage"
-          @stop-receiving="stopReceiving"
-          @retry-last="retryLast"
-          @clear-chat="clearChat"
-          @citation-hover="handleCitationHover"
-        />
-      </div>
-
-      <!-- Brain -->
-      <div class="w-full xl:block xl:w-1/3 xl:max-w-[560px]" :class="{ hidden: panel !== '运行日志' }">
-        <BrainPanel
-          :logs="logs"
-          :current-relevance="currentRelevance"
-          :relevance-basis="relevanceBasis"
-          :answer="lastAnswer"
-          :rag-status="currentStatus"
-        />
-      </div>
-    </div>
-
-    <!-- ICP 备案号 -->
-    <div class="flex-shrink-0 w-full text-center py-1.5 bg-deep-950 border-t border-slate-800">
-      <a
-        href="http://beian.miit.gov.cn/"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="text-xs text-slate-500 hover:text-slate-300 transition-colors"
-      >沪ICP备2026007801号-1</a>
-    </div>
-  </div>
-</template>
-
 <script setup lang="ts">
-import { ref, computed } from 'vue';
-import { Layers, MessagesSquare, Terminal } from 'lucide-vue-next';
-import LibraryPanel from './components/LibraryPanel.vue';
-import ChatPanel from './components/ChatPanel.vue';
-import BrainPanel from './components/BrainPanel.vue';
-import { useDocuments } from './composables/useDocuments';
-import { useChat } from './composables/useChat';
-import { useSSEStream } from './composables/useSSEStream';
-import type { LogEntry } from './types';
+import { onBeforeUnmount, onMounted, watch } from 'vue';
+import IdentityShell from './components/IdentityShell.vue';
+import WorkspaceView from './WorkspaceView.vue';
+import { createIdentity, LOGOUT_PENDING } from './composables/useIdentity';
 
-const panels = [
-  { name: '知识库', icon: Layers }, { name: '问答', icon: MessagesSquare }, { name: '运行日志', icon: Terminal },
-];
-const panel = ref('问答');
-
-// 全局日志状态
-const logs = ref<LogEntry[]>([]);
-
-// 文档管理
-const {
-  files,
-  isUploading,
-  uploadProgress,
-  highlightedChunkIds,
-  toggleFile,
-  uploadDocuments,
-  deleteDocument,
-  loadDocumentChunks,
-  setHighlightedChunks
-} = useDocuments(logs);
-
-// 聊天功能（传入 chunk 高亮回调）
-const {
-  messages,
-  isThinking,
-  isRagEnabled,
-  currentRelevance,
-  relevanceBasis,
-  lastAnswer,
-  sendMessage,
-  toggleRag,
-  stopReceiving,
-  retryLast,
-  clearChat
-} = useChat(logs, setHighlightedChunks);
-
-// SSE 流状态
-const { currentStatus } = useSSEStream();
-
-// 构建 chunkId → { content, sourceName } 映射，供 ChatPanel 显示悬浮卡片
-const chunkMap = computed(() => {
-  const map: Record<string, { content: string; sourceName: string }> = {};
-  for (const file of files.value) {
-    for (const chunk of file.chunks) {
-      map[chunk.id] = { content: chunk.content, sourceName: file.name };
-    }
-  }
-  return map;
+let storage: Storage | undefined;
+try { storage = window.localStorage; } catch { /* Storage can be disabled. */ }
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('dbb.identity') : null;
+const auth = createIdentity(storage, () => channel?.postMessage('changed'));
+const { phase, user, notice, error } = auth;
+const listener = new AbortController();
+let timer: number;
+watch([auth.deadline, phase], ([until, state], _, cleanup) => {
+  if (!until || state !== 'private') return;
+  const expiry = window.setTimeout(() => void auth.verify(true), Math.max(0, until - Date.now()));
+  cleanup(() => window.clearTimeout(expiry));
 });
 
-// 事件处理
-const handleUpload = (selectedFiles: File[]) => {
-  uploadDocuments(selectedFiles);
-};
+onMounted(() => {
+  const { signal } = listener;
+  channel?.addEventListener('message', auth.changed, { signal });
+  window.addEventListener('storage', event => {
+    if (event.key === LOGOUT_PENDING) auth.changed();
+  }, { signal });
+  window.addEventListener('pagehide', () => {
+    if (phase.value === 'private' || phase.value === 'checking') auth.invalidate();
+  }, { signal });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && phase.value !== 'local') void auth.start();
+  }, { signal });
+  const verifyVisible = () => {
+    if (!document.hidden && phase.value === 'private') void auth.verify(true);
+  };
+  document.addEventListener('visibilitychange', verifyVisible, { signal });
+  window.addEventListener('focus', verifyVisible, { signal });
+  timer = window.setInterval(() => {
+    if (!document.hidden && phase.value === 'private') void auth.verify();
+  }, 60000);
+  void auth.start();
+});
 
-const handleCitationHover = (chunkId: string | null) => {
-  setHighlightedChunks(chunkId ? [chunkId] : lastAnswer.value?.citations ?? []);
-};
-
-const handleDeleteFile = (fileName: string) => {
-  deleteDocument(fileName);
-};
+onBeforeUnmount(() => {
+  listener.abort();
+  channel?.close();
+  window.clearInterval(timer);
+});
 </script>
+
+<template>
+  <WorkspaceView v-if="phase === 'local'" />
+  <IdentityShell v-else :phase="phase" :username="user?.username ?? ''" :notice="notice" :error="error"
+    @login="auth.login" @logout="auth.logout" @retry="auth.retry">
+    <WorkspaceView v-if="user" :key="user.id" :owner-id="user.id"
+      @invalid="auth.invalidate" @unavailable="auth.unavailable" />
+  </IdentityShell>
+</template>
