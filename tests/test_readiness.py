@@ -1,12 +1,16 @@
 """Readiness uses only the isolated SQLite URL, never a local .env or service."""
 
+import importlib.util
 import io
+import json
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, create_autospec
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -15,7 +19,10 @@ from sqlalchemy.engine import make_url
 
 import config
 from backend.db import session as db_session
-from backend.services import ingest_service
+from backend.services import chat_service, identity, ingest_service
+
+ORIGIN = "https://brain.test"
+PASSWORD = "synthetic readiness password"
 
 
 @pytest.fixture
@@ -25,10 +32,216 @@ def migrations(monkeypatch, sqlite_url, redis_disabled, tmp_path):
     monkeypatch.setattr(config, "DATABASE_URL", sqlite_url)
     monkeypatch.setattr(db_session, "_engine", None)
     monkeypatch.setattr(db_session, "_sessionmaker", None)
+    monkeypatch.setattr(sys, "path", sys.path.copy())  # Alembic prepends the project root.
     monkeypatch.chdir(tmp_path)
     cfg = Config()
     cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
     return cfg
+
+
+@pytest.fixture
+def migrated_app(migrations, monkeypatch):
+    command.upgrade(migrations, "head")
+
+    def build(origin=None):
+        # Assemble the real entry point without replacing the shared backend.main module.
+        shared = sys.modules.get("backend.main")
+        previous_origin = config.AUTH_ORIGIN
+        spec = importlib.util.find_spec("backend.main")
+        module = importlib.util.module_from_spec(spec)
+        with monkeypatch.context() as settings:
+            settings.setattr(config, "AUTH_ORIGIN", origin)
+            spec.loader.exec_module(module)
+        assert sys.modules.get("backend.main") is shared
+        assert config.AUTH_ORIGIN == previous_origin
+        return module.app
+
+    return build
+
+
+def _browser(app, cookies=None):
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
+                             headers={"Origin": ORIGIN}, cookies=cookies)
+
+
+async def _sign_in(client, username):
+    account = await identity.create_user(username, PASSWORD)
+    response = await client.post("/api/v1/auth/login", json={"username": username, "password": PASSWORD})
+    assert response.status_code == 200
+    assert response.json() == {"id": account.id, "username": username, "role": "user"}
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+    assert response.headers["cache-control"] == "no-store"
+    return account.id
+
+
+def test_account_probe_failure_at_startup_stays_live_until_restart(migrated_app, monkeypatch, caplog):
+    app = migrated_app()
+    failure = AsyncMock(side_effect=RuntimeError("private probe details"))
+    with monkeypatch.context() as fault:
+        fault.setattr(identity, "has_accounts", failure)
+        with TestClient(app) as client:
+            assert client.get("/live").status_code == 200
+            assert client.get("/health").status_code == 503
+            assert client.get("/api/v1/documents").status_code == 503
+            assert ingest_service._worker_task is ingest_service._sweeper_task is None
+            failure.side_effect = None
+            failure.return_value = False
+            assert client.get("/health").status_code == 503
+    assert "private probe details" not in caplog.text
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert ingest_service._worker_task is not None
+
+
+def test_account_probe_failure_blocks_requests_until_good_probe(migrated_app, monkeypatch, caplog):
+    with TestClient(migrated_app(), raise_server_exceptions=False) as client:
+        assert client.get("/health").status_code == 200
+        with monkeypatch.context() as fault:
+            fault.setattr(identity, "has_accounts", AsyncMock(side_effect=RuntimeError("private probe details")))
+            health = client.get("/health")
+            assert health.status_code == 503
+            assert health.json()["status"] == "not_ready"
+            assert health.json()["components"]["database"] == "ok"
+            assert "private probe details" not in health.text + caplog.text
+        assert client.get("/live").status_code == 200
+        assert client.get("/api/v1/config/thresholds").status_code == 503
+        assert client.get("/health").status_code == 200
+        assert client.get("/api/v1/config/thresholds").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_missing_origin_after_account_creation_never_starts_local_workers(migrated_app):
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as client:
+        await _sign_in(client, "reader")
+        cookies = client.cookies
+
+    local_app = migrated_app()
+    async with local_app.router.lifespan_context(local_app), _browser(local_app) as local:
+        assert (await local.get("/live")).status_code == 200
+        assert (await local.get("/health")).status_code == 503
+        assert ingest_service._worker_task is ingest_service._sweeper_task is None
+        for path in ("/api/v1/documents", "/api/v1/config/thresholds", "/api/v1/auth/me"):
+            assert (await local.get(path)).status_code == 503
+
+    restored = migrated_app(ORIGIN)
+    async with restored.router.lifespan_context(restored), _browser(restored, cookies) as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/api/v1/auth/me")).json()["username"] == "reader"
+        assert (await client.get("/api/v1/documents")).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_global_404_preserves_conversation_error_without_echoing_id(migrated_app):
+    local = migrated_app()
+    async with local.router.lifespan_context(local), _browser(local) as client:
+        unknown = await client.get("/api/v1/auth/me")
+        assert unknown.status_code == 404
+        assert unknown.json()["error"]["type"] == "NotFoundError"
+
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as client:
+        await _sign_in(client, "reader")
+        missing = await client.get("/api/v1/chat/history/unknown-id")
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "conversation_unavailable"}
+        assert missing.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["expire", "logout"])
+async def test_stale_login_cookie_is_rejected_after_restart(migrated_app, monkeypatch, action):
+    now = identity.utcnow()
+    monkeypatch.setattr(identity, "utcnow", lambda: now)
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as client:
+        assert (await client.get("/api/v1/auth/me")).status_code == 401
+        owner = await _sign_in(client, "reader")
+        assert (await client.get("/api/v1/auth/me")).json()["id"] == owner
+        old_cookie = httpx.Cookies(client.cookies)
+        if action == "logout":
+            assert (await client.post("/api/v1/auth/logout")).status_code == 204
+            assert not client.cookies
+        else:
+            now += timedelta(minutes=30)
+
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app, old_cookie) as client:
+        assert (await client.get("/health")).status_code == 200
+        profile = await client.get("/api/v1/auth/me")
+        assert "cookie" in profile.request.headers
+        assert profile.status_code == 401
+        for endpoint in ("message", "stream"):
+            response = await client.post(f"/api/v1/chat/{endpoint}", json={})
+            assert response.status_code == 401
+            assert response.json() == {"detail": "authentication_required"}
+
+
+@pytest.fixture
+def offline_chat(monkeypatch):
+    def answer(question, retrieval_results, *, conversation_context):
+        assert not retrieval_results and not conversation_context
+        yield {"mode": "without_context", "full_prompt": "internal model details"}
+        yield "answer to "
+        yield question
+
+    model = create_autospec(chat_service.LLMClient, instance=True)
+    model.answer_smart_stream.side_effect = answer
+    monkeypatch.setattr(chat_service, "LLMClient", lambda: model)
+    monkeypatch.setattr(chat_service, "get_vectordb", lambda: pytest.fail("unexpected library access"))
+    monkeypatch.setattr(chat_service, "_chat_service_instance", None)
+
+
+@pytest.mark.asyncio
+async def test_private_post_and_sse_survive_cold_restart_without_cross_account_reads(
+    migrated_app, offline_chat, monkeypatch,
+):
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as alice, _browser(app) as bob:
+        assert (await alice.get("/health")).status_code == 200
+        assert ingest_service._worker_task is ingest_service._sweeper_task is None
+        await _sign_in(alice, "alice")
+        await _sign_in(bob, "bob")
+        assert (await alice.get("/api/v1/chat/stream-get")).status_code == 405
+        assert (await alice.get("/api/v1/chat/message")).status_code == 405
+        assert (await alice.get("/api/v1/chat/stream")).status_code == 405
+
+        reply = await alice.post("/api/v1/chat/message", json={"question": "alpha", "use_retrieval": False})
+        assert reply.status_code == 200
+        assert reply.json()["answer"] == "answer to alpha"
+        alice_id = reply.json()["session_id"]
+        alice_trace = reply.json()["metadata"]["trace_id"]
+        stream = await bob.post("/api/v1/chat/stream", json={"question": "beta", "use_retrieval": False})
+        assert stream.status_code == 200
+        assert stream.headers["content-type"].startswith("text/event-stream")
+        assert stream.headers["cache-control"] == reply.headers["cache-control"] == "no-store"
+        assert "internal model details" not in stream.text + reply.text
+        frames = [json.loads(line[6:]) for line in stream.iter_lines() if line.startswith("data: ")]
+        assert frames[0]["type"] == "connected"
+        assert [f["type"] for f in frames if f["type"] in ("done", "error")] == ["done"]
+        assert "".join(f["data"]["content"] for f in frames if f["type"] == "answer_chunk") == "answer to beta"
+        bob_id = frames[0]["data"]["session_id"]
+        bob_trace = frames[-1]["data"]["trace_id"]
+        assert alice_id != bob_id and alice_trace != bob_trace
+        cookies = alice.cookies, bob.cookies
+
+    assert db_session._engine is None
+    monkeypatch.setattr(chat_service, "_chat_service_instance", None)
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app):
+        for jar, own, other, question, trace in (
+            (cookies[0], alice_id, bob_id, "alpha", alice_trace),
+            (cookies[1], bob_id, alice_id, "beta", bob_trace),
+        ):
+            async with _browser(app, jar) as client:
+                response = await client.get(f"/api/v1/chat/history/{own}")
+                assert response.status_code == 200
+                history = response.json()["history"]
+                assert [m["content"] for m in history] == [question, "answer to " + question]
+                assert history[-1]["metadata"]["trace_id"] == trace
+                denied = await client.get(f"/api/v1/chat/history/{other}")
+                assert denied.status_code == 404
+                assert denied.json() == {"detail": "conversation_unavailable"}
 
 
 @pytest.mark.asyncio
@@ -174,6 +387,8 @@ def test_repaired_schema_stays_blocked_until_next_good_probe(migrations):
     "UPDATE alembic_version SET version_num='unknown'",
     "INSERT INTO alembic_version VALUES ('extra')",
     "DROP TABLE eval_results",
+    "DROP TABLE IF EXISTS login_sessions",
+    "ALTER TABLE users RENAME TO old_users; CREATE TABLE users AS SELECT * FROM old_users",
     "ALTER TABLE runs DROP COLUMN total_ms",
     "DROP INDEX ix_runs_trace_id",
     "DROP INDEX uq_document_active_version",

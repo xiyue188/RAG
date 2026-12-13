@@ -4,6 +4,7 @@ FastAPI主应用
 """
 
 import asyncio
+import logging
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -16,9 +17,12 @@ if __name__ == "__main__":
                 stream.reconfigure(encoding="utf-8")
 
 from fastapi import FastAPI, Request, Response, status
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from config import AUTH_ORIGIN, AUTH_ALLOW_LOCAL_HTTP
 from backend.cache import redis_client
+from backend.services import identity
 from backend.db import session as db_session
 from backend.settings import (
     CORS_ORIGINS, BACKEND_HOST, BACKEND_PORT,
@@ -26,6 +30,19 @@ from backend.settings import (
 )
 from backend.rate_limit import RateLimitMiddleware
 from backend.env_validation import validate_env, get_env_info
+
+logger = logging.getLogger(__name__)
+
+
+async def _identity_ready() -> bool:
+    """单机模式必须能确认数据库没有账号，探测失败时保持关闭。"""
+    if AUTH_ORIGIN:
+        return True
+    try:
+        return not await identity.has_accounts()
+    except Exception as exc:
+        logger.warning("账号就绪检查失败: %s", type(exc).__name__)
+        return False
 
 
 @asynccontextmanager
@@ -39,7 +56,8 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(redis_client.close)
         db_ok = await db_session.readiness()
         redis_ok = await redis_client.ping()
-        if db_ok:
+        ready = db_ok and await _identity_ready()
+        if ready and not AUTH_ORIGIN:
             stack.push_async_callback(ingest_service.stop)
             await ingest_service.start()
 
@@ -49,13 +67,15 @@ async def lifespan(app: FastAPI):
         print(f"  Rate Limit: {RATE_LIMIT_PER_MINUTE} requests/minute per IP")
         db_status = "ok" if db_ok else "not ready; check migrations and restart"
         print(f"  DB:     {DATABASE_URL.split('://')[0]} {db_status}")
+        if db_ok and not ready:
+            logger.warning("无法确认单机模式可用，请检查账号存储和 AUTH_ORIGIN 后重启")
         print(f"  Redis:  {'ok' if redis_ok else 'degraded'}")
         app.state.probe_lock = asyncio.Lock()
-        app.state.worker_started = app.state.ready = db_ok
+        app.state.startup_ready = app.state.ready = ready
         try:
             yield
         finally:
-            app.state.worker_started = app.state.ready = False
+            app.state.startup_ready = app.state.ready = False
             app.state.probe_lock = None
     print("DeepBlue Intelligence API stopped.")
 
@@ -72,10 +92,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+from backend.api.access import install_api
+
+install_api(app, AUTH_ORIGIN, allow_local_http=AUTH_ALLOW_LOCAL_HTTP)
+
 # CORS中间件（必须在速率限制之前）
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
+    allow_origins=[AUTH_ORIGIN] if AUTH_ORIGIN else CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -93,13 +117,7 @@ class _RequestGate(RateLimitMiddleware):
 
 app.add_middleware(_RequestGate, requests_per_minute=RATE_LIMIT_PER_MINUTE)
 
-# 注册路由
-from backend.api import routes, sse, upload
 from backend.schemas import ErrorResponse, ErrorDetail
-
-app.include_router(routes.router, prefix="/api/v1", tags=["REST API"])
-app.include_router(sse.router, prefix="/api/v1", tags=["SSE Stream"])
-app.include_router(upload.router, prefix="/api/v1", tags=["Documents"])
 
 
 # ==================== 全局异常处理 ====================
@@ -109,8 +127,8 @@ async def global_exception_handler(request, exc: Exception):
     """全局异常处理器 - 统一错误响应格式"""
     error_response = ErrorResponse(
         error=ErrorDetail(
-            message=str(exc),
-            type=type(exc).__name__,
+            message="Service unavailable",
+            type="internal_error",
             detail=None
         ),
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -126,6 +144,8 @@ async def global_exception_handler(request, exc: Exception):
 @app.exception_handler(404)
 async def not_found_handler(request, exc):
     """404 错误处理"""
+    if exc.detail == "conversation_unavailable":
+        return await http_exception_handler(request, exc)
     error_response = ErrorResponse(
         error=ErrorDetail(
             message="Resource not found",
@@ -169,7 +189,8 @@ async def health_check(request: Request, response: Response):
     # 串行发布探针结果，避免较早的慢探针覆盖已发现的结构漂移。
     async with lock:
         db_ok = await db_session.readiness()
-        ready = state.ready = db_ok and state.worker_started
+        ready = db_ok and state.startup_ready and await _identity_ready()
+        state.ready = ready
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {

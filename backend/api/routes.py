@@ -12,12 +12,14 @@
 import logging
 from contextlib import aclosing
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from backend.api.access import chat_options
 from backend.schemas import (
     QueryRequest, QueryResponse, DocumentListResponse,
     DocumentInfo, ChunkInfo, ThresholdConfig,
 )
 from backend.api.sse import checked_chat_events, get_chat_service
+from backend.services.chat_service import AccessRevoked, ConversationBusy, IdentityUnavailable, OwnershipError
 from backend.services.document_service import get_document_service
 
 # 用标准库 logging 而非 rag.logger：协议层不 import rag。
@@ -38,8 +40,7 @@ async def get_thresholds():
     显示警告色，后端却判定不可答。跨进程的常量副本没有编译器会管，
     只能运行时下发。
 
-    不做鉴权也不缓存：这两个数不是秘密（README 里就写着），
-    而且前端每次启动只拉一次。
+    由入口统一校验身份。前端每次启动只取一次。
     """
     from config import ANSWERABLE_MIN_RELEVANCE, RETRIEVAL_MIN_RELEVANCE
 
@@ -50,8 +51,9 @@ async def get_thresholds():
 
 
 @router.post("/chat/message", response_model=QueryResponse, summary="发送对话消息（非流式）")
-async def send_message(request: QueryRequest):
+async def send_message(request: QueryRequest, http: Request):
     """仅返回与 SSE 同样确认过的、已提交的完整回答。"""
+    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval)
     try:
         chat_service = get_chat_service()
         session_id = chat_service.ensure_session_id(request.session_id)
@@ -60,9 +62,9 @@ async def send_message(request: QueryRequest):
         citations = []
         error = None
         stream = chat_service.answer_stream(
-            session_id=session_id, **request.model_dump(exclude={"session_id"})
+            session_id=session_id, **request.model_dump(exclude={"session_id"}), **access
         )
-        async with aclosing(checked_chat_events(stream)) as events:
+        async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
                 kind, data = event["type"], event["data"]
                 if kind == "resolved":
@@ -83,25 +85,47 @@ async def send_message(request: QueryRequest):
     except Exception as exc:
         logger.error("对话请求失败: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="对话请求失败，请稍后重试") from None
+    if error and error.get('code') == 'conversation_unavailable':
+        raise HTTPException(404, 'conversation_unavailable')
+    if error and error.get('code') == 'access_revoked':
+        raise HTTPException(401, 'authentication_required')
+    if error and error.get('code') == 'identity_unavailable':
+        raise HTTPException(503, 'identity_unavailable')
     raise HTTPException(status_code=502, detail=error)
 
 
 @router.get("/chat/history/{session_id}", summary="获取会话历史")
-async def get_history(session_id: str):
+async def get_history(session_id: str, http: Request):
+    access = await chat_options(http, session_id)
     try:
         chat_service = get_chat_service()
-        history = await chat_service.get_session_history(session_id)
+        history = await chat_service.get_session_history(session_id, **access)
+        if access:
+            await chat_options(http, session_id, recheck=True)
         return {"session_id": session_id, "history": history}
+    except HTTPException:
+        raise
+    except OwnershipError:
+        raise HTTPException(404, "conversation_unavailable") from None
     except Exception as exc:
         logger.error("读取会话历史失败: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="读取会话历史失败，请稍后重试") from None
 
 
 @router.delete("/chat/session/{session_id}", summary="清空会话")
-async def clear_session(session_id: str):
+async def clear_session(session_id: str, http: Request):
+    access = await chat_options(http, session_id, clear=True)
     try:
         chat_service = get_chat_service()
-        success = await chat_service.clear_session(session_id)
+        success = await chat_service.clear_session(session_id, **access)
+    except AccessRevoked:
+        raise HTTPException(401, 'authentication_required') from None
+    except IdentityUnavailable:
+        raise HTTPException(503, 'identity_unavailable') from None
+    except ConversationBusy:
+        raise HTTPException(409, 'conversation_busy') from None
+    except OwnershipError:
+        raise HTTPException(404, "conversation_unavailable") from None
     except Exception as exc:
         logger.error("清空会话失败: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="清空会话失败，请稍后重试") from None

@@ -7,14 +7,16 @@ import logging
 from contextlib import aclosing
 
 from anyio import CancelScope
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from backend.api.access import chat_options
 from fastapi.responses import StreamingResponse
 
 from backend.schemas import AnswerMetadata, CitationInfo, QueryRequest
-from backend.services import chat_service as service
+from backend.services import chat_service as service, identity
 # 用标准库 logging：协议层不 import rag（见 tests/test_architecture.py）
 logger = logging.getLogger(__name__)
 router = APIRouter()
+post_router = APIRouter()
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -57,7 +59,7 @@ def _failure():
     }}
 
 
-async def checked_chat_events(stream):
+async def checked_chat_events(stream, *, session_id=None, access=None):
     """HTTP 与两种 SSE 共用。正文即时转发，成功终态须等正常 EOF 和关闭。"""
     terminal = None
     has_text = False
@@ -108,6 +110,16 @@ async def checked_chat_events(stream):
         except Exception as exc:
             logger.warning("关闭对话流失败: %s", type(exc).__name__)
             terminal = None
+    if terminal and terminal['type'] == 'done' and access:
+        try:
+            binding = (session_id, terminal['data']['trace_id'])
+            if await access['still_authorized'](answer=binding) is not True:
+                terminal = {'type': 'error', 'data': {'code': 'access_revoked', 'message': '当前会话不可访问'}}
+        except identity.AnswerUnavailable:
+            terminal = {'type': 'error', 'data': {'code': 'conversation_unavailable', 'message': '当前对话不可用'}}
+        except Exception as exc:
+            logger.warning('Final login check failed: %s', type(exc).__name__)
+            terminal = {'type': 'error', 'data': {'code': 'identity_unavailable', 'message': '暂时无法核实登录状态'}}
     yield terminal if terminal is not None else _failure()
 
 
@@ -128,7 +140,8 @@ async def _sse_event_generator(
     enable_multi_query: bool = True,
     enable_rerank: bool = False,
     enable_hybrid: bool = True,
-    enable_citation: bool = True
+    enable_citation: bool = True,
+    access: dict | None = None,
 ):
     """SSE事件生成器（POST/GET共用）"""
     try:
@@ -142,9 +155,10 @@ async def _sse_event_generator(
             enable_multi_query=enable_multi_query,
             enable_rerank=enable_rerank,
             enable_hybrid=enable_hybrid,
-            enable_citation=enable_citation
+            enable_citation=enable_citation,
+            **(access or {}),
         )
-        async with aclosing(checked_chat_events(stream)) as events:
+        async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
                 yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
     except Exception as exc:
@@ -152,19 +166,23 @@ async def _sse_event_generator(
         yield f"data: {json.dumps(_failure(), ensure_ascii=False)}\n\n"
 
 
-@router.post("/chat/stream")
-async def chat_stream_post(request: QueryRequest):
+@post_router.post("/chat/stream")
+async def chat_stream_post(request: QueryRequest, http: Request = None):
     """
     SSE流式对话接口（POST版本）
 
     适合前端使用 fetch + ReadableStream 调用。
     session_id 从请求体中读取（前端通过 JSON body 传递）。
     """
+    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval)
     return _ChatResponse(
-        _sse_event_generator(**request.model_dump()),
+        _sse_event_generator(**request.model_dump(), access=access),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
+
+
+router.include_router(post_router)
 
 
 @router.get("/chat/stream-get")
@@ -175,7 +193,8 @@ async def chat_stream_get(
     enable_multi_query: bool = True,
     enable_rerank: bool = False,
     enable_hybrid: bool = True,
-    enable_citation: bool = True
+    enable_citation: bool = True,
+    http: Request = None,
 ):
     """
     SSE流式对话接口（GET版本）
@@ -201,8 +220,10 @@ async def chat_stream_get(
     };
     ```
     """
+    access = await chat_options(http, session_id, retrieval=use_retrieval)
     return _ChatResponse(
         _sse_event_generator(
+            access=access,
             question=question,
             session_id=session_id,
             use_retrieval=use_retrieval,
