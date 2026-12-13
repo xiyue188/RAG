@@ -15,7 +15,7 @@
 1. 本文件及 `AGENTS.md`，相互引用只读一次。
 2. [总计划](docs/ROADMAP.md) 与 [产品与架构](docs/PRODUCT.md)；研究、追踪、评测相关任务另读 [Agent 设计](docs/AGENT-RESEARCH.md)。
 3. [当前状态](STATUS.md)、[最近交接](docs/handoffs/LATEST.md)。
-4. [逐部分工作协议](docs/plans/PROTOCOL.md)、STATUS 指向的生效详规、相关 ADR 与上轮审查；若无有效详规，先规划，不从历史任务跳入代码。
+4. [逐部分工作协议](docs/plans/PROTOCOL.md)、STATUS 指向的生效详规、相关 ADR 与上轮审查；若无有效详规，先规划，不从历史任务跳入代码。 涉及可见改动时先读 [潮页视觉规范](DESIGN.md)，按已确认范围复用。
 5. `git log --oneline -10`、`git status`、未提交 diff（包括检查新增文件）。
 6. 对外交付或用户要求时核对 `README.md`。离线 [长期手册](docs/handbook.html) 用于查阅决策及案例，不作实时状态源。
 
