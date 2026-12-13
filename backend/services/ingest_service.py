@@ -4,7 +4,7 @@
 
 ## 组成
 
-- **队列**：进程内 `asyncio.Queue`，元素是 `(task_id, temp_path, filename, category)`
+- **队列**：进程内 `asyncio.Queue`，临时文件和替换目标随任务一起交接
 - **worker**：一个常驻协程，顺序消费队列
 - **清扫器**：一个常驻协程，定期把超时未结束的任务标 error
 
@@ -42,33 +42,46 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional, Tuple
+from contextlib import aclosing
+from typing import NamedTuple, Optional
 
 import config
 from backend.adapters import StreamingIngestionAdapter
 from backend.cache import redis_client
 from backend.db.session import session_scope
 from backend.repositories import IngestTaskRepository
-from backend.services.document_service import get_document_service, get_ingestion_async
+from backend.services.document_service import get_ingestion_async
 from backend.services.temp_files import remove_temp_file
 
 logger = logging.getLogger(__name__)
 
-# (task_id, temp_path, filename, category)
-QueueItem = Tuple[str, str, str, str]
+
+class QueueItem(NamedTuple):
+    task_id: str
+    temp_path: str
+    filename: str
+    category: str
+    document_id: Optional[str]
+    expected_version: Optional[str]
+
 
 # 惰性创建：在模块 import 时创建会绑定到当时（可能根本不存在）的事件循环，
 # 测试里每个用例一个事件循环时会报 "bound to a different event loop"
-_queue: Optional[asyncio.Queue] = None
+_queue: Optional[asyncio.Queue[QueueItem]] = None
 _worker_task: Optional[asyncio.Task] = None
 _sweeper_task: Optional[asyncio.Task] = None
 
 _PROGRESS_TTL = 3600  # 进度只在任务进行中有意义，结束 1 小时后自然过期
 
 STALE_ERROR = "任务超时未完成（进程可能已重启），临时文件已丢失，请重新上传"
+_INTERNAL_ERROR = "文档处理失败，请核对后重试"
 
 
-def _get_queue() -> asyncio.Queue:
+class _PublicIngestError(Exception):
+    """仅用于适配器的受控 error 事件和本地固定提示。"""
+
+
+def _get_queue() -> asyncio.Queue[QueueItem]:
     global _queue
     if _queue is None:
         _queue = asyncio.Queue()
@@ -86,8 +99,19 @@ async def _update_progress(
     )
 
 
-async def _run_task(task_id: str, temp_path: str, filename: str, category: str) -> None:
-    """执行一个摄入任务：抢占 → 摄入 → 写终态 → 刷新检索缓存。
+async def _cleanup_temp(task_id: str, temp_path: str) -> None:
+    try:
+        await asyncio.to_thread(remove_temp_file, temp_path)
+    except OSError as exc:
+        # 不让单个文件占用掩盖 worker 的取消信号或阻断其余清理。
+        logger.warning("ingest task %s 临时文件清理失败: %s", task_id, type(exc).__name__)
+
+
+async def _run_task(
+    task_id: str, temp_path: str, filename: str, category: str,
+    document_id: Optional[str] = None, expected_version: Optional[str] = None,
+) -> None:
+    """认领并核对发布结果。版本切换和任务完成由发布器在同一事务提交。
 
     临时文件在 finally 里清理，**包括抢占失败的分支** —— 此前抢占失败
     直接 return，临时文件就留在磁盘上了。
@@ -101,62 +125,72 @@ async def _run_task(task_id: str, temp_path: str, filename: str, category: str) 
             logger.warning("ingest task %s 不是 pending（已被抢占或已超时），跳过", task_id)
             return
 
-        await _update_progress(task_id, stage="running", message="开始处理")
         try:
-            chunk_count = await _ingest(task_id, temp_path, filename, category)
-        except Exception as exc:  # noqa: BLE001 - 任何失败都要落成 error 终态
-            logger.error("ingest task %s 失败: %s", task_id, exc, exc_info=True)
+            await _update_progress(task_id, stage="running", message="开始处理")
+            await _ingest(task_id, temp_path, filename, category, document_id, expected_version)
             async with session_scope() as s:
-                await IngestTaskRepository(s).mark_error(task_id, error=str(exc))
-            await _update_progress(task_id, stage="error", message=str(exc))
+                task = await IngestTaskRepository(s).get(task_id)
+            if task is None or task.status != "done":
+                raise _PublicIngestError("收到 upload_complete，但未查到已完成的发布任务")
+        except Exception as exc:  # noqa: BLE001 - 不允许迟到的错误覆盖已提交的结果
+            logger.warning("ingest task %s 未确认发布: %s", task_id, type(exc).__name__)
+            message = str(exc) if isinstance(exc, _PublicIngestError) else _INTERNAL_ERROR
+            async with session_scope() as s:
+                repo = IngestTaskRepository(s)
+                if not await repo.mark_error(task_id, error=message):
+                    # 发布或清扫已先提交，只能转述库里已有的错误。
+                    current = await repo.get(task_id)
+                    if current is None or current.status != "error":
+                        return
+                    message = current.error
+            await _update_progress(task_id, stage="error", message=message)
             return
 
-        async with session_scope() as s:
-            await IngestTaskRepository(s).mark_done(task_id, chunk_count=chunk_count)
+        chunk_count = task.chunk_count
         await _update_progress(
             task_id, stage="done", progress=100.0, message=f"完成，共 {chunk_count} 个切片"
         )
-
-        # 文档变了：重建 BM25 索引并自增 kb_version（统一入口，见 DocumentService）
-        await get_document_service().invalidate_retrieval_caches()
         logger.info("ingest task %s 完成，%d 个切片", task_id, chunk_count)
     finally:
-        await asyncio.to_thread(remove_temp_file, temp_path)
+        await _cleanup_temp(task_id, temp_path)
 
 
-async def _ingest(task_id: str, temp_path: str, filename: str, category: str) -> int:
-    """跑一遍摄入流水线，边跑边写进度，返回切片数。失败抛异常。
-
-    复用 SSE 流式上传的同一个适配器：两条上传路径写进向量库的 metadata
-    结构必须一致，不能各有一套摄入实现。
-    """
+async def _ingest(
+    task_id: str, temp_path: str, filename: str, category: str,
+    document_id: Optional[str], expected_version: Optional[str],
+) -> None:
+    """消费共享发布流。写入进度和流结束都不能代替明确的完成回执。"""
     adapter = StreamingIngestionAdapter(await get_ingestion_async())
 
-    chunk_count = 0
-    async for event in adapter.ingest_file_stream(temp_path, filename, category):
-        etype = event.get("type", "")
-        data = event.get("data", {})
+    stream = adapter.ingest_file_stream(
+        temp_path, filename, category, task_id=task_id,
+        document_id=document_id, expected_version=expected_version,
+    )
+    async with aclosing(stream):
+        async for event in stream:
+            etype = event.get("type", "")
+            data = event.get("data", {})
+            if etype == "upload_complete":
+                if data.get("success", True) is not True:
+                    raise _PublicIngestError("发布未成功")
+                return
+            if etype == "error":
+                message = data.get("message")
+                raise _PublicIngestError(message if isinstance(message, str) and message else _INTERNAL_ERROR)
+            if etype == "chunking_done":
+                await _update_progress(
+                    task_id, stage="chunking", progress=30.0,
+                    message=f"分块完成，{data.get('chunk_count', 0)} 个切片",
+                )
+            elif etype == "embedding_progress":
+                await _update_progress(
+                    task_id, stage="embedding", progress=data.get("percentage", 0.0),
+                    message=f"向量化 {data.get('current', 0)}/{data.get('total', 0)}",
+                )
+            elif etype == "storing_done":
+                await _update_progress(task_id, stage="storing", progress=95.0, message="写入向量库")
 
-        if etype == "chunking_done":
-            await _update_progress(
-                task_id, stage="chunking", progress=30.0,
-                message=f"分块完成，{data.get('chunk_count', 0)} 个切片",
-            )
-        elif etype == "embedding_progress":
-            await _update_progress(
-                task_id, stage="embedding", progress=data.get("percentage", 0.0),
-                message=f"向量化 {data.get('current', 0)}/{data.get('total', 0)}",
-            )
-        elif etype == "storing_done":
-            chunk_count = data.get("chunk_count", 0)
-            await _update_progress(task_id, stage="storing", progress=95.0, message="写入向量库")
-        elif etype == "upload_complete":
-            chunk_count = data.get("chunk_count", chunk_count)
-        elif etype == "error":
-            # 适配器把异常转成了 error 事件，这里还原成异常交给调用方统一处理
-            raise RuntimeError(data.get("message", "摄入失败"))
-
-    return chunk_count
+    raise _PublicIngestError("摄入流缺少 upload_complete 终态")
 
 
 async def _worker_loop() -> None:
@@ -169,8 +203,8 @@ async def _worker_loop() -> None:
             await _run_task(*item)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - _run_task 已处理业务异常，这里兜底
-            logger.exception("ingest worker 意外错误，继续处理下一个任务")
+        except Exception as exc:  # noqa: BLE001 - _run_task 已处理业务异常，这里兜底
+            logger.error("ingest task %s 意外错误: %s", item.task_id, type(exc).__name__)
         finally:
             queue.task_done()
 
@@ -198,9 +232,15 @@ async def _sweeper_loop() -> None:
     要等下一次重启才会被清理。定期扫让它在阈值过后即被清理。
     """
     while True:
+        sweep = asyncio.create_task(sweep_stale())
         try:
-            await sweep_stale()
+            await asyncio.shield(sweep)
         except asyncio.CancelledError:
+            # 等已开始的短事务归还连接，避免 SQLite 线程回调已关闭的事件循环。
+            try:
+                await asyncio.wait_for(sweep, timeout=5)
+            except Exception:
+                logger.warning("停机时清扫事务未正常结束", exc_info=True)
             raise
         except Exception:  # noqa: BLE001 - 数据库暂时不可用不该让清扫器退出
             logger.warning("清扫超时摄入任务失败，下个周期重试", exc_info=True)
@@ -208,14 +248,15 @@ async def _sweeper_loop() -> None:
 
 
 async def enqueue(
-    task_id: str, temp_path: str, filename: str, category: str = "uploaded"
+    task_id: str, temp_path: str, filename: str, category: str = "uploaded", *,
+    document_id: Optional[str] = None, expected_version: Optional[str] = None,
 ) -> None:
     """放进队列。调用方负责先在 PG 建好 pending 任务行。
 
     队列无上限，put 不会阻塞；排队过久的任务由清扫器兜底。
     """
     queue = _get_queue()
-    await queue.put((task_id, temp_path, filename, category))
+    await queue.put(QueueItem(task_id, temp_path, filename, category, document_id, expected_version))
     logger.info("ingest task %s 入队（队列长度 %d）", task_id, queue.qsize())
 
 
@@ -230,8 +271,8 @@ async def stop() -> None:
     """停止 worker 与清扫器。在 lifespan 关闭阶段调用。
 
     直接 cancel 而不等当前摄入跑完：摄入可能持续数分钟，阻塞关闭会让
-    容器编排超时后强杀。被打断的任务停在 running，由下次启动后的清扫器
-    标 error。
+    容器编排超时后强杀。运行中的临时文件由 worker 清理，其余由这里清理；
+    未结束的任务仍由下次启动后的清扫器按超时回收。
     """
     global _queue, _worker_task, _sweeper_task
     for task in (_worker_task, _sweeper_task):
@@ -242,4 +283,10 @@ async def stop() -> None:
             except asyncio.CancelledError:
                 pass
     _worker_task = _sweeper_task = None
+    while _queue is not None and not _queue.empty():
+        item = _queue.get_nowait()
+        try:
+            await _cleanup_temp(item.task_id, item.temp_path)
+        finally:
+            _queue.task_done()
     _queue = None

@@ -14,10 +14,15 @@ from pathlib import Path
 
 
 def write_temp_file(content: bytes, suffix: str) -> str:
-    """把上传内容落到临时文件，返回路径。"""
-    with tempfile.NamedTemporaryFile(mode="wb", suffix=suffix, delete=False) as fp:
-        fp.write(content)
-        return fp.name
+    """写入或关闭失败时路径还未交给调用方，必须在这里回收。"""
+    fp = tempfile.NamedTemporaryFile(mode="wb", suffix=suffix, delete=False)
+    try:
+        with fp:
+            fp.write(content)
+    except BaseException:
+        remove_temp_file(fp.name)
+        raise
+    return fp.name
 
 
 def remove_temp_file(path: str) -> None:

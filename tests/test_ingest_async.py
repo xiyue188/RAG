@@ -1,19 +1,23 @@
-"""T6 异步摄入测试
+"""异步摄入与发布终态测试
 
 验收标准 C8：上传文件后立即返回 task_id，不阻塞请求线程。
 同时覆盖：
 - 任务状态机 pending → running → done / error
 - 孤儿任务（进程重启）回收逻辑
 - Redis 不可用时进度读取降级
-- 文件类型 / 大小校验
+- 发布回执、迟到事件与停机清理
 """
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import pytest_asyncio
 
+import config
+from backend.db.models import utcnow
 from backend.db.session import session_scope
 from backend.repositories import IngestTaskRepository
 from backend.services import ingest_service
@@ -99,17 +103,72 @@ async def test_task_lifecycle_error(db):
     assert "embedding 失败" in t.error
 
 
+@pytest.mark.asyncio
+async def test_pending_cannot_publish_but_can_fail(db):
+    async with session_scope() as s:
+        repo = IngestTaskRepository(s)
+        await repo.create(task_id="pending", filename="p.md", size_bytes=1)
+        assert not await repo.mark_done("pending", chunk_count=1)
+        assert await repo.mark_error("pending", error="入队失败")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["done", "error"])
+async def test_late_writes_preserve_first_terminal_result(db, first):
+    async with session_scope() as s:
+        repo = IngestTaskRepository(s)
+        await repo.create(task_id="late", filename="a.md", size_bytes=1)
+        await repo.mark_running("late")
+        if first == "done":
+            assert await repo.mark_done("late", chunk_count=3)
+        else:
+            assert await repo.mark_error("late", error="timeout")
+
+    async with session_scope() as s:
+        repo = IngestTaskRepository(s)
+        original = await repo.get("late")
+        finished_at = original.finished_at
+        done = await repo.mark_done("late", chunk_count=9)
+        failed = await repo.mark_error("late", error="late failure")
+
+    assert (done, failed) == (False, False)
+    async with session_scope() as s:
+        task = await IngestTaskRepository(s).get("late")
+    assert task.status == first and task.finished_at == finished_at
+    assert (task.chunk_count, task.error) == ((3, None) if first == "done" else (None, "timeout"))
+
+
 # ---------------------------------------------------------------------------
 # sweep_stale：超时未结束的任务标 error，新任务不动
 # ---------------------------------------------------------------------------
 
 async def _age(task_id: str, hours: float) -> None:
-    from datetime import timedelta
-    from backend.db.models import utcnow
-
     async with session_scope() as s:
         task = await IngestTaskRepository(s).get(task_id)
         task.created_at = utcnow() - timedelta(hours=hours)
+
+
+@pytest.mark.asyncio
+async def test_mark_done_rejects_expired_running_task_before_sweep(db, monkeypatch):
+    monkeypatch.setattr(config, "INGEST_STALE_SECONDS", 17)
+    now = utcnow()
+    cutoff = now - timedelta(seconds=17)
+    async with session_scope() as s:
+        repo = IngestTaskRepository(s)
+        for name, created in (("expired", cutoff - timedelta(microseconds=1)), ("boundary", cutoff)):
+            task = await repo.create(task_id=name, filename="a.md", size_bytes=1)
+            assert await repo.mark_running(name)
+            task.created_at = created
+
+    with patch("backend.repositories.ingest.utcnow", return_value=now):
+        async with session_scope() as s:
+            repo = IngestTaskRepository(s)
+            assert not await repo.mark_done("expired", chunk_count=7)
+            assert await repo.mark_done("boundary", chunk_count=3)
+        async with session_scope() as s:
+            expired = await IngestTaskRepository(s).get("expired")
+            assert (expired.status, expired.finished_at, expired.chunk_count) == ("running", None, None)
+        assert await sweep_stale() == 1
 
 
 @pytest.mark.asyncio
@@ -204,71 +263,144 @@ async def test_update_progress_redis_unavailable():
 
 
 # ---------------------------------------------------------------------------
-# _run_task：摄入成功完整流程（mock adapter 和 session_scope）
+# Worker：用真实事务模拟发布提交，独立控制适配器回执
 # ---------------------------------------------------------------------------
 
-@pytest.mark.asyncio
-async def test_run_task_success(db):
-    """_run_task 成功时：running → done，chunk_count 正确写入。"""
-    # 先建任务行
+@pytest_asyncio.fixture
+async def upload(db, tmp_path):
+    path = tmp_path / "upload.md"
+    path.write_bytes(b"x")
     async with session_scope() as s:
         await IngestTaskRepository(s).create(
-            filename="ok.md", size_bytes=500, task_id="task-run-ok"
+            filename="a.md", size_bytes=1, task_id="task"
         )
+    return path
 
-    # mock adapter 返回成功事件流
-    async def _fake_stream(path, filename, category):
+
+@pytest.fixture
+def worker_stream():
+    progress = []
+
+    async def record(key, mapping, *, ttl):
+        progress.append(mapping)
+        return True
+
+    with (
+        patch.object(ingest_service, "get_ingestion_async", return_value=object()),
+        patch.object(ingest_service, "StreamingIngestionAdapter", autospec=True) as adapter,
+        patch.object(ingest_service.redis_client, "hset_mapping", record),
+    ):
+        yield adapter.return_value.ingest_file_stream, progress
+
+
+@pytest.mark.asyncio
+async def test_worker_forwards_target_and_only_publisher_marks_done(upload, worker_stream):
+    stream, progress = worker_stream
+
+    async def publish(file_path, filename, category, *, task_id, document_id, expected_version):
         yield {"type": "chunking_done", "data": {"chunk_count": 5}}
+        async with session_scope() as s:
+            await IngestTaskRepository(s).mark_done(task_id, chunk_count=5)
         yield {"type": "storing_done", "data": {"chunk_count": 5}}
-        yield {"type": "upload_complete", "data": {"chunk_count": 5}}
+        yield {"type": "upload_complete", "data": {"success": True, "chunk_count": 5}}
+        yield {"type": "error", "data": {"message": "late failure"}}
 
-    with (
-        patch("backend.services.ingest_service.get_ingestion_async", new_callable=AsyncMock),
-        patch("backend.services.ingest_service.StreamingIngestionAdapter") as mock_adapter_cls,
-        patch("backend.services.ingest_service.get_document_service") as mock_ds,
-        patch("backend.services.ingest_service.redis_client.hset_mapping", new_callable=AsyncMock),
-        patch("backend.services.ingest_service.remove_temp_file"),
-    ):
-        mock_adapter_cls.return_value.ingest_file_stream = _fake_stream
-        mock_ds.return_value.invalidate_retrieval_caches = AsyncMock()
-
-        await _run_task("task-run-ok", "/tmp/fake.md", "ok.md", "uploaded")
-
+    stream.side_effect = publish
+    with patch.object(IngestTaskRepository, "mark_done", autospec=True,
+                      side_effect=IngestTaskRepository.mark_done) as done:
+        await ingest_service.start()
+        try:
+            await enqueue("task", str(upload), "a.md", "notes",
+                          document_id="doc", expected_version="v1")
+            await asyncio.wait_for(ingest_service._get_queue().join(), timeout=5)
+        finally:
+            await ingest_service.stop()
+    stream.assert_called_once_with(str(upload), "a.md", "notes", task_id="task",
+                                   document_id="doc", expected_version="v1")
+    done.assert_awaited_once()
     async with session_scope() as s:
-        t = await IngestTaskRepository(s).get("task-run-ok")
-    assert t.status == "done"
-    assert t.chunk_count == 5
+        task = await IngestTaskRepository(s).get("task")
+    assert (task.status, task.chunk_count, task.error) == ("done", 5, None)
+    assert progress[-1]["stage"] == "done"
+    assert not upload.exists()
 
-
-# ---------------------------------------------------------------------------
-# _run_task：摄入失败时写 error
-# ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_run_task_error(db):
-    """adapter 抛异常时 _run_task 标记为 error。"""
+@pytest.mark.parametrize("last_event", ["storing_done", "upload_complete", "error"])
+async def test_stream_without_committed_publication_fails(upload, worker_stream, last_event):
+    stream, progress = worker_stream
+
+    async def uncommitted():
+        yield {"type": last_event, "data": {"chunk_count": 5, "message": "文档版本已变更，请刷新后重试"}}
+
+    stream.return_value = uncommitted()
+    await _run_task("task", str(upload), "a.md", "uploaded")
     async with session_scope() as s:
-        await IngestTaskRepository(s).create(
-            filename="bad.md", size_bytes=100, task_id="task-run-err"
-        )
+        task = await IngestTaskRepository(s).get("task")
+    assert task.status == "error" and task.chunk_count is None
+    if last_event == "error":
+        assert task.error == "文档版本已变更，请刷新后重试"
+    assert progress[-1]["stage"] == "error" and progress[-1]["message"] == task.error
+    assert not any(p["stage"] == "done" for p in progress)
+    stream.assert_called_once_with(str(upload), "a.md", "uploaded", task_id="task",
+                                   document_id=None, expected_version=None)
+    assert not upload.exists()
 
-    async def _bad_stream(path, filename, category):
-        yield {"type": "error", "data": {"message": "embedding 崩了"}}
 
-    with (
-        patch("backend.services.ingest_service.get_ingestion_async", new_callable=AsyncMock),
-        patch("backend.services.ingest_service.StreamingIngestionAdapter") as mock_cls,
-        patch("backend.services.ingest_service.redis_client.hset_mapping", new_callable=AsyncMock),
-        patch("backend.services.ingest_service.remove_temp_file"),
-    ):
-        mock_cls.return_value.ingest_file_stream = _bad_stream
-
-        await _run_task("task-run-err", "/tmp/bad.md", "bad.md", "uploaded")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ValueError, RuntimeError])
+async def test_internal_exception_is_not_exposed(upload, worker_stream, caplog, failure):
+    stream, progress = worker_stream
+    marker = "internal-only-diagnostic"
+    stream.side_effect = failure(marker)
+    await _run_task("task", str(upload), "a.md", "uploaded")
 
     async with session_scope() as s:
-        t = await IngestTaskRepository(s).get("task-run-err")
-    assert t.status == "error"
-    assert "embedding 崩了" in t.error
+        task = await IngestTaskRepository(s).get("task")
+    assert task.status == "error" and task.error and marker not in task.error
+    assert progress[-1]["stage"] == "error" and progress[-1]["message"] == task.error
+    assert marker not in caplog.text
+    assert not upload.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_event", [None, "error", "upload_complete"])
+async def test_commit_without_valid_receipt_is_not_reversed(upload, worker_stream, last_event):
+    stream, progress = worker_stream
+
+    async def lost_receipt():
+        async with session_scope() as s:
+            await IngestTaskRepository(s).mark_done("task", chunk_count=3)
+        yield {"type": "storing_done", "data": {"chunk_count": 3}}
+        if last_event:
+            yield {"type": last_event, "data": {"success": False, "message": "late failure"}}
+
+    stream.return_value = lost_receipt()
+    await _run_task("task", str(upload), "a.md", "uploaded")
+    async with session_scope() as s:
+        task = await IngestTaskRepository(s).get("task")
+    assert (task.status, task.chunk_count, task.error) == ("done", 3, None)
+    assert not any(p["stage"] in ("done", "error") for p in progress)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_event", ["upload_complete", "error"])
+async def test_timeout_wins_over_late_event(upload, worker_stream, late_event):
+    stream, progress = worker_stream
+
+    async def expired():
+        await _age("task", 2)
+        await sweep_stale()
+        yield {"type": late_event, "data": {"chunk_count": 7, "message": "late failure"}}
+
+    stream.return_value = expired()
+    await _run_task("task", str(upload), "a.md", "uploaded")
+    async with session_scope() as s:
+        task = await IngestTaskRepository(s).get("task")
+    assert (task.status, task.chunk_count, task.error) == ("error", None, STALE_ERROR)
+    assert progress[-1]["stage"] == "error" and progress[-1]["message"] == STALE_ERROR
+    assert not any(p["stage"] == "done" for p in progress)
+    assert not upload.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -276,17 +408,92 @@ async def test_run_task_error(db):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_enqueue_nonblocking():
+async def test_enqueue_nonblocking(tmp_path):
     """队列无上限，enqueue 立即返回。"""
     await ingest_service.stop()  # 重置为新队列
-    await enqueue("t1", "/tmp/a", "a.md")
-    await enqueue("t2", "/tmp/b", "b.md")
-    assert ingest_service._get_queue().qsize() == 2
-    await ingest_service.stop()
+    paths = [tmp_path / "a.md", tmp_path / "b.md"]
+    try:
+        for path in paths:
+            path.touch()
+            await enqueue(path.stem, str(path), path.name)
+        assert ingest_service._get_queue().qsize() == 2
+    finally:
+        await ingest_service.stop()
+    assert not any(path.exists() for path in paths)
 
 
 @pytest.mark.asyncio
-async def test_worker_survives_task_exception():
+async def test_stop_continues_after_one_cleanup_fails(tmp_path, caplog):
+    locked, other = tmp_path / "locked.md", tmp_path / "other.md"
+    remove = ingest_service.remove_temp_file
+
+    def blocked(path):
+        if path == str(locked):
+            raise PermissionError("locked")
+        remove(path)
+
+    for path in (locked, other):
+        path.touch()
+        await enqueue(path.stem, str(path), path.name)
+    queue = ingest_service._get_queue()
+    try:
+        with patch.object(ingest_service, "remove_temp_file", blocked):
+            await ingest_service.stop()
+        assert not other.exists() and "locked" in caplog.text
+        await asyncio.wait_for(queue.join(), timeout=1)
+    finally:
+        await ingest_service.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_allows_inflight_sweep_to_finish(db):
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def sweep():
+        started.set()
+        await sweep_stale()
+        finished.set()
+
+    with patch.object(ingest_service, "sweep_stale", sweep):
+        await ingest_service.start()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+        finally:
+            await asyncio.wait_for(ingest_service.stop(), timeout=5)
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stop_cleans_running_and_queued_uploads(upload, worker_stream):
+    stream, progress = worker_stream
+    started = asyncio.Event()
+
+    async def blocked():
+        yield {"type": "chunking_done", "data": {"chunk_count": 1}}
+        started.set()
+        await asyncio.Event().wait()
+
+    stream.return_value = blocked()
+    waiting = upload.with_name("waiting.md")
+    waiting.touch()
+    async with session_scope() as s:
+        await IngestTaskRepository(s).create(task_id="waiting", filename=waiting.name, size_bytes=0)
+    await ingest_service.start()
+    try:
+        await enqueue("task", str(upload), "a.md")
+        await enqueue("waiting", str(waiting), waiting.name)
+        queue = ingest_service._get_queue()
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        await ingest_service.stop()
+    assert not upload.exists() and not waiting.exists()
+    await asyncio.wait_for(queue.join(), timeout=1)
+    assert not any(p["stage"] == "done" for p in progress)
+
+
+@pytest.mark.asyncio
+async def test_worker_survives_task_exception(tmp_path):
     """单个任务抛出意外异常，worker 不能退出，要继续处理下一个。"""
     await ingest_service.stop()
     seen = []
@@ -296,11 +503,16 @@ async def test_worker_survives_task_exception():
         if task_id == "boom":
             raise RuntimeError("意外错误")
 
-    with patch("backend.services.ingest_service._run_task", side_effect=fake_run),          patch("backend.services.ingest_service.sweep_stale", new_callable=AsyncMock):
+    with (
+        patch.object(ingest_service, "_run_task", side_effect=fake_run),
+        patch.object(ingest_service, "sweep_stale", new_callable=AsyncMock),
+    ):
         await ingest_service.start()
-        await enqueue("boom", "/tmp/a", "a.md")
-        await enqueue("ok", "/tmp/b", "b.md")
-        await asyncio.wait_for(ingest_service._get_queue().join(), timeout=2)
-        await ingest_service.stop()
+        try:
+            await enqueue("boom", str(tmp_path / "a.md"), "a.md")
+            await enqueue("ok", str(tmp_path / "b.md"), "b.md")
+            await asyncio.wait_for(ingest_service._get_queue().join(), timeout=2)
+        finally:
+            await ingest_service.stop()
 
     assert seen == ["boom", "ok"]
