@@ -3,7 +3,10 @@
 负责语义检索逻辑
 """
 
+import inspect
+import math
 import sys
+from numbers import Real
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -34,6 +37,35 @@ if TYPE_CHECKING:
     from .llm import LLMClient
 
 logger = get_logger(__name__)
+
+
+class RerankError(RuntimeError):
+    """已请求精排，但无法为全部候选取得有效的原始分数。"""
+
+
+def _predict_logits(predict, pairs: List[List[str]]) -> List[float]:
+    import torch
+
+    # 2.3.1 用 activation_fct，新版用 activation_fn。不能靠捕获 TypeError
+    # 再试一次来探测签名，模型内部也可能抛出同一异常。
+    params = inspect.signature(predict).parameters
+    for name in ("activation_fn", "activation_fct"):
+        if name in params and params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        ):
+            break
+    else:
+        raise RerankError("重排模型的 predict 签名不支持指定激活函数")
+
+    # 单输出模型默认会套 Sigmoid；这里只取 logit，由 compute_relevance 统一转换。
+    scores = predict(pairs, **{name: torch.nn.Identity()})
+    if hasattr(scores, "tolist"):
+        scores = scores.tolist()
+    if not isinstance(scores, (list, tuple)) or len(scores) != len(pairs):
+        raise RerankError("重排分数数量与候选不一致")
+    if any(isinstance(s, bool) or not isinstance(s, Real) or not math.isfinite(s) for s in scores):
+        raise RerankError("重排模型未为每个候选返回有限数值")
+    return [float(score) for score in scores]
 
 
 class Retriever:
@@ -426,8 +458,8 @@ class Retriever:
                     f"如需使用 Rerank 功能，请运行: pip install sentence-transformers"
                 )
                 self._reranker = None
-            except Exception as e:
-                logger.error(f"Rerank 模型加载失败: {e}")
+            except Exception as exc:
+                logger.error("Rerank 模型加载失败: %s", type(exc).__name__)
                 self._reranker = None
         return self._reranker
 
@@ -451,6 +483,9 @@ class Retriever:
 
         返回:
             List[Dict] - 重排序后的结果列表
+
+        异常:
+            RerankError - 有候选但重排失败，线上与离线均不得退回粗排冒充成功。
         """
         if not results:
             return results
@@ -459,44 +494,25 @@ class Retriever:
             top_k = TOP_K_RESULTS
 
         try:
-            # 加载模型
             reranker = self._load_reranker()
-
-            # 如果 reranker 加载失败，返回原始结果
             if reranker is None:
-                logger.warning("Rerank 模型未加载，跳过重排序")
-                return results[:top_k]
-
-            # 准备输入对 [query, document]
+                raise RerankError("重排模型不可用")
             pairs = [[query, r['document']] for r in results]
+            logits = _predict_logits(reranker.predict, pairs)
+        except RerankError:
+            raise
+        except Exception as exc:
+            logger.error("Rerank 打分失败: %s", type(exc).__name__)
+            raise RerankError("重排打分失败") from None
 
-            # 重新打分，取**未过激活函数的 logit**，sigmoid 由 compute_relevance 做。
-            #
-            # 必须显式传 Identity：sentence-transformers 对单输出模型
-            # （num_labels=1，bge-reranker 即是）的 predict() 默认套一层 Sigmoid，
-            # 返回的已是概率。此前这里不传，compute_relevance 再套一次，
-            # 实际得到 sigmoid(sigmoid(logit)) ∈ [0.5, 0.731] —— M1 的 6000 个
-            # rerank 分数全部落在这个区间。后果：开启 rerank 时 relevance 恒低于
-            # 0.75 的可答阈值，所有查询都被判为不可答；前端显示的相关性被压在
-            # 50%-73%。排序不受影响（单调变换），M1 的 MRR/nDCG 结论仍成立。
-            import torch
-
-            scores = reranker.predict(pairs, activation_fn=torch.nn.Identity())
-
-            for i, result in enumerate(results):
-                result['rerank_logit'] = float(scores[i])
-                # rerank 覆盖向量距离得出的 relevance（精排结论优先）
-                result['relevance'] = compute_relevance(result)
-
-            reranked = sorted(results, key=lambda x: x['rerank_logit'], reverse=True)
-
-            logger.info(f"Rerank: {len(results)} 个候选 -> Top-{top_k}")
-
-            return reranked[:top_k]
-
-        except Exception as e:
-            logger.error(f"Rerank 失败: {e}，返回原结果")
-            return results[:top_k]
+        reranked = []
+        for result, logit in zip(results, logits, strict=True):
+            scored = dict(result, rerank_logit=logit)
+            scored['relevance'] = compute_relevance(scored)
+            reranked.append(scored)
+        reranked.sort(key=lambda item: item['rerank_logit'], reverse=True)
+        logger.info(f"Rerank: {len(results)} 个候选 -> Top-{top_k}")
+        return reranked[:top_k]
 
     # ============================================================
     # Hybrid混合检索方法
@@ -814,6 +830,8 @@ class Retriever:
             "multi_query_enabled": enable_multi_query,
             "threshold_enabled": enable_threshold,
             "rerank_enabled": enable_rerank,
+            "rerank_executed": False,
+            "rerank_candidates": 0,
             "hybrid_enabled": enable_hybrid,
             "mode": mode
         }
@@ -877,17 +895,14 @@ class Retriever:
         # 顺序说明：rerank 必须在阈值过滤之前。
         # rerank 的价值就是修正粗排的错误顺序，若先按粗排分数过滤，
         # 被粗排低估的正确文档就没有机会被精排救回来。
-        if enable_rerank:
-            candidate_k = min(RERANK_TOP_K, len(results))
-            if candidate_k > 0:
-                rerank_candidates = results[:candidate_k]
-                # 精排阶段保留全部候选，过滤交给 Step 6 按统一口径处理
-                results = self._rerank_results(
-                    query, rerank_candidates, top_k=candidate_k
-                )
-                stats["rerank_candidates"] = candidate_k
-            else:
-                stats["rerank_candidates"] = 0
+        if enable_rerank and results:
+            if RERANK_TOP_K <= 0:
+                raise RerankError("重排候选上限必须大于零")
+            candidates = results[:RERANK_TOP_K]
+            # 仅在整批实际打分后计数，过滤与最终截断不改变此数。
+            results = self._rerank_results(query, candidates, top_k=len(candidates))
+            stats["rerank_candidates"] = len(results)
+            stats["rerank_executed"] = True
 
         # Step 6: 相关性过滤（统一口径：relevance ∈ [0,1] 越大越好）
         # 不设"结果太少就放宽阈值"的兜底：那会让知识库中确实没有答案的问题
