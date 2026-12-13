@@ -59,6 +59,7 @@ def has_real_secret(value: str | None) -> bool:
 # ============================================================
 PROJECT_ROOT = Path(__file__).parent
 DATA_DIR = PROJECT_ROOT / "data" / "documents"
+ORIGINALS_DIR = PROJECT_ROOT / "data" / "originals"
 DB_DIR = PROJECT_ROOT / "chroma_db"
 
 # ============================================================
@@ -157,6 +158,8 @@ def collection_name_for(model_name: str) -> str:
 
 
 COLLECTION_NAME = collection_name_for(EMBEDDING_MODEL_NAME)
+# 旧脚本与评测不能直接看到未发布、已退役的业务切片。
+PUBLISHED_COLLECTION = f"{COLLECTION_NAME}__published"
 
 # ============================================================
 # 文本分块配置

@@ -714,12 +714,13 @@ class TestIngestTask:
             old_running = await repo.create(filename="b.md", size_bytes=1, task_id="old-r")
             old_done = await repo.create(filename="c.md", size_bytes=1, task_id="old-d")
             await repo.create(filename="d.md", size_bytes=1, task_id="fresh")
+            await repo.mark_running("old-r")
+            await repo.mark_running("old-d")
+            # 构造早已完成的历史任务；已超时的 running 不能在清扫前抢先完成。
+            assert await repo.mark_done("old-d", chunk_count=3)
             for t in (old_pending, old_running, old_done):
                 t.created_at = utcnow() - timedelta(hours=2)
             await s.flush()
-            await repo.mark_running("old-r")
-            await repo.mark_running("old-d")
-            await repo.mark_done("old-d", chunk_count=3)
 
         async with db.session_scope() as s:
             assert await IngestTaskRepository(s).fail_stale(1800, error="超时") == 2
