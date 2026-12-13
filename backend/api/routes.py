@@ -10,13 +10,14 @@
 """
 
 import logging
+from contextlib import aclosing
 
 from fastapi import APIRouter, HTTPException
 from backend.schemas import (
-    QueryRequest, QueryResponse, DocumentListResponse, CitationInfo,
+    QueryRequest, QueryResponse, DocumentListResponse,
     DocumentInfo, ChunkInfo, ThresholdConfig,
 )
-from backend.services.chat_service import get_chat_service
+from backend.api.sse import checked_chat_events, get_chat_service
 from backend.services.document_service import get_document_service
 
 # 用标准库 logging 而非 rag.logger：协议层不 import rag。
@@ -50,44 +51,39 @@ async def get_thresholds():
 
 @router.post("/chat/message", response_model=QueryResponse, summary="发送对话消息（非流式）")
 async def send_message(request: QueryRequest):
-    """
-    非流式对话接口，收集完整结果后返回。
-    """
+    """仅返回与 SSE 同样确认过的、已提交的完整回答。"""
     try:
         chat_service = get_chat_service()
         session_id = chat_service.ensure_session_id(request.session_id)
-
         resolved_question = None
         answer_chunks = []
         citations = []
-
-        async for chunk in chat_service.answer_stream(
-            session_id=session_id,
-            question=request.question,
-            use_retrieval=request.use_retrieval,
-            enable_multi_query=request.enable_multi_query,
-            enable_rerank=request.enable_rerank,
-            enable_hybrid=request.enable_hybrid,
-            enable_citation=request.enable_citation
-        ):
-            if chunk["type"] == "resolved":
-                resolved_question = chunk["data"]["resolved"]
-            elif chunk["type"] == "answer_chunk":
-                answer_chunks.append(chunk["data"]["content"])
-            elif chunk["type"] == "citations":
-                citations = [CitationInfo(**c) for c in chunk["data"]["citations"]]
-
-        return QueryResponse(
-            session_id=session_id,
-            question=request.question,
-            resolved_question=resolved_question,
-            answer="".join(answer_chunks),
-            citations=citations,
+        error = None
+        stream = chat_service.answer_stream(
+            session_id=session_id, **request.model_dump(exclude={"session_id"})
         )
-
-    except Exception as e:
-        logger.error(f"消息处理错误: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        async with aclosing(checked_chat_events(stream)) as events:
+            async for event in events:
+                kind, data = event["type"], event["data"]
+                if kind == "resolved":
+                    resolved_question = data["resolved"]
+                elif kind == "answer_chunk":
+                    answer_chunks.append(data["content"])
+                elif kind == "citations":
+                    citations = data["citations"]
+                elif kind == "done":
+                    return QueryResponse(
+                        session_id=session_id, question=request.question,
+                        resolved_question=resolved_question, answer="".join(answer_chunks),
+                        citations=citations, metadata=data,
+                    )
+                elif kind == "error":
+                    error = data
+                    break
+    except Exception as exc:
+        logger.error("对话请求失败: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="对话请求失败，请稍后重试") from None
+    raise HTTPException(status_code=502, detail=error)
 
 
 @router.get("/chat/history/{session_id}", summary="获取会话历史")
@@ -96,9 +92,9 @@ async def get_history(session_id: str):
         chat_service = get_chat_service()
         history = await chat_service.get_session_history(session_id)
         return {"session_id": session_id, "history": history}
-    except Exception as e:
-        logger.error(f"获取历史错误: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        logger.error("读取会话历史失败: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="读取会话历史失败，请稍后重试") from None
 
 
 @router.delete("/chat/session/{session_id}", summary="清空会话")
@@ -106,14 +102,12 @@ async def clear_session(session_id: str):
     try:
         chat_service = get_chat_service()
         success = await chat_service.clear_session(session_id)
-        if success:
-            return {"message": "会话已清空", "session_id": session_id}
+    except Exception as exc:
+        logger.error("清空会话失败: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="清空会话失败，请稍后重试") from None
+    if not success:
         raise HTTPException(status_code=404, detail="会话不存在")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"清空会话错误: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    return {"message": "会话已清空", "session_id": session_id}
 
 
 # ==================== 文档 ====================
@@ -147,26 +141,28 @@ async def list_documents(include_chunks: bool = False):
 
 @router.get("/documents/{file_name:path}/chunks", response_model=list[ChunkInfo],
             summary="获取文档切片")
-async def get_document_chunks(file_name: str):
+async def get_document_chunks(file_name: str, expected_version: str | None = None):
     """按需获取指定文档的切片内容。"""
     try:
-        chunks = await get_document_service().get_chunks(file_name)
+        chunks = await get_document_service().get_chunks(file_name, expected_version)
         return [ChunkInfo(**c) for c in chunks]
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail="请刷新后核对文档版本") from e
     except Exception as e:
         logger.error(f"获取文档切片错误: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete("/documents/{file_name:path}", summary="删除指定文档")
-async def delete_document(file_name: str):
-    """删除指定文档的所有切片。
+async def delete_document(file_name: str, expected_version: str):
+    """退役指定版本，历史证据保留。
 
     service 返回删除数量而非抛异常，**404 在这里判** ——
     HTTP 状态码是协议层的事，service 抛 HTTPException 会让
     CLI 调用方也得去 catch 一个 HTTP 异常。
     """
     try:
-        deleted = await get_document_service().delete_document(file_name)
+        deleted = await get_document_service().delete_document(file_name, expected_version)
         if deleted == 0:
             raise HTTPException(status_code=404, detail=f"文档 '{file_name}' 不存在")
         return {
@@ -176,6 +172,8 @@ async def delete_document(file_name: str):
         }
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         logger.error(f"删除文档错误: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
