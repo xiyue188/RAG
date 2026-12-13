@@ -4,6 +4,7 @@ LLM 调用模块
 """
 
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -21,6 +22,50 @@ from .scoring import compute_relevance, has_relevance_signal
 
 # 初始化logger
 logger = get_logger(__name__)
+
+
+@contextmanager
+def _closing_stream(stream):
+    """关闭本次响应，不关闭共享客户端；清理错误不能覆盖取消或原始失败。"""
+    try:
+        yield stream
+    finally:
+        try:
+            close = getattr(stream, "close", None)
+            if close is None:  # zhipuai 2.0.1 的 StreamResponse 只暴露底层响应。
+                close = getattr(getattr(stream, "response", None), "close", None)
+            if close is not None:
+                close()
+        except Exception:
+            logger.warning("模型流关闭失败")
+
+
+def _choice_text(stream, *, qwen=False) -> Iterator[str]:
+    """三种 choices 协议都必须收到一次正常 stop，不能把裸 EOF 当成功。"""
+    stopped = False
+    with _closing_stream(stream):
+        for chunk in stream:
+            if qwen:
+                if chunk.status_code != 200:
+                    raise RuntimeError("模型请求失败")
+                choices = chunk.output.choices
+            else:
+                choices = chunk.choices
+                if choices == []:  # 用量统计帧没有正文，也不是终态。
+                    continue
+            if stopped or len(choices) != 1:
+                raise RuntimeError("模型流返回了异常的回答分支")
+            choice = choices[0]
+            reason = choice.finish_reason
+            if reason == "stop":
+                stopped = True
+            elif reason is not None and not (qwen and reason == "null"):
+                raise RuntimeError("模型生成未正常结束")
+            text = choice.message.content if qwen else choice.delta.content
+            if text is not None:
+                yield text
+    if not stopped:
+        raise RuntimeError("模型流缺少结束标记")
 
 
 def assess_context(
@@ -176,7 +221,8 @@ class LLMClient:
         elif self.provider == "zhipu":
             from zhipuai import ZhipuAI
             self.client = ZhipuAI(
-                api_key=self.config["api_key"]
+                api_key=self.config["api_key"],
+                timeout=LLM_TIMEOUT  # 2.0.1 的 create 接收 timeout 但未将它传给请求。
             )
 
         elif self.provider == "qwen":
@@ -190,8 +236,8 @@ class LLMClient:
         logger.info("LLM 客户端初始化完成")
 
     # ── 重试配置 ──────────────────────────────────────────────
-    _RETRY_MAX = 3          # 最大重试次数
-    _RETRY_DELAY = 2.0      # 初始等待秒数（指数退避：2s → 4s → 8s）
+    _RETRY_MAX = 3          # 含首次请求的总尝试次数
+    _RETRY_DELAY = 2.0      # 初始等待秒数（指数退避：2s → 4s）
     # 触发重试的异常关键词
     _RETRY_KEYWORDS = ("10054", "ConnectError", "ConnectTimeout",
                        "Timeout", "connection", "handshake", "10061")
@@ -200,6 +246,29 @@ class LLMClient:
         """判断异常是否值得重试（网络抖动类）"""
         msg = str(exc)
         return any(kw.lower() in msg.lower() for kw in self._RETRY_KEYWORDS)
+
+    def _stream_client(self):
+        # 仅禁用本次流式调用的 SDK 重试，保留共享客户端和连接池。
+        with_options = getattr(self.client, "with_options", None)
+        return with_options(max_retries=0) if with_options else self.client
+
+    def _retry_stream_error(self, exc: Exception) -> bool:
+        """响应正文可能回显用户输入，不能通过异常文案决定是否重发。"""
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        if self.provider == "qwen":
+            from requests import exceptions
+            return isinstance(exc, (exceptions.ConnectionError, exceptions.Timeout))
+
+        from httpx import NetworkError, TimeoutException
+        if self.provider == "zhipu":
+            from zhipuai import APITimeoutError
+            return isinstance(exc, (NetworkError, TimeoutException, APITimeoutError))
+        if self.provider == "anthropic":
+            from anthropic import APIConnectionError
+        else:
+            from openai import APIConnectionError
+        return isinstance(exc, (NetworkError, TimeoutException, APIConnectionError))
 
     def generate(self, prompt: str, system_prompt: Optional[str] = None,
                  temperature: Optional[float] = None,
@@ -248,7 +317,7 @@ class LLMClient:
                        temperature: Optional[float] = None,
                        max_tokens: Optional[int] = None) -> Iterator[str]:
         """
-        流式生成回复（含自动重试，仅重试初始连接）
+        流式生成回复。只在首次输出前重试临时连接错误，截断或空回答抛出异常。
 
         参数:
             prompt: str - 用户提示词
@@ -272,21 +341,33 @@ class LLMClient:
         if self.provider not in stream_dispatch:
             raise ValueError(f"不支持的提供商: {self.provider}")
 
-        last_exc = None
+        emitted = False
+        has_text = False
         for attempt in range(1, self._RETRY_MAX + 1):
             try:
-                yield from stream_dispatch[self.provider]()
-                return  # 流式成功结束
-            except Exception as e:
-                last_exc = e
-                if self._is_retryable(e) and attempt < self._RETRY_MAX:
-                    wait = self._RETRY_DELAY * (2 ** (attempt - 1))
-                    logger.warning(f"LLM 流式调用失败（第{attempt}次），{wait:.0f}s 后重试: {e}")
-                    time.sleep(wait)
-                else:
-                    logger.error(f"LLM 流式调用失败: {e}", exc_info=True)
-                    raise
-        raise last_exc
+                with _closing_stream(stream_dispatch[self.provider]()) as stream:
+                    for text in stream:
+                        if not isinstance(text, str):
+                            raise RuntimeError("模型流返回了非文本内容")
+                        if not text:
+                            continue
+                        # 空格和换行也可能已被消费，不能在重试时重复拼接。
+                        emitted = True
+                        has_text = has_text or bool(text.strip())
+                        yield text
+                if not has_text:
+                    raise RuntimeError("模型返回空回答")
+                return
+            except Exception as exc:
+                if emitted or attempt == self._RETRY_MAX or not self._retry_stream_error(exc):
+                    break
+                wait = self._RETRY_DELAY * (2 ** (attempt - 1))
+                logger.warning("模型流首段前连接失败（第 %d 次），%.1fs 后重试", attempt, wait)
+                time.sleep(wait)
+
+        # 在 except 外抛出，避免 SDK 异常（可能含请求正文或密钥）进入上层异常链。
+        logger.error("模型流生成失败，已输出片段: %s", emitted)
+        raise RuntimeError("模型回答中断，请重试" if emitted else "模型未能生成有效回答，请重试")
 
     def _generate_openai(self, prompt, system_prompt, temperature, max_tokens):
         """OpenAI API 调用"""
@@ -304,7 +385,7 @@ class LLMClient:
 
     def _stream_openai(self, prompt, system_prompt, temperature, max_tokens):
         """OpenAI API 流式调用"""
-        stream = self.client.chat.completions.create(
+        stream = self._stream_client().chat.completions.create(
             model=self.config["model"],
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -316,9 +397,7 @@ class LLMClient:
             stream=True
         )
 
-        for chunk in stream:
-            if chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+        yield from _choice_text(stream)
 
     def _generate_anthropic(self, prompt, system_prompt, temperature, max_tokens):
         """Anthropic Claude API 调用"""
@@ -336,7 +415,7 @@ class LLMClient:
 
     def _stream_anthropic(self, prompt, system_prompt, temperature, max_tokens):
         """Anthropic Claude API 流式调用"""
-        with self.client.messages.stream(
+        with self._stream_client().messages.stream(
             model=self.config["model"],
             system=system_prompt,
             messages=[
@@ -346,8 +425,24 @@ class LLMClient:
             max_tokens=max_tokens,
             timeout=LLM_TIMEOUT
         ) as stream:
-            for text in stream.text_stream:
-                yield text
+            # text_stream 丢弃 message_stop；仅有 stop_reason 仍可能是半截流。
+            reason = None
+            stopped = False
+            for event in stream:
+                if stopped:
+                    raise RuntimeError("模型终态后仍有数据")
+                if event.type == "content_block_delta":
+                    if reason is not None or event.delta.type != "text_delta":
+                        raise RuntimeError("模型返回异常内容")
+                    yield event.delta.text
+                elif event.type == "message_delta":
+                    if reason is not None:
+                        raise RuntimeError("模型重复返回结束原因")
+                    reason = event.delta.stop_reason
+                elif event.type == "message_stop":
+                    stopped = True
+            if not stopped or reason not in ("end_turn", "stop_sequence"):
+                raise RuntimeError("模型生成未正常结束")
 
     def _generate_zhipu(self, prompt, system_prompt, temperature, max_tokens):
         """智谱AI API 调用"""
@@ -363,21 +458,8 @@ class LLMClient:
         return response.choices[0].message.content
 
     def _stream_zhipu(self, prompt, system_prompt, temperature, max_tokens):
-        """智谱AI API 流式调用"""
-        response = self.client.chat.completions.create(
-            model=self.config["model"],
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True
-        )
-
-        for chunk in response:
-            if chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+        """智谱的流式请求与 OpenAI 使用相同的 chat.completions 接口。"""
+        yield from self._stream_openai(prompt, system_prompt, temperature, max_tokens)
 
     def _generate_qwen(self, prompt, system_prompt, temperature, max_tokens):
         """通义千问 API 调用"""
@@ -412,16 +494,12 @@ class LLMClient:
             temperature=temperature,
             max_tokens=max_tokens,
             result_format='message',
+            incremental_output=True,
+            request_timeout=LLM_TIMEOUT,
             stream=True
         )
 
-        for response in responses:
-            if response.status_code == 200:
-                # 获取增量内容
-                if response.output.choices[0].message.content:
-                    yield response.output.choices[0].message.content
-            else:
-                raise Exception(f"API 调用失败: {response.message}")
+        yield from _choice_text(responses, qwen=True)
 
     def answer_with_context(self, question: str, context: str,
                             template: Optional[str] = None,
@@ -558,9 +636,10 @@ class LLMClient:
 
         # 收集完整响应用于后处理
         full_response = ""
-        for token in self.stream_generate(prompt):
-            full_response += token
-            yield token
+        with _closing_stream(self.stream_generate(prompt)) as stream:
+            for token in stream:
+                full_response += token
+                yield token
 
         # 流式结束后，解析并yield引用信息
         result = citation_mgr.parse_inline_citations(full_response, documents)
