@@ -90,7 +90,7 @@ export function useSSEStream() {
         break;
       case 'retrieval_results':
         const results = event.data.results || [];
-        message = `Retrieved ${results.length} results (total: ${event.data.total || 0})`;
+        message = `Retrieved ${results.length} results (total: ${event.data.total ?? results.length})`;
         if (results.length > 0) {
           const top = results[0];
           // 直接用后端 relevance，不在展示层重算或换算
@@ -106,7 +106,7 @@ export function useSSEStream() {
         message = 'Re-ranking results...';
         break;
       case 'rerank_done':
-        message = `Re-rank completed (${event.data.reranked_count || 0} results)`;
+        message = `重排完成：${event.data.candidates ?? "未知"} 个候选，最终返回 ${event.data.top_k ?? "未知"} 条`;
         break;
       case 'generation_start':
         message = `Generating response (${event.data.num_docs || 0} docs)...`;
@@ -152,7 +152,7 @@ export function useSSEStream() {
         message = `Stored ${event.data.chunk_count || 0} vectors`;
         break;
       case 'indexing_done':
-        message = 'Indexing completed';
+        message = `Indexing completed (${event.data.chunk_count ?? 0} chunks)`;
         break;
       case 'upload_complete':
         message = `Upload complete: ${event.data.filename || ''}`;
@@ -168,7 +168,7 @@ export function useSSEStream() {
         break;
 
       default:
-        message = `[${event.type}] ${JSON.stringify(event.data)}`;
+        message = `[${event.type}]`;
     }
 
     return {
@@ -190,7 +190,9 @@ export function useSSEStream() {
       idleTimer = undefined;
     }
 
-    if (eventType.includes('embedding')) {
+    if (eventType === 'query_received') {
+      currentStatus.value = RagStatus.WAITING;
+    } else if (eventType.includes('embedding')) {
       currentStatus.value = RagStatus.EMBEDDING;
     } else if (eventType.includes('retrieval') || eventType.includes('search')) {
       currentStatus.value = RagStatus.SEARCHING;

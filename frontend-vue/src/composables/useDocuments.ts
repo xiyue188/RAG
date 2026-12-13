@@ -14,26 +14,40 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
   const highlightedChunkIds: Ref<Set<string>> = ref(new Set());
 
   const { eventToLog, updateStatusFromEvent } = useSSEStream();
+  let listRequest = 0;
+
+  const logDocument = (type: LogEntry['type'], message: string) => {
+    logs.value.push({
+      id: `log-${Date.now()}-${Math.random()}`, timestamp: Date.now(), type, stage: 'SYS', message
+    });
+    // 窄屏看不到右侧运行日志。
+    if (type === 'error') window.alert(message);
+  };
 
   /**
    * 加载文档列表
    */
   const loadDocuments = async () => {
+    const request = ++listRequest;
     try {
       const response: BackendDocumentListResponse = await apiService.getDocuments(false);
+      if (request !== listRequest) return;
 
-      // 转换为前端格式
+      const previous = new Map(files.value.map(file => [file.id, file]));
       files.value = response.documents.map((doc, index) => {
-        // 防御性编程：确保所有字段都存在
+        const old = previous.get(doc.document_id);
+        if (old && old.versionId === doc.version_id) return old;
+
         const fileName = doc.file || 'unknown';
         const chunks = Array.isArray(doc.chunks) ? doc.chunks : [];
 
         return {
-          id: `doc-${index}`, // 后端没有 id，生成一个
+          id: doc.document_id,
+          versionId: doc.version_id,
           name: fileName,
           type: inferFileType(fileName),
           size: 'N/A', // 后端没有返回大小
-          isEnabled: true, // 默认启用
+          isEnabled: old?.isEnabled ?? true,
           // 映射后端返回的 chunks，添加错误处理
           chunks: chunks.map((chunk, idx) => ({
             id: chunk?.id || `chunk-${index}-${idx}`,
@@ -47,31 +61,29 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
         };
       });
 
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'success',
-        stage: 'SYS',
-        message: `Loaded ${response.total} documents with ${files.value.reduce((sum, f) => sum + f.chunkCount, 0)} chunks`
-      });
+      // 面板按文档 ID 保留展开状态，换版后不能继续展示旧片段。
+      for (const file of files.value) {
+        const old = previous.get(file.id);
+        if (!old || old.versionId === file.versionId || file.chunksLoaded) continue;
+        if (old.chunks.length) void loadDocumentChunks(file.id);
+        else file.chunksLoaded = true; // 旧请求不再负责当前行的加载状态
+      }
+      logDocument('info', `Loaded ${response.total} documents with ${files.value.reduce((sum, f) => sum + f.chunkCount, 0)} chunks`);
     } catch (error) {
-      console.error('Failed to load documents:', error);
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'error',
-        stage: 'SYS',
-        message: `Failed to load documents: ${error}`
-      });
+      if (request !== listRequest) return;
+      logDocument('error', `文档列表刷新失败，当前状态未核实，请刷新后重试：${error}`);
     }
   };
 
   const loadDocumentChunks = async (fileId: string) => {
     const file = files.value.find(item => item.id === fileId);
-    if (!file || file.chunksLoaded) return;
+    if (!file || file.chunks.length) return;
 
+    file.chunksLoaded = false;
     try {
-      const chunks = await apiService.getDocumentChunks(file.name);
+      if (!file.versionId) throw new Error('缺少当前版本，请刷新后重试');
+      const chunks = await apiService.getDocumentChunks(file.name, file.versionId);
+      if (!files.value.includes(file)) return;
       file.chunks = chunks.map(chunk => ({
         id: chunk.id,
         content: chunk.content || '',
@@ -80,14 +92,11 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
       file.chunkCount = chunks.length;
       file.chunksLoaded = true;
     } catch (error) {
-      console.error('Failed to load document chunks:', error);
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'error',
-        stage: 'SYS',
-        message: `Failed to load document chunks: ${error}`
-      });
+      if (!files.value.includes(file)) return;
+      // 面板用此标记结束加载；不缓存失败，重新展开才请求新版本。
+      file.chunksLoaded = true;
+      await loadDocuments();
+      logDocument('error', `预览失败「${file.name}」：${error instanceof Error ? error.message : error}。请重新展开文档。`);
     }
   };
 
@@ -108,52 +117,62 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
     }
   };
 
-  /**
-   * 上传文档
-   */
+  const uploadOne = async (file: File, existing?: KnowledgeFile) => {
+    if (existing && (!existing.id || !existing.versionId)) {
+      throw new Error('缺少替换目标或版本，请刷新后重试');
+    }
+    const replacement = existing?.versionId
+      ? { document_id: existing.id, expected_version: existing.versionId }
+      : undefined;
+    let failure = '';
+    let uploaded: SSEEvent | undefined;
+    let complete = false;
+    await apiService.uploadDocumentsStream(file, event => {
+      updateStatusFromEvent(event.type);
+      const { type, data } = event;
+      // 单文件请求也会发批次汇总。等两个终态一致后才记录成功。
+      if (type === 'error' || type === 'file_skipped') {
+        failure = data.message || data.error || data.reason || '文档处理失败';
+      } else if (type === 'upload_complete') {
+        if (data.success === true && data.filename === file.name) uploaded = event;
+      } else if (type === 'all_complete') {
+        complete = data.total === 1 && data.success === 1 && data.failed === 0;
+        if (!complete && !failure) failure = '服务端未成功发布文档';
+      } else {
+        logs.value.push(eventToLog(event));
+        if (type === 'embedding_progress') uploadProgress.value = data.percentage;
+      }
+    }, replacement);
+    if (failure) throw new Error(failure);
+    if (!complete || !uploaded) throw new Error('未收到完整上传结果，请核对文档列表');
+    logs.value.push(eventToLog(uploaded));
+  };
+
   const uploadDocuments = async (selectedFiles: File[]) => {
-    if (selectedFiles.length === 0) return;
-
+    if (!selectedFiles.length || isUploading.value) return;
     isUploading.value = true;
-    uploadProgress.value = 0;
-
     try {
-      await apiService.uploadDocumentsStream(selectedFiles, (event: SSEEvent) => {
-        handleUploadEvent(event);
-      });
-
-      // 上传完成后重新加载文档列表
-      await loadDocuments();
-    } catch (error) {
-      console.error('Upload error:', error);
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'error',
-        stage: 'SYS',
-        message: `Upload error: ${error}`
-      });
+      for (const file of selectedFiles) {
+        uploadProgress.value = 0;
+        const existing = files.value.find(item => item.name === file.name);
+        if (existing && !window.confirm(`已存在同名文档「${file.name}」，确定用所选文件替换当前版本吗？`)) {
+          logDocument('warning', `已取消替换：${file.name}`);
+          continue;
+        }
+        let failure = '';
+        try {
+          await uploadOne(file, existing);
+        } catch (error) {
+          updateStatusFromEvent('error');
+          failure = `${existing ? '替换' : '上传'}失败「${file.name}」：${error instanceof Error ? error.message : error}`;
+        }
+        // 即使断流，服务端也可能已发布；下一份同名文件须重新确认。
+        await loadDocuments();
+        if (failure) logDocument('error', failure);
+      }
     } finally {
       isUploading.value = false;
       uploadProgress.value = 0;
-    }
-  };
-
-  /**
-   * 处理上传 SSE 事件
-   */
-  const handleUploadEvent = (event: SSEEvent) => {
-    // 添加日志
-    logs.value.push(eventToLog(event));
-
-    // 更新状态
-    updateStatusFromEvent(event.type);
-
-    // 更新进度
-    if (event.type === 'embedding_progress' && event.data.percentage) {
-      uploadProgress.value = event.data.percentage;
-    } else if (event.type === 'all_complete') {
-      uploadProgress.value = 100;
     }
   };
 
@@ -163,29 +182,14 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
    */
   const deleteDocument = async (fileName: string) => {
     try {
-      // 后端 DELETE 端点使用文件名
-      await apiService.deleteDocument(fileName);
-
-      // 从前端列表中移除
-      files.value = files.value.filter(f => f.name !== fileName);
-
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'success',
-        stage: 'SYS',
-        message: `Document deleted: ${fileName}`
-      });
+      const file = files.value.find(item => item.name === fileName);
+      if (!file?.versionId) throw new Error('缺少当前版本，请刷新后重试');
+      await apiService.deleteDocument(fileName, file.versionId);
+      logDocument('success', `Document deleted: ${fileName}`);
     } catch (error) {
-      console.error('Delete error:', error);
-      logs.value.push({
-        id: `log-${Date.now()}`,
-        timestamp: Date.now(),
-        type: 'error',
-        stage: 'SYS',
-        message: `Delete error: ${error}`
-      });
+      logDocument('error', `删除失败「${fileName}」：${error instanceof Error ? error.message : error}`);
     }
+    await loadDocuments();
   };
 
   // 推断文件类型
