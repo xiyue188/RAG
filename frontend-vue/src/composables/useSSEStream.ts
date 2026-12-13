@@ -2,14 +2,20 @@ import { ref, type Ref } from 'vue';
 import { RagStatus, type SSEEvent, type LogEntry } from '@/types';
 import { SSE_EVENT_TO_STAGE, SSE_EVENT_TO_TYPE } from '@/constants';
 
-const isStreaming = ref(false);
-const currentStatus: Ref<RagStatus> = ref(RagStatus.IDLE);
-let idleTimer: number | undefined;
+function createStreamState() {
+  const currentStatus: Ref<RagStatus> = ref(RagStatus.IDLE);
+  return { isStreaming: ref(false), currentStatus, idleTimer: undefined as number | undefined };
+}
+
+// 单机的 App、文档和问答仍共用进度。每个私聊工作区独立持有状态和计时器。
+const local = createStreamState();
 
 /**
  * SSE 流处理 Composable
  */
-export function useSSEStream() {
+export function useSSEStream({ isolated = false } = {}) {
+  const state = isolated ? createStreamState() : local;
+  const { currentStatus, isStreaming } = state;
   /**
    * 将 SSE 事件转换为日志条目
    */
@@ -181,14 +187,21 @@ export function useSSEStream() {
     };
   };
 
-  /**
-   * 根据事件类型更新 RAG 状态
-   */
-  const updateStatusFromEvent = (eventType: string) => {
-    if (idleTimer) {
-      window.clearTimeout(idleTimer);
-      idleTimer = undefined;
+  const cancelIdle = () => {
+    if (state.idleTimer !== undefined) {
+      window.clearTimeout(state.idleTimer);
+      state.idleTimer = undefined;
     }
+  };
+
+  const resetStatus = () => {
+    cancelIdle();
+    currentStatus.value = RagStatus.IDLE;
+    isStreaming.value = false;
+  };
+
+  const updateStatusFromEvent = (eventType: string) => {
+    cancelIdle();
 
     if (eventType === 'query_received') {
       currentStatus.value = RagStatus.WAITING;
@@ -202,16 +215,14 @@ export function useSSEStream() {
       currentStatus.value = RagStatus.UPLOADING;
     } else if (eventType === 'done' || eventType === 'answer_complete' || eventType === 'all_complete' || eventType === 'error') {
       currentStatus.value = RagStatus.COMPLETE;
-      idleTimer = window.setTimeout(() => {
-        currentStatus.value = RagStatus.IDLE;
-        idleTimer = undefined;
-      }, 2000);
+      state.idleTimer = window.setTimeout(resetStatus, 2000);
     }
   };
 
   return {
     isStreaming,
     currentStatus,
+    resetStatus,
     eventToLog,
     updateStatusFromEvent
   };

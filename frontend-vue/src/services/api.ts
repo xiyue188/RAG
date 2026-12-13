@@ -5,6 +5,29 @@ import type {
 import { readSSE } from './sse.ts';
 
 type Replacement = { document_id: string; expected_version: string };
+type ChatHistoryTurn = { question: string; content: string; traceId: string };
+
+function workspaceHeaders(ownerId: string) {
+  if (!ownerId.trim() || ownerId.trim() !== ownerId) throw new Error('缺少工作区身份');
+  return { 'X-Workspace-User': ownerId };
+}
+
+export class ChatRequestError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super('问答请求未能完成');
+    this.code = code;
+  }
+}
+
+async function checkChatResponse(response: Response) {
+  if (response.ok) return;
+  if (response.status === 401) throw new ChatRequestError('access_revoked');
+  const body = await response.json().catch(() => null);
+  const code = body?.detail ?? body?.code;
+  throw new ChatRequestError(code === 'identity_unavailable' || code === 'access_revoked' ? code : 'http_error');
+}
 
 function checkUploadReceipt(data: Record<string, unknown>, filename: string, target?: Replacement) {
   const { document_id, version_id, chunk_count } = data;
@@ -138,59 +161,106 @@ class ApiService {
 
   // ==================== 聊天 API ====================
 
+  async getChatHistory(sessionId: string, ownerId: string, signal?: AbortSignal): Promise<ChatHistoryTurn[]> {
+    signal?.throwIfAborted();
+    if (!sessionId.trim() || sessionId === '.' || sessionId === '..') throw new Error('会话 ID 无效');
+    const response = await fetch(`${this.baseUrl}/chat/history/${encodeURIComponent(sessionId)}`, {
+      method: 'GET', mode: 'same-origin', cache: 'no-store', headers: workspaceHeaders(ownerId), signal,
+    });
+    await checkChatResponse(response);
+    const body = await response.json();
+    signal?.throwIfAborted();
+    const rows = body?.history;
+    if (body?.session_id !== sessionId || !Array.isArray(rows) || rows.length % 2 !== 0) {
+      throw new Error('会话历史不完整');
+    }
+    const turns: ChatHistoryTurn[] = [];
+    for (let i = 0; i < rows.length; i += 2) {
+      const user = rows[i], answer = rows[i + 1];
+      const traceId = answer?.metadata?.trace_id;
+      if (user?.role !== 'user' || typeof user.content !== 'string' ||
+          answer?.role !== 'assistant' || typeof answer.content !== 'string' || !answer.content.trim() ||
+          typeof traceId !== 'string' || !traceId.trim() || traceId !== traceId.trim()) {
+        throw new Error('会话轮次无效');
+      }
+      turns.push({ question: user.content, content: answer.content, traceId });
+    }
+    return turns;
+  }
+
   /**
    * 发送聊天消息（SSE 流式版本）
    * @param question 用户问题
-   * @param sessionId 会话 ID
+   * @param sessionId 私聊首轮不传会话 ID
    * @param useRetrieval 是否使用知识库检索（RAG开关）
    * @param onEvent SSE 事件回调
    * @param signal 停止接收，不代表服务端已撤销本轮
+   * @param ownerId 私聊工作区预期账号，由服务端与登录身份核对
+   * @param onPendingTrace 仅供中断后核对历史，正常结束前不交付 done
    */
   async sendChatStream(
     question: string,
-    sessionId: string,
+    sessionId: string | undefined,
     useRetrieval: boolean,
     onEvent: (event: SSEEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    ownerId?: string,
+    onPendingTrace?: (traceId: string) => void
   ): Promise<void> {
     signal?.throwIfAborted();
+    const privateChat = ownerId !== undefined;
+    if (privateChat && useRetrieval) throw new Error('私聊暂不支持检索');
     const requestBody = {
       question,
       session_id: sessionId,
       use_retrieval: useRetrieval,
-      enable_citation: true  // 保持启用引用显示
+      enable_citation: !privateChat
     };
 
     const response = await fetch(`${this.baseUrl}/chat/stream`, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        ...(privateChat && workspaceHeaders(ownerId)),
       },
+      mode: 'same-origin',
       body: JSON.stringify(requestBody),
       signal
     });
 
-    if (!response.ok) {
-      throw new Error(`Chat failed: ${response.statusText}`);
-    }
+    await checkChatResponse(response);
 
     // 正文实时交付；成功回执等到排除后续重复终态和残帧后再交付。
     let receipt: SSEEvent | undefined;
+    let connectedId: string | undefined;
     for await (const event of readSSE(response, signal)) {
       signal?.throwIfAborted();
       const { type, data } = event;
+      if (privateChat && type === 'error' && (data.code === 'access_revoked' || data.code === 'identity_unavailable')) {
+        throw new ChatRequestError(data.code);
+      }
       if (receipt || type === 'all_complete' || type === 'upload_complete') {
+        if (privateChat) throw new ChatRequestError('invalid_stream');
         throw new Error('回答终态重复或顺序错误');
       }
       if (type === 'error') {
         await onEvent(event);
         throw new Error(data.message || data.error || '回答失败');
       }
+      if (privateChat && type === 'connected') connectedId = data.session_id;
       if (type === 'done') {
         const { success, trace_id, source } = data;
         if (success !== true || typeof trace_id !== 'string' || !trace_id.trim() ||
             (source !== 'documents' && source !== 'general' && source !== 'disabled')) {
+          if (privateChat) throw new ChatRequestError('invalid_stream');
           throw new Error('回答完成回执无效');
+        }
+        if (privateChat) {
+          if (!connectedId || source !== 'disabled' || trace_id.trim() !== trace_id ||
+              (data.session_id !== undefined && data.session_id !== connectedId)) {
+            throw new ChatRequestError('invalid_stream');
+          }
+          onPendingTrace?.(trace_id);
         }
         receipt = { type, data: { success, trace_id, source } };
         continue;
