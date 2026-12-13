@@ -3,14 +3,19 @@
 六边形架构 - 适配器层，桥接rag/核心模块
 """
 
-import uuid
 import asyncio
-from contextlib import aclosing
-from collections import OrderedDict
-from typing import Any, Dict, AsyncIterator, List, Optional
 import time
+import uuid
+from collections import OrderedDict
+from contextlib import aclosing
+from functools import cached_property
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag import Retriever, LLMClient, Embedder
+from backend.repositories.sessions import OwnershipError
+from backend.services import identity
 from backend.services.document_service import get_vectordb
 from backend.services.retrieval_snapshot import retrieval_snapshot
 from rag.conversation import ConversationManager, ReferenceResolver
@@ -30,10 +35,57 @@ from backend.settings import MAX_SESSIONS  # noqa: E402
 # 回填时从库里取的消息条数，与 ConversationManager 的 max_turns 对齐
 _HISTORY_TURNS = 20
 
+# 保留单机调用方的字符串键，私有键与任何单机 ID 都不相等。
+_CacheKey = str | tuple[str, str]
+
+
+def _cache_key(session_id: str, owner_id: str | None) -> _CacheKey:
+    return session_id if owner_id is None else (owner_id, session_id)
+
+
+def _access_revoked() -> Dict:
+    return {'type': 'error', 'data': {'code': 'access_revoked', 'message': '当前会话不可访问'}}
+
+
+class LoginCheck(Protocol):
+    async def __call__(
+        self, transaction: AsyncSession | None = None, *, answer: tuple[str, str] | None = None,
+    ) -> bool: ...
+
+
+class AccessRevoked(PermissionError):
+    """The login was revoked before the operation could be committed."""
+
+
+class ConversationBusy(ValueError):
+    """A response for this conversation is still in progress."""
+
+
+class ConversationUnavailable(PermissionError):
+    """A follow-up must not recreate a chat deleted during generation."""
+
+
+class IdentityUnavailable(Exception):
+    """身份服务故障与明确撤权需要不同的失败终态。"""
+
+
+async def _check_login(check: LoginCheck | None, transaction: AsyncSession | None = None) -> None:
+    if check is None:
+        raise AccessRevoked
+    try:
+        allowed = await check(transaction)
+    except Exception as exc:
+        raise IdentityUnavailable from exc
+    if allowed is not True:
+        raise AccessRevoked
+
 
 async def _persist_run_async(
     *,
     session_id: str,
+    owner_id: str | None = None,
+    still_authorized: LoginCheck | None = None,
+    require_existing: bool = False,
     query: str,
     route: str,
     results: List[Dict],
@@ -47,20 +99,27 @@ async def _persist_run_async(
     from backend.repositories import EvidenceRepository, RunRepository, SessionRepository
 
     trace_id = str(uuid.uuid4())
+    scope = {} if owner_id is None else {'owner_id': owner_id}
     try:
         async with session_scope() as db:
+            if owner_id is not None:
+                await _check_login(still_authorized, db)
             session_repo = SessionRepository(db)
             run_repo = RunRepository(db)
             evidence_repo = EvidenceRepository(db)
 
-            # 1. 确保 Session 行存在（并发安全的 get-or-create）
-            await session_repo.get_or_create(session_id)
+            # 追问只能写入原会话，否则删除先提交时会把旧会话重新建回来。
+            if require_existing:
+                if await session_repo.get_owned(session_id, for_update=True, **scope) is None:
+                    raise ConversationUnavailable
+            else:
+                await session_repo.get_or_create(session_id, **scope)
 
             # 2. 建 Run 行，拿到自增 id
             run = await run_repo.create(
                 query=query,
                 session_id=session_id,
-                route=route, trace_id=trace_id,
+                route=route, trace_id=trace_id, **scope,
             )
 
             # 3. 批量写证据。bulk_insert 要求 chunk_id 字段名，
@@ -87,30 +146,39 @@ async def _persist_run_async(
                 session_id,
                 role="user",
                 content=query,
+                **scope,
             )
             await session_repo.append_message(
                 session_id,
                 role="assistant",
                 content=full_answer,
                 run_id=run.id,
+                **scope,
             )
 
             # 6. 收尾：把 run 标为 ok 并记录耗时
-            await run_repo.finish(
+            finished = await run_repo.finish(
                 run.id,
                 status="ok",
                 total_ms=total_ms,
                 first_token_ms=first_token_ms,
+                **scope,
             )
+            if not finished:
+                raise RuntimeError('Run was not finalized')
+    except (AccessRevoked, ConversationUnavailable, OwnershipError, IdentityUnavailable):
+        raise
     except Exception:
         async with session_scope() as check:
-            saved = await RunRepository(check).get_by_trace(trace_id)
+            saved = await RunRepository(check).get_by_trace(trace_id, **scope)
         if not saved or saved.status != 'ok' or saved.session_id != session_id:
             raise
     return trace_id
 
 
-async def _load_history_async(session_id: str, limit: Optional[int]) -> List[Dict[str, Any]]:
+async def _load_history_async(
+    session_id: str, limit: Optional[int], *, owner_id: str | None = None,
+) -> List[Dict[str, Any]]:
     """查无消息与无法读取消息是两个不同结果。"""
     from sqlalchemy import select
     from backend.db.models import Run
@@ -118,12 +186,13 @@ async def _load_history_async(session_id: str, limit: Optional[int]) -> List[Dic
     from backend.repositories import SessionRepository
 
     async with session_scope() as db:
-        rows = await SessionRepository(db).history(session_id, limit=limit)
+        scope = {} if owner_id is None else {'owner_id': owner_id}
+        rows = await SessionRepository(db).history(session_id, limit=limit, **scope)
         run_ids = [m.run_id for m in rows if m.run_id is not None]
         traces = dict((await db.execute(select(Run.id, Run.trace_id).where(
-            Run.session_id == session_id, Run.id.in_(run_ids)))).all()) if run_ids else {}
+            Run.owner_id == owner_id, Run.session_id == session_id, Run.id.in_(run_ids)))).all()) if run_ids else {}
         return [dict(role=m.role, content=m.content, timestamp=m.created_at.isoformat(),
-                     metadata={'run_id': m.run_id, 'trace_id': traces.get(m.run_id)} if m.run_id else {})
+                     metadata={'run_id': m.run_id, 'trace_id': traces[m.run_id]} if m.run_id in traces else {})
                 for m in rows]
 
 
@@ -183,15 +252,30 @@ class ChatService:
 
     def __init__(self):
         logger.info("初始化ChatService...")
-        self.vectordb = get_vectordb()
-        self.embedder = Embedder()
-        self.llm = LLMClient()
-        self.retriever = Retriever(self.vectordb, self.embedder, self.llm)
-
-        self.sessions: "OrderedDict[str, ConversationManager]" = OrderedDict()
-        self.resolvers: Dict[str, ReferenceResolver] = {}
-        self._active: set[str] = set()
+        self.sessions: OrderedDict[_CacheKey, ConversationManager] = OrderedDict()
+        self.resolvers: Dict[_CacheKey, ReferenceResolver] = {}
         logger.info("ChatService初始化完成")
+
+    @cached_property
+    def _active_by_id(self) -> dict[str, str | None]:
+        # 主键在所有归属范围内唯一，首次创建也按同一 ID 互斥。
+        return {}
+
+    def _busy(self, session_id: str, owner_id: str | None) -> bool:
+        if session_id not in self._active_by_id:
+            return False
+        if self._active_by_id[session_id] != owner_id:
+            raise OwnershipError('Session unavailable')
+        return True
+
+    @cached_property
+    def llm(self) -> LLMClient:
+        return LLMClient()
+
+    @cached_property
+    def retriever(self) -> Retriever:
+        # 私人聊天和历史读取不打开单机资料库。
+        return Retriever(get_vectordb(), Embedder(), self.llm)
 
     @staticmethod
     def ensure_session_id(session_id: Optional[str] = None) -> str:
@@ -199,14 +283,26 @@ class ChatService:
         因为可能要从数据库回填，而回填是 I/O，不能在同步方法里做。"""
         return session_id or str(uuid.uuid4())
 
-    async def _get_conversation(self, session_id: str) -> ConversationManager:
-        """取会话上下文：内存命中直接用，否则从 messages 表回填。"""
-        conversation = self.sessions.get(session_id)
-        if conversation is not None:
-            self.sessions.move_to_end(session_id)
-            return conversation
+    async def _get_conversation(
+        self, session_id: str, *, owner_id: str | None = None,
+    ) -> ConversationManager:
+        """冷读由 history 校验归属。热读也要在使用上下文前重新查库。"""
+        from backend.db.session import get_sessionmaker
+        from backend.repositories import SessionRepository
 
-        history = await _load_history_async(session_id, limit=_HISTORY_TURNS)
+        key = _cache_key(session_id, owner_id)
+        if key in self.sessions:
+            async with get_sessionmaker()() as db:
+                row = await SessionRepository(db).get_owned(session_id, owner_id=owner_id)
+            conversation = self.sessions.get(key)
+            if conversation is not None and (row is not None or not conversation.history):
+                self.sessions.move_to_end(key)
+                return conversation
+            self.sessions.pop(key, None)
+            self.resolvers.pop(key, None)
+
+        scope = {} if owner_id is None else {'owner_id': owner_id}
+        history = await _load_history_async(session_id, limit=_HISTORY_TURNS, **scope)
         loaded = ConversationManager(max_turns=_HISTORY_TURNS)
         for turn in history:
             if turn["role"] == "user":
@@ -216,10 +312,10 @@ class ChatService:
 
         # await 期间同一会话的另一个请求可能已经回填并开始写入，
         # 用 setdefault 保留先到的那份，不覆盖
-        conversation = self.sessions.setdefault(session_id, loaded)
-        self.sessions.move_to_end(session_id)
-        if session_id not in self.resolvers:
-            self.resolvers[session_id] = ReferenceResolver(conversation)
+        conversation = self.sessions.setdefault(key, loaded)
+        self.sessions.move_to_end(key)
+        if conversation is loaded:
+            self.resolvers[key] = ReferenceResolver(conversation)
         if history:
             logger.info(f"[{session_id}] 从数据库回填 {len(history)} 条历史消息")
 
@@ -236,28 +332,47 @@ class ChatService:
         enable_multi_query: bool = True,
         enable_rerank: bool = False,
         enable_hybrid: bool = True,
-        enable_citation: bool = True
+        enable_citation: bool = True,
+        *,
+        owner_id: str | None = None,
+        still_authorized: LoginCheck | None = None,
+        require_existing: bool = False,
     ) -> AsyncIterator[Dict]:
         """
         每次回答仅在消息及证据提交后发送 done。失败以 error 结束，客户端取消不补发成功。
         """
+        async def check_access() -> None:
+            if owner_id is None:
+                return
+            if use_retrieval:
+                raise AccessRevoked
+            await _check_login(still_authorized)
+
         session_id = self.ensure_session_id(session_id)
-        if session_id in self._active:
-            yield {'type': 'error', 'data': {'code': 'busy', 'message': '当前会话仍在处理，请稍后再试'}}
-            return
-        self._active.add(session_id)
+        key = _cache_key(session_id, owner_id)
+        scope = {} if owner_id is None else {'owner_id': owner_id}
+        acquired = False
         _t0 = time.monotonic()
         _first_token_time = None
         citations = []
-        trace_id = None
         stage = 'history'
         try:
-            conversation = await self._get_conversation(session_id)
-            resolver = self.resolvers[session_id]
+            await check_access()
+            if self._busy(session_id, owner_id):
+                yield {'type': 'error', 'data': {'code': 'busy', 'message': '当前会话仍在处理，请稍后再试'}}
+                return
+            self._active_by_id[session_id] = owner_id
+            acquired = True
+            conversation = await self._get_conversation(session_id, **scope)
+            resolver = self.resolvers[key]
+            if require_existing and not await identity.owns_chat(owner_id, session_id):
+                raise ConversationUnavailable
+            await check_access()
             yield {'type': 'connected', 'data': {'session_id': session_id}}
             stage = 'retrieval'
             # 1. 指代消解
             resolved_question = await asyncio.to_thread(resolver.resolve, question)
+            await check_access()
             yield {
                 "type": "resolved",
                 "data": {"original": question, "resolved": resolved_question}
@@ -411,6 +526,7 @@ class ChatService:
                 yield {"type": "retrieval_done", "data": {"num_documents": len(results)}}
 
             # 3. 流式生成答案
+            await check_access()
             yield {"type": "generation_start", "data": {"num_docs": len(results)}}
 
             conversation_context = conversation.get_context_for_llm(max_turns=4)
@@ -437,12 +553,15 @@ class ChatService:
 
             source = 'documents' if should_use_context else ('general' if use_retrieval else 'disabled')
             cite = enable_citation and should_use_context
+            await check_access()
             if cite:
                 stream = self._stream_with_citations(resolved_question, results, conversation_context)
             else:
                 stream = self._stream_smart(resolved_question, results, conversation_context)
             async with aclosing(stream):
                 async for event in stream:
+                    # SDK 读取或客户端消费上一段时都可能发生退出。
+                    await check_access()
                     if event['type'] == '_citations':
                         citations = event['data']
                         continue
@@ -450,21 +569,34 @@ class ChatService:
                         _first_token_time = time.monotonic()
                     full_answer += event['data']['content']
                     yield event
+                    await check_access()
             if not full_answer.strip():
                 raise RuntimeError('empty generation')
             if citations:
                 yield {'type': 'citations', 'data': {'citations': citations}}
 
             stage = 'persistence'
+            await check_access()
             trace_id = await _persist_run_async(
                 session_id=session_id, query=question, route='citation' if cite else 'smart',
                 results=results, full_answer=full_answer, citations=citations,
                 total_ms=int((time.monotonic() - _t0) * 1000),
                 first_token_ms=int((_first_token_time - _t0) * 1000),
+                still_authorized=still_authorized, require_existing=require_existing,
+                **scope,
             )
+            await check_access()
             conversation.add_user_message(question)
             conversation.add_assistant_message(full_answer)
+            stage = 'complete'
             yield {'type': 'done', 'data': {'success': True, 'trace_id': trace_id, 'source': source}}
+        except ConversationUnavailable:
+            yield {'type': 'error', 'data': {'code': 'conversation_unavailable', 'message': '当前对话不可用'}}
+        except (AccessRevoked, OwnershipError):
+            yield _access_revoked()
+        except IdentityUnavailable:
+            logger.warning('Identity unavailable during %s', stage)
+            yield {'type': 'error', 'data': {'code': 'identity_unavailable', 'message': '暂时无法核实登录状态'}}
         except Exception as exc:
             logger.warning('Answer interrupted at %s: %s', stage, type(exc).__name__)
             messages = {'history': '会话历史读取失败，请稍后重试',
@@ -473,11 +605,12 @@ class ChatService:
                         'persistence': '回答已生成，但未确认保存，请核对会话历史'}
             yield {'type': 'error', 'data': {'code': stage, 'message': messages[stage]}}
         finally:
-            self._active.discard(session_id)
+            if acquired:
+                del self._active_by_id[session_id]
             # 取消可能恰逢 COMMIT；下轮从权威存储读回，不沿用未确认状态。
-            if stage == 'persistence' and trace_id is None:
-                self.sessions.pop(session_id, None)
-                self.resolvers.pop(session_id, None)
+            if stage == 'persistence':
+                self.sessions.pop(key, None)
+                self.resolvers.pop(key, None)
 
     async def _stream_smart(self, question, results, conversation_context):
         tokens = _sync_generator_to_async(lambda: self.llm.answer_smart_stream(
@@ -524,11 +657,17 @@ class ChatService:
         if citations:
             yield {'type': '_citations', 'data': citations}
 
-    async def get_session_history(self, session_id: str) -> List[Dict[str, Any]]:
+    async def get_session_history(
+        self, session_id: str, *, owner_id: str | None = None,
+    ) -> List[Dict[str, Any]]:
         """完整会话历史，以数据库为准。重启后仍可读（验收 C5）。"""
-        return await _load_history_async(session_id, limit=None)
+        scope = {} if owner_id is None else {'owner_id': owner_id}
+        return await _load_history_async(session_id, limit=None, **scope)
 
-    async def clear_session(self, session_id: str) -> bool:
+    async def clear_session(
+        self, session_id: str, *, owner_id: str | None = None,
+        still_authorized: LoginCheck | None = None,
+    ) -> bool:
         """删除会话：内存与数据库都清。返回是否存在过。
 
         数据库里 messages 随 sessions 级联删除；runs.session_id 是
@@ -537,17 +676,21 @@ class ChatService:
         from backend.db.session import session_scope
         from backend.repositories import SessionRepository
 
-        if session_id in self._active:
-            raise ValueError('会话处理中，请稍后再清空')
-        self._active.add(session_id)
+        if self._busy(session_id, owner_id):
+            raise ConversationBusy('会话处理中，请稍后再清空')
+        self._active_by_id[session_id] = owner_id
         try:
-            in_memory = self.sessions.pop(session_id, None) is not None
-            self.resolvers.pop(session_id, None)
+            key = _cache_key(session_id, owner_id)
+            scope = {} if owner_id is None else {'owner_id': owner_id}
             async with session_scope() as db:
-                in_db = await SessionRepository(db).clear(session_id)
+                if owner_id is not None:
+                    await _check_login(still_authorized, db)
+                in_db = await SessionRepository(db).clear(session_id, **scope)
+            in_memory = self.sessions.pop(key, None) is not None
+            self.resolvers.pop(key, None)
             return in_memory or in_db
         finally:
-            self._active.discard(session_id)
+            del self._active_by_id[session_id]
 
     async def count_active_sessions(self, within_seconds: int = 3600) -> int:
         """近期活跃会话数，以数据库为准；数据库不可用时退回内存计数。"""
@@ -559,7 +702,7 @@ class ChatService:
                 return await SessionRepository(db).count_active(within_seconds)
         except Exception:
             logger.warning("统计活跃会话失败，退回内存计数", exc_info=True)
-            return len(self.sessions)
+            return sum(isinstance(key, str) for key in self.sessions)
 
 
 # 全局单例

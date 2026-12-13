@@ -15,12 +15,18 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import selectinload
 
-from ..db.models import Run, RunStep, ToolCall, utcnow
+from ..db.models import Run, RunStep, ToolCall, User, utcnow
 from .base import BaseRepository
+from .sessions import OwnershipError, SessionRepository, owned_by
 
 # 终态集合。running 之外的状态都表示这次执行已经结束。
 # 不用枚举类型：M3 会扩展状态集合，而 PG 的 ALTER TYPE 需要一次迁移。
 TERMINAL_STATUSES = frozenset({"ok", "error", "cancelled", "no_answer"})
+
+
+def _owned(owner_id: str | None):
+    # A detached run still retains its original owner.
+    return owned_by(Run.owner_id, owner_id)
 
 
 class RunRepository(BaseRepository):
@@ -33,16 +39,26 @@ class RunRepository(BaseRepository):
         trace_id: Optional[str] = None,
         session_id: Optional[str] = None,
         route: Optional[str] = None,
+        owner_id: str | None = None,
     ) -> Run:
         """新建一条 running 状态的 run，返回已带 id 的对象。
 
         trace_id 不传则生成。允许传入是为了让调用方能先把 trace_id 写进
         日志与 SSE 事件，再落库 —— 出错时日志里的 id 和库里的对得上。
         """
+        if session_id is not None:
+            parent = await SessionRepository(self.session).get_owned(session_id, owner_id=owner_id)
+            if parent is None:
+                raise OwnershipError('Session unavailable')
+        elif owner_id is not None:
+            active = select(User.id).where(User.id == owner_id, User.active.is_(True)).with_for_update(read=True)
+            if await self.session.scalar(active) is None:
+                raise OwnershipError('Inactive or unknown owner')
         run = Run(
             trace_id=trace_id or str(uuid.uuid4()),
             query=query,
             session_id=session_id,
+            owner_id=owner_id,
             route=route,
             status="running",
         )
@@ -61,6 +77,7 @@ class RunRepository(BaseRepository):
         prompt_tokens: Optional[int] = None,
         completion_tokens: Optional[int] = None,
         error: Optional[str] = None,
+        owner_id: str | None = None,
     ) -> bool:
         """标记 run 结束。返回是否命中了一行。
 
@@ -90,9 +107,15 @@ class RunRepository(BaseRepository):
             values["error"] = error
 
         result = await self.session.execute(
-            update(Run).where(Run.id == run_id).values(**values)
+            update(Run).where(Run.id == run_id, _owned(owner_id)).values(**values)
+            .execution_options(synchronize_session='fetch')
         )
         return result.rowcount > 0
+
+    async def _require_run(self, run_id: int, owner_id: str | None) -> None:
+        row = select(Run.id).where(Run.id == run_id, _owned(owner_id)).with_for_update(read=True)
+        if await self.session.scalar(row) is None:
+            raise OwnershipError('Run unavailable')
 
     async def add_step(
         self,
@@ -102,6 +125,7 @@ class RunRepository(BaseRepository):
         node: str,
         ms: Optional[int] = None,
         state_snapshot: Optional[Dict[str, Any]] = None,
+        owner_id: str | None = None,
     ) -> RunStep:
         """追加一个执行节点。
 
@@ -109,6 +133,7 @@ class RunRepository(BaseRepository):
         **这里故意不捕获**。同一个 seq 写两次是编排层的 bug，
         吞掉它只会让轨迹静默缺失一步，而轨迹完整性正是本项目的卖点。
         """
+        await self._require_run(run_id, owner_id)
         step = RunStep(
             run_id=run_id,
             seq=seq,
@@ -133,6 +158,7 @@ class RunRepository(BaseRepository):
         ms: Optional[int] = None,
         ok: bool = True,
         idempotency_key: Optional[str] = None,
+        owner_id: str | None = None,
     ) -> ToolCall:
         """记录一次工具调用。
 
@@ -141,6 +167,7 @@ class RunRepository(BaseRepository):
         两个请求会同时查空、同时执行。键的组成与正确的执行模式见
         docs/decisions/ADR-003-tool-call-idempotency-key.md，M3 落地。
         """
+        await self._require_run(run_id, owner_id)
         call = ToolCall(
             run_id=run_id,
             seq=seq,
@@ -155,7 +182,7 @@ class RunRepository(BaseRepository):
         await self.session.flush()
         return call
 
-    async def get_by_trace(self, trace_id: str) -> Optional[Run]:
+    async def get_by_trace(self, trace_id: str, *, owner_id: str | None = None) -> Optional[Run]:
         """按 trace_id 取完整轨迹。M4 面板回放的数据源。
 
         **三个集合关系用 selectinload 而非 joinedload。**
@@ -169,7 +196,7 @@ class RunRepository(BaseRepository):
         """
         result = await self.session.execute(
             select(Run)
-            .where(Run.trace_id == trace_id)
+            .where(Run.trace_id == trace_id, _owned(owner_id))
             .options(
                 selectinload(Run.steps),
                 selectinload(Run.tool_calls),
@@ -178,7 +205,7 @@ class RunRepository(BaseRepository):
         )
         return result.scalar_one_or_none()
 
-    async def list_recent(self, limit: int = 20) -> Sequence[Run]:
+    async def list_recent(self, limit: int = 20, *, owner_id: str | None = None) -> Sequence[Run]:
         """最近的 run，倒序。面板列表用。
 
         **不预加载关联**：列表页只显示 trace_id、状态、耗时这些标量字段，
@@ -186,11 +213,11 @@ class RunRepository(BaseRepository):
         get_by_trace —— 这个区分是故意的，不是遗漏。
         """
         result = await self.session.execute(
-            select(Run).order_by(desc(Run.created_at)).limit(limit)
+            select(Run).where(_owned(owner_id)).order_by(desc(Run.created_at)).limit(limit)
         )
         return result.scalars().all()
 
-    async def list_unfinished(self, older_than: datetime) -> Sequence[Run]:
+    async def list_unfinished(self, older_than: datetime, *, owner_id: str | None = None) -> Sequence[Run]:
         """仍是 running 且早于给定时间的 run。
 
         用途是进程崩溃后的清理：这些 run 的 finish() 永远不会被调用，
@@ -199,16 +226,16 @@ class RunRepository(BaseRepository):
         """
         result = await self.session.execute(
             select(Run)
-            .where(Run.status == "running", Run.created_at < older_than)
+            .where(_owned(owner_id), Run.status == "running", Run.created_at < older_than)
             .order_by(Run.created_at)
         )
         return result.scalars().all()
 
-    async def count_by_status(self) -> Dict[str, int]:
+    async def count_by_status(self, *, owner_id: str | None = None) -> Dict[str, int]:
         """各状态的 run 数量。供 /stats 与面板顶部统计用。"""
         from sqlalchemy import func
 
         result = await self.session.execute(
-            select(Run.status, func.count()).group_by(Run.status)
+            select(Run.status, func.count()).where(_owned(owner_id)).group_by(Run.status)
         )
         return {status: count for status, count in result.all()}
