@@ -2,15 +2,15 @@
 
 ## 当前位置 · 2026-12-13
 
-[第二版路线](docs/ROADMAP.md)生效。M2.5 与 V1 至 V5 原有 90 个文件已在本地分 23 次中文提交，范围为 99efcf6..584bead。所有者确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html) 定稿，[潮页](DESIGN.md) 成为后续界面基线。2026-12-13 授权启动 M3A，逐单元完成详规、反例、实施、验证、审查、修复和交接。未迁移在用库，未部署或推送。
+[第二版路线](docs/ROADMAP.md)生效。M2.5 与 V1 至 V5 的 23 笔提交已推送至 origin/codex/m2.5-trust-baseline，远端核对到 584bead。原 37 个文件分八笔提交至 b823579。后续提交保留本地。未改 main、未迁移在用库、未部署。
 
-本轮最终回归中后端 722 项、前端 90 项、Vue 类型检查、临时构建与登录原型 8 组浏览器检查通过。另有 PostgreSQL 事务专项和 Chrome 双账号重启联测。详情及未验项见[审查记录](docs/reviews/2026-12-13-M3A-06.md)。
+M3A-06 已完成本地联合验收。后端 725 项、前端 141 项、类型与构建、正式登录八组浏览器检查、临时库双账号和进程重启通过。详见[界面复验](docs/reviews/2026-12-13-M3A-06-ui.md)和[身份审查](docs/reviews/2026-12-13-M3A-06.md)。
 
 ## 下一步：唯一当前队列
 
-**M3A-06 进行中，登录 V1 待看稿。** [身份详规](docs/plans/M3A-06-identity.md) · [登录样稿](docs/prototypes/DeepBlue-Brain-login-v1.html) · [身份决策](docs/decisions/ADR-008-local-identity.md) · [审查和复验](docs/reviews/2026-12-13-M3A-06.md)。已接入服务端身份、退出失效、私人聊天和独立运行归属。旧行保持未归属。登录模式下只支持显式关闭检索的私人问答，禁止读取单机 local 和摄入任务。正式 Vue 仍使用现有单机界面。
+**M3A-07 库成员、文档范围与撤权。** 先详规和可操作样稿，完成后进入 08 版本预览与任务管理。真实资料归属迁移需另行批准。
 
-按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)先确认登录 V1 的登录、帮助、退出、过期及失败恢复范围。获页面实现授权后，从详规 06.4 的客户端反例开始。退出后必须清空私有状态并拒绝迟到响应。确认前不改正式界面。完成 06 联合验收后自动转 07 库成员、文档范围与撤权，再进入 08 版本预览与任务管理。真实资料归属迁移需另行批准。
+所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html) 视觉基线和[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 的正式实现范围。账号登录后进入现有问答与日志。单机 local、未归属数据和旧摄入任务均不向账号开放。新增页面按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)执行。
 
 **M2.5 本地隔离验收通过。** [01 恢复](docs/plans/M2.5-01-baseline.md) · [02 解析](docs/plans/M2.5-02-extraction.md) · [03 迁移](docs/plans/M2.5-03-schema.md) · [04 版本发布](docs/plans/M2.5-04-publication.md) · [05 可靠流](docs/plans/M2.5-05-stream.md) · [联合审查](docs/reviews/2026-12-12-M2.5.md)。当时后端 605、前端 90 通过。替身不代表真实模型效果。存量恢复和迁移未放行。
 

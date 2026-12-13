@@ -1,12 +1,12 @@
-# 交接 · 2026-12-13 · M3A-06 登录 V1 待看稿
+# 交接 · 2026-12-13 · M3A-06 正式登录已联测
 
 [当前队列](../../STATUS.md) · [身份详规](../plans/M3A-06-identity.md) · [登录 V1](../prototypes/DeepBlue-Brain-login-v1.html) · [审查与复验](../reviews/2026-12-13-M3A-06.md) · [ADR-008](../decisions/ADR-008-local-identity.md)。
 
-## 先看稿
+## 下一步
 
-所有者已确认 [V5 工作区](../prototypes/DeepBlue-Brain-v5.html) 和[潮页视觉基线](../../DESIGN.md)。登录 V1 可直接本地打开，只输入示例数据。试用「填入示例账号」进入，检查过期、断网、退出未确认及重试。切换海图蓝和松墨绿，核对手绘开关与窄屏。样稿里的示例账号、示例欢迎页和故障模拟仅供看稿。
+所有者已确认 [V5 工作区](../prototypes/DeepBlue-Brain-v5.html) 和[登录 V1](../prototypes/DeepBlue-Brain-login-v1.html)，授权继续 M3A。下一项 07 是知识库成员、资料范围与撤权。随后 08 做预览、版本和任务管理。新界面按[工作协议](../plans/PROTOCOL.md#界面确认关卡)逐页看稿。
 
-正式 Vue 未修改。根据所有者逐页先看稿的要求，明确确认登录 V1 的登录、帮助、过期、退出和失败恢复后，按详规 06.4 从反例开始。新工作区状态另行看稿。整体 06 联合验收后续 07 和 08。
+正式入口 [App.vue](../../frontend-vue/src/App.vue) 与 [useIdentity.ts](../../frontend-vue/src/composables/useIdentity.ts) 核对模式、身份与退出状态。登录后 [WorkspaceView.vue](../../frontend-vue/src/WorkspaceView.vue) 复用旧版深色问答与运行日志。账号模式只问通用问题，单机保留三栏。中断后按已知会话核对原结果，未知 ID 仍需 M3B 历史列表。见[登录与私聊复验](../reviews/2026-12-13-M3A-06-ui.md)。
 
 ## 从哪里读代码
 
@@ -17,6 +17,6 @@
 
 ## 状态和复现
 
-此前 90 个文件分 23 次中文提交，最后为 584bead。当前分支为 codex/m2.5-trust-baseline。本轮 V5 定稿记录及 M3A-06 新增工程与文档在工作区，先查 git status 和未跟踪文件。没有推送或合并。按[本轮审查](../reviews/2026-12-13-M3A-06.md)复验。临时浏览器和数据库联测地址不作为运行入口。
+此前 23 次中文提交已推送到 origin/codex/m2.5-trust-baseline，核对至 584bead。新提交保留本地。按[登录与私聊复验](../reviews/2026-12-13-M3A-06-ui.md)及 README 重建临时环境。联测地址随进程结束失效。
 
 历史证据参见 [M2.5 审查](../reviews/2026-12-12-M2.5.md)、[版本发布决策](../decisions/ADR-007-document-publication.md)、[课程初稿](../course/DeepBlue-Brain-企业专业实务-初稿.docx)。报告继续区分本地替身、正式功能和未验证目标。

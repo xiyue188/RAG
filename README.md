@@ -271,20 +271,22 @@ npm run dev
 
 #### 可选的 M3A-06 身份联测
 
-上面的 Vue 启动流程仍对应无账号的单机环境。[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 是离线样稿，只用示例账号。登录服务可独立联测，正式页面尚未接入。使用隔离的全新数据库并停止旧服务，完成上文迁移后，在同一个 PowerShell 窗口运行以下命令。不要使用个人库存或真实口令。
+正式 Vue 通过 `GET /api/v1/auth/mode` 区分单机与账号模式。浏览器访问的来源必须和 `AUTH_ORIGIN` 完全一致。使用隔离的全新数据库并停止旧服务，完成上文迁移后，在同一个 PowerShell 窗口运行以下命令。不要使用个人库存或真实口令。[离线样稿](docs/prototypes/DeepBlue-Brain-login-v1.html) 的示例账号不能用于真实登录。
 
 ```powershell
-$env:AUTH_ORIGIN = 'http://127.0.0.1:8000'
+$env:AUTH_ORIGIN = 'http://127.0.0.1:3000'
 $env:AUTH_ALLOW_LOCAL_HTTP = 'true'
 python -m scripts.create_user reader
 if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 }
 ```
 
-终端隐藏输入两次 15 至 128 字符的口令。开户仅创建普通用户。回环 HTTP 仅供隔离本机使用。已有账号却漏配来源时，服务拒绝匿名业务访问。切换模式先停写并重启。禁用或删除配置不会授予旧资料访问权。
+另开终端进入 `frontend-vue`，运行 `npm run dev -- --host 127.0.0.1 --strictPort`，访问 `http://127.0.0.1:3000`。Vite 代理 `/api` 到本机 8000 端口。终端隐藏输入两次 15 至 128 字符的口令。开户仅创建普通用户。回环 HTTP 仅供隔离本机使用。已有账号却漏配来源时，服务拒绝匿名业务访问。切换模式先停写并重启。禁用或删除配置不会授予旧资料访问权。
 
 身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。登录模式只开放个人历史、清空、阈值和显式 `use_retrieval=false` 的 POST 问答及 POST SSE。新问题省略 session_id，追问使用服务端返回的 ID。清空会话保留本人的运行记录和原问题。知识库授权仍待 M3A-07。联测使用替身，实际启动后发送问题可能调用配置的真实模型。
 
 在仓库根运行 `python -m pytest tests/test_identity_access.py tests/test_readiness.py -q` 可离线验证，不需手动开户。参见 [ADR-008](docs/decisions/ADR-008-local-identity.md)。
+
+浏览器回归使用可被 Node 加载的 Playwright 和 Chromium，按需指定 `CHROME_PATH` 和 `TEST_PYTHON`。在 `frontend-vue` 运行 `npm run build`、`node tests/startup.cjs`、`node tests/login-view.mjs` 和 `node tests/identity-browser.cjs`。最后一项只在 `.tmp/identity-e2e-*` 中创建合成数据，启动并重启回环服务，替换模型后核对追踪编号，退出时停止服务。整个过程不需要真实模型密钥。网页中的清空本页只开启新问答，服务端记录保留。未确认退出时先重试，再交给下一位使用者。
 
 ### 4. Docker 启动（单副本）
 
