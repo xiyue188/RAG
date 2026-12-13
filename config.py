@@ -84,6 +84,10 @@ DATABASE_URL = os.getenv(
 # 因此所有依赖 Redis 的功能都必须有降级路径 ——
 # 限流降级为进程内计数，缓存降级为穿透，锁降级为无锁。
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+# One trusted browser origin. Plain HTTP is only allowed on explicit local loopback.
+AUTH_ORIGIN = os.getenv("AUTH_ORIGIN", "").strip() or None
+AUTH_ALLOW_LOCAL_HTTP = get_bool("AUTH_ALLOW_LOCAL_HTTP")
+
 REDIS_ENABLED = get_bool("REDIS_ENABLED", True)
 
 # 缓存 TTL（秒）

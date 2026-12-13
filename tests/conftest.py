@@ -22,7 +22,7 @@ import pytest_asyncio
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # 集合阶段就会 import config；不能等到 fixture 才隔离本机配置。
-os.environ.update(HF_HUB_OFFLINE="1", LOG_DIR="", REDIS_ENABLED="false",
+os.environ.update(AUTH_ORIGIN="", AUTH_ALLOW_LOCAL_HTTP="false", HF_HUB_OFFLINE="1", LOG_DIR="", REDIS_ENABLED="false",
                   DATABASE_URL="sqlite+aiosqlite:///:memory:")
 for provider in ("OPENAI", "ANTHROPIC", "ZHIPU", "QWEN"):
     os.environ.pop(f"{provider}_API_KEY", None)
