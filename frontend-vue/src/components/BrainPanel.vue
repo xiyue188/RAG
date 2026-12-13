@@ -18,7 +18,7 @@
     </div>
 
     <!-- Relevance Gauge (纯 SVG，无第三方依赖) -->
-    <div class="p-4 border-b border-deep-800 bg-deep-950/30">
+    <div v-if="!privateChat" class="p-4 border-b border-deep-800 bg-deep-950/30">
       <div class="flex items-center justify-between mb-2">
         <span class="text-slate-400 tracking-widest text-sm">Top-1 相关性</span>
         <Cpu :size="18" class="text-slate-600" />
@@ -99,7 +99,9 @@
         <dl v-if="answer?.status" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2">
           <dt>状态</dt><dd>{{ ANSWER_STATUS[answer.status] }}</dd>
           <dt>来源</dt><dd>{{ answer.source ? ANSWER_SOURCE[answer.source] : '未确认' }}</dd>
-          <dt>引用</dt><dd>{{ answer.status === 'complete' ? answer.citations?.length ?? 0 : '未确认' }}</dd>
+          <template v-if="!privateChat">
+            <dt>引用</dt><dd>{{ answer.status === 'complete' ? answer.citations?.length ?? 0 : '未确认' }}</dd>
+          </template>
           <dt>追踪 ID</dt><dd class="break-all select-all text-neon-blue">{{ answer.traceId || '未确认' }}</dd>
         </dl>
         <p v-else>暂无问答记录</p>
@@ -116,6 +118,7 @@ import type { LogEntry, Message } from '@/types';
 import { useThresholds } from '@/composables/useThresholds';
 
 interface Props {
+  privateChat?: boolean;
   logs: LogEntry[];
   currentRelevance: number;
   /** relevance 的计算依据，决定这个百分比的物理含义 */
@@ -146,7 +149,7 @@ const gaugeArcLength = computed(() => (157 * relevancePercent.value) / 100);
 // 阈值从后端拉取，**不在此处硬编码**。
 // 此前这里写死 50 / 35 并附注释"与后端 config 对齐" —— 而后端实际用的是
 // 0.75，注释在阈值被校准后就过期了，且 ChatPanel 写的是另一个值。
-const { tierOf } = useThresholds();
+const { tierOf } = useThresholds(!props.privateChat);
 
 const gaugeColor = computed(() => {
   switch (tierOf(props.currentRelevance)) {

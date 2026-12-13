@@ -51,8 +51,11 @@ async function fetchOnce(): Promise<void> {
   return inflight;
 }
 
-export function useThresholds() {
-  onMounted(fetchOnce);
+export function useThresholds(enabled = true) {
+  const refresh = async () => {
+    if (enabled) await fetchOnce();
+  };
+  onMounted(refresh);
 
   /**
    * 相关性的三档判定。颜色由调用方决定，这里只回答"属于哪一档"。
@@ -67,5 +70,5 @@ export function useThresholds() {
     return 'insufficient';
   };
 
-  return { thresholds, loaded, tierOf, refresh: fetchOnce };
+  return { thresholds, loaded, tierOf, refresh };
 }

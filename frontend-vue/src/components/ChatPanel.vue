@@ -18,7 +18,7 @@
       <button
         @click.stop="$emit('toggleRag')"
         :aria-pressed="isRagEnabled"
-        :disabled="isThinking"
+        :disabled="isThinking || privateChat"
         :class="[
           'flex items-center gap-2 px-3 py-2 rounded-full border transition-colors disabled:opacity-60',
           isRagEnabled
@@ -101,14 +101,14 @@
           <!-- 末尾来源列表：正文只留紧凑角标，文件名集中在这里，
                避免同一来源在正文中反复出现长文本 -->
           <div
-            v-if="msg.role === 'ai' && msg.citationDetails?.length"
+            v-if="msg.role === 'ai' && citationsFor(msg)?.length"
             class="mt-3 pt-2 border-t border-deep-800/80 space-y-1"
           >
             <div class="text-[0.65rem] uppercase tracking-wider text-slate-600 font-mono mb-1">
               引用来源
             </div>
             <div
-              v-for="detail in msg.citationDetails"
+              v-for="detail in citationsFor(msg)"
               :key="detail.number ?? detail.chunkId"
               class="flex items-center gap-2 text-xs cursor-pointer group"
               @click.stop="handleSourceListClick($event, detail, msg)"
@@ -180,7 +180,7 @@
         <!-- flex-col + 内容区 flex-1 是关键：卡片有 maxHeight 约束时，
              只有这样内容区才会收缩并出现滚动条，否则内容溢出被裁掉。 -->
         <div
-          v-if="activeCitation"
+          v-if="!privateChat && activeCitation"
           class="fixed z-[9999] w-[384px] max-w-[calc(100vw-24px)] flex flex-col bg-deep-900 border border-neon-blue/40 rounded-lg shadow-2xl shadow-black/60 overflow-hidden"
           :style="cardPositionStyle"
           @click.stop
@@ -309,9 +309,6 @@ import {
 } from '@/utils/markdown';
 import { useThresholds } from '@/composables/useThresholds';
 
-// 阈值的唯一真相源是后端 config.py，启动时拉一次
-const { tierOf } = useThresholds();
-
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface ChunkInfo {
@@ -320,6 +317,7 @@ interface ChunkInfo {
 }
 
 interface Props {
+  privateChat?: boolean;
   messages: Message[];
   isRagEnabled: boolean;
   isThinking: boolean;
@@ -354,6 +352,8 @@ interface ActiveCitation {
 
 const props = defineProps<Props>();
 const emit = defineEmits<Emits>();
+const { tierOf } = useThresholds(!props.privateChat);
+const citationsFor = (msg: Message) => props.privateChat ? undefined : msg.citationDetails;
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
@@ -530,7 +530,7 @@ const highlightedParts = computed<HighlightPart[]>(() => {
 
 /** 按编号取 citation 明细 */
 const detailByNumber = (msg: Message, n: number): CitationDetail | undefined =>
-  msg.citationDetails?.find((d, i) => (d.number ?? i + 1) === n);
+  citationsFor(msg)?.find((d, i) => (d.number ?? i + 1) === n);
 
 /**
  * 渲染 AI 消息为 HTML（已净化），角标内联为 <sup data-citation>。
@@ -539,7 +539,7 @@ const detailByNumber = (msg: Message, n: number): CitationDetail | undefined =>
  * 不做缓存以避免流式时显示滞后。
  */
 const renderAiMessage = (msg: Message): string =>
-  renderMarkdown(msg.content, msg.citationDetails?.map((c, i) => c.number ?? i + 1) ?? []);
+  renderMarkdown(msg.content, citationsFor(msg)?.map((c, i) => c.number ?? i + 1) ?? []);
 
 /** 事件委托：点击正文中的角标 */
 const handleMarkdownClick = (event: MouseEvent, msg: Message) => {

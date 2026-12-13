@@ -6,7 +6,7 @@ import { useSSEStream } from './useSSEStream';
 /**
  * 文档管理 Composable
  */
-export function useDocuments(logs: Ref<LogEntry[]>) {
+export function useDocuments(logs: Ref<LogEntry[]>, loadLocal = true) {
   const files: Ref<KnowledgeFile[]> = ref([]);
   const isUploading = ref(false);
   const uploadProgress = ref(0);
@@ -225,9 +225,7 @@ export function useDocuments(logs: Ref<LogEntry[]>) {
   };
 
   // 组件挂载时加载文档
-  onMounted(() => {
-    loadDocuments();
-  });
+  if (loadLocal) onMounted(loadDocuments);
 
   return {
     files,
