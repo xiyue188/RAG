@@ -1,27 +1,12 @@
-"""文档管理服务
-
-把 `routes.py` 里的文档列举/取切片/删除/统计搬到这里。搬的理由不是
-"分层好看"，而是三条具体的问题：
-
-1. **领域数据的变换发生在协议层。** `routes.py` 里有 60 行"按文件分组
-   chunk"的逻辑 —— 换成 CLI 一字不变，它不是 HTTP 的事。想写个
-   `scripts/list_documents.py` 就得抄一遍。
-2. **每个请求新建一次 `VectorDB()`。** ChromaDB 客户端该是进程级单例，
-   每请求新建等于重复初始化 —— 与 `db/session.py` 里反复强调的
-   "engine 必须单例"是同一个错误，只是这次发生在向量库上。
-3. **全部是同步阻塞调用跑在 `async def` 里。** 其中列举文档那条会拉全库
-   正文，随语料线性增长；期间整个进程对所有请求失去响应，
-   包括 Docker 的健康检查。
-
-因此本模块的每个方法都 `await asyncio.to_thread(...)`：ChromaDB 的
-Python 客户端是同步的，扔进线程池才不会占住事件循环。
-"""
+"""SQL 决定活动版本；仅预览时在线程池按版本读取 Chroma 正文。"""
 
 from __future__ import annotations
 
 import asyncio
 from typing import Any, Dict, List, Optional
 
+import config
+from backend.services.publication import catalog, retire
 from rag import DocumentIngestion, Embedder, VectorDB
 from rag.logger import get_logger
 
@@ -38,64 +23,9 @@ def get_vectordb() -> VectorDB:
     """
     global _vectordb
     if _vectordb is None:
-        _vectordb = VectorDB()
+        _vectordb = VectorDB(collection_name=config.PUBLISHED_COLLECTION)
     return _vectordb
 
-
-def group_chunks_by_file(
-    ids: List[str],
-    documents: List[str],
-    metadatas: List[Dict[str, Any]],
-    *,
-    include_chunks: bool,
-) -> List[Dict[str, Any]]:
-    """把扁平的 chunk 列表按来源文件聚成文档列表。
-
-    **纯函数，不碰 I/O** —— 因此可以直接单测，不需要起 ChromaDB。
-    这正是把它从 HTTP 端点里搬出来的收益：原先它嵌在 `routes.py` 的
-    `try` 块里，只能靠起服务发请求才能验证。
-
-    `include_chunks=False` 时不返回正文，只给计数。两个分支在原先的
-    `routes.py` 里是两段几乎重复的代码，这里合并成一处 ——
-    重复的分组逻辑是漂移的温床。
-
-    参数:
-        ids / documents / metadatas: ChromaDB `get()` 的三个平行列表。
-            `documents` 允许为空列表（`include=["metadatas"]` 时）。
-        include_chunks: 是否带上每个切片的正文。
-
-    返回:
-        [{file, category, chunks, chunk_count}, ...]
-    """
-    # documents 可能为空（只取 metadata 时），用 None 补齐以便 zip
-    contents: List[Optional[str]] = list(documents) if documents else [None] * len(ids)
-
-    grouped: Dict[str, Dict[str, Any]] = {}
-    for chunk_id, content, metadata in zip(ids, contents, metadatas):
-        metadata = metadata or {}
-        file = metadata.get("file", "unknown")
-
-        if file not in grouped:
-            grouped[file] = {
-                "file": file,
-                "category": metadata.get("category", "unknown"),
-                "chunks": [] if include_chunks else None,
-                "chunk_count": 0,
-            }
-
-        entry = grouped[file]
-        entry["chunk_count"] += 1
-        if include_chunks:
-            entry["chunks"].append({
-                "id": chunk_id,
-                "content": content or "",
-                # 序号是"该文件内的第几块"，按加入顺序定 ——
-                # 不用 metadata 里的 seq：那是摄入时写的，
-                # 而这里要的是当前这批结果内的位置
-                "index": len(entry["chunks"]),
-            })
-
-    return list(grouped.values())
 
 
 class DocumentService:
@@ -106,106 +36,53 @@ class DocumentService:
         self._vectordb = vectordb or get_vectordb()
 
     async def list_documents(self, include_chunks: bool = False) -> List[Dict[str, Any]]:
-        """列出全部文档。
+        rows = await catalog()
+        result = []
+        for name, version in rows:
+            result.append(dict(file=name, category='uploaded', document_id=version.document_id,
+                               version_id=version.id, chunk_count=version.chunk_count,
+                               chunks=await self._chunks(version) if include_chunks else None))
+        return result
 
-        `include_chunks=True` 会拉全库正文，代价随语料线性增长 ——
-        默认关闭，前端按需再调 `get_chunks`。
-        """
-        include = ["metadatas", "documents"] if include_chunks else ["metadatas"]
+    async def _chunks(self, version):
+        def fetch():
+            raw = self._vectordb.get_collection().get(
+                where={'version_id': version.id}, include=['documents', 'metadatas'])
+            rows = sorted(zip(raw['ids'], raw['documents'], raw['metadatas'], strict=True),
+                          key=lambda row: row[2]['seq'])
+            if len(rows) != version.chunk_count or any(
+                meta['seq'] != i or key != f'{version.id}_chunk_{i}'
+                or meta.get('version_id') != version.id or not text or not text.strip()
+                for i, (key, text, meta) in enumerate(rows)
+            ):
+                raise RuntimeError('活动版本缺少切片，请检查索引')
+            return [dict(id=key, content=text, index=meta['seq']) for key, text, meta in rows]
+        return await asyncio.to_thread(fetch)
 
-        def _fetch() -> Dict[str, Any]:
-            collection = self._vectordb.get_collection()
-            return collection.get(include=include)
+    async def get_chunks(self, file_name: str, expected_version: Optional[str] = None) -> List[Dict[str, Any]]:
+        rows = await catalog(file_name)
+        if expected_version is not None and (not rows or rows[0][1].id != expected_version):
+            raise ValueError('文档版本已变更，请刷新后重试')
+        return await self._chunks(rows[0][1]) if rows else []
 
-        results = await asyncio.to_thread(_fetch)
-        return group_chunks_by_file(
-            results.get("ids") or [],
-            results.get("documents") or [],
-            results.get("metadatas") or [],
-            include_chunks=include_chunks,
-        )
-
-    async def get_chunks(self, file_name: str) -> List[Dict[str, Any]]:
-        """取指定文档的全部切片，按加入顺序编号。"""
-
-        def _fetch() -> Dict[str, Any]:
-            collection = self._vectordb.get_collection()
-            return collection.get(
-                where={"file": file_name},
-                include=["documents", "metadatas"],
-            )
-
-        results = await asyncio.to_thread(_fetch)
-        ids = results.get("ids") or []
-        documents = results.get("documents") or []
-        return [
-            {"id": chunk_id, "content": content or "", "index": index}
-            for index, (chunk_id, content) in enumerate(zip(ids, documents))
-        ]
-
-    async def delete_document(self, file_name: str) -> int:
-        """删除文档的全部切片，返回删除数量。0 表示文档不存在。
-
-        返回数量而不是抛 404：**"不存在"是调用方要判断的业务情况**，
-        而 HTTP 状态码是协议层的事。Service 抛 HTTPException 就把协议
-        细节泄漏进来了，CLI 调用方还得去 catch 一个 HTTP 异常。
-        """
-
-        def _delete() -> int:
-            collection = self._vectordb.get_collection()
-            existing = collection.get(where={"file": file_name}, include=["metadatas"])
-            chunk_ids = existing.get("ids") or []
-            if not chunk_ids:
-                return 0
-            collection.delete(ids=chunk_ids)
-            return len(chunk_ids)
-
-        deleted = await asyncio.to_thread(_delete)
-        if deleted:
-            logger.info("已删除文档 %s，共 %d 个切片", file_name, deleted)
-            await self.invalidate_retrieval_caches()
-        return deleted
+    async def delete_document(self, file_name: str, expected_version: str) -> int:
+        count = await retire(file_name, expected_version)
+        if count:
+            await invalidate_after_publish()
+        return count
 
     async def stats(self) -> Dict[str, Any]:
-        """向量库统计。"""
+        return {'total_chunks': sum(v.chunk_count for _, v in await catalog()),
+                'vectordb_name': self._vectordb.collection_name}
 
-        def _stats() -> Dict[str, Any]:
-            collection = self._vectordb.get_collection()
-            return {"total_chunks": collection.count(), "vectordb_name": collection.name}
 
-        return await asyncio.to_thread(_stats)
-
-    async def invalidate_retrieval_caches(self) -> None:
-        """文档变更后让检索侧的缓存失效。
-
-        BM25 索引是按全库语料构建的，删了文档不刷新会继续召回已删内容。
-
-        原先 `routes.py` 写的是
-        `get_chat_service().retriever.invalidate_bm25_cache()` ——
-        从协议层穿三层去拿另一个 service 的内部对象的内部方法，
-        这条链上任何一环改名都会断，而且 api 层本不该知道有 BM25 缓存。
-        收敛到这里一处，调用方只需要知道"文档变了要通知一声"。
-
-        同时自增 Redis 的 `kb_version`。目前还没有检索缓存读它（缓存已移出
-        M2，见 STATUS），但"文档变了"的信号必须从唯一入口发出 ——
-        同步上传、流式上传、异步上传、删除四条路径都经过这里。此前只有
-        异步上传自增，将来接入缓存时另外三条路径会返回旧结果。
-
-        失败不抛：缓存刷新失败的后果是检索结果略陈旧，
-        而让删除操作整体失败的后果严重得多。`bump_kb_version` 本身在
-        Redis 不可用时返回 None 不抛异常。
-        """
-        from backend.cache import redis_client
-
+async def invalidate_after_publish():
+    # 检索按 SQL 快照读取。通知失败不能把已发布的版本改判为失败。
+    from backend.cache import redis_client
+    try:
         await redis_client.bump_kb_version()
-        try:
-            from backend.services.chat_service import get_chat_service
-
-            await asyncio.to_thread(
-                get_chat_service().retriever.invalidate_bm25_cache
-            )
-        except Exception:  # noqa: BLE001 - 缓存刷新失败不该让业务失败
-            logger.debug("刷新检索缓存失败，忽略并继续", exc_info=True)
+    except Exception:
+        logger.warning('发布已提交，缓存通知失败')
 
 
 _document_service: Optional[DocumentService] = None
