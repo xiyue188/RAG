@@ -9,6 +9,7 @@ export interface Chunk {
 // 知识库文件
 export interface KnowledgeFile {
   id: string;
+  versionId?: string; // 本地示例没有发布版本
   name: string;
   type: 'pdf' | 'txt' | 'md' | 'docx';
   size: string;
@@ -20,6 +21,9 @@ export interface KnowledgeFile {
   uploadTime?: string;
 }
 
+export type AnswerSource = 'documents' | 'general' | 'disabled';
+export type AnswerStatus = 'streaming' | 'complete' | 'failed' | 'unconfirmed' | 'stopped';
+
 // 聊天消息
 export interface Message {
   id: string;
@@ -29,7 +33,11 @@ export interface Message {
   citations?: string[];
   /** 按引用出现顺序的完整引用信息（来自后端 citations 事件） */
   citationDetails?: CitationDetail[];
-  isThinking?: boolean;
+  status?: AnswerStatus;
+  failureHint?: string;
+  traceId?: string;
+  source?: AnswerSource;
+  relevanceBasis?: 'rerank' | 'cosine';
   ragEnabled?: boolean;  // 发送时的 RAG 状态快照
 }
 
@@ -61,11 +69,13 @@ export interface LogEntry {
   stage: 'USER' | 'EMBED' | 'SEARCH' | 'HIT' | 'GEN' | 'SYS' | 'UPLOAD' | 'PARSE' | 'CHUNK' | 'STORE';
   message: string;
   details?: string;
+  chat?: boolean;
 }
 
 // RAG 状态枚举
 export enum RagStatus {
   IDLE = 'IDLE',
+  WAITING = 'WAITING',
   EMBEDDING = 'EMBEDDING',
   SEARCHING = 'SEARCHING',
   GENERATING = 'GENERATING',
@@ -110,6 +120,8 @@ export interface BackendChunkInfo {
 
 // 后端文档响应（单个文档，对应 backend/schemas DocumentInfo）
 export interface BackendDocument {
+  document_id: string;
+  version_id: string;
   file: string;
   category: string;
   chunks?: BackendChunkInfo[];  // 可选的切片列表
