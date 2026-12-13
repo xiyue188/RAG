@@ -14,6 +14,8 @@ ENV/
 logs/
 *.log
 chroma_db/
+# 排除本地 SQLite 及其日志、data/documents/ 和 data/originals/ 原件。
+data/
 *.db
 *.sqlite
 
