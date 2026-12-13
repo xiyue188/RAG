@@ -36,6 +36,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -124,6 +125,8 @@ class Session(Base):
     __tablename__ = "sessions"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # NULL keeps legacy chats unassigned. Deleting an owner must fail.
+    owner_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=utcnow, nullable=False
     )
@@ -192,6 +195,8 @@ class Run(Base):
     session_id: Mapped[Optional[str]] = mapped_column(
         ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
+    # A run retains its owner even after the chat is cleared.
+    owner_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id"), index=True)
 
     route: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     query: Mapped[str] = mapped_column(Text, nullable=False)
@@ -467,3 +472,41 @@ class DocumentVersion(Base):
     chunk_count: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     task_id: Mapped[Optional[str]] = mapped_column(ForeignKey("ingest_tasks.id"), unique=True)
+
+
+class User(Base):
+    """A system account. Library membership and chat ownership are separate."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_users_username"),
+        CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),
+        # SQLite does not enforce VARCHAR lengths.
+        CheckConstraint("length(id) = 36", name="ck_users_id_length"),
+        CheckConstraint("length(username) BETWEEN 1 AND 64", name="ck_users_username_length"),
+        CheckConstraint("length(password_hash) BETWEEN 1 AND 255", name="ck_users_hash_length"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    username: Mapped[str] = mapped_column(String(64))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
+    active: Mapped[bool] = mapped_column(
+        Boolean(create_constraint=True, name="ck_users_active"), default=True, server_default=true()
+    )
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+
+
+class LoginSession(Base):
+    """Store only the SHA-256 digest of the login token, independent of chat sessions."""
+
+    __tablename__ = "login_sessions"
+    __table_args__ = (
+        CheckConstraint("length(token_hash) = 64", name="ck_login_sessions_hash_length"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)

@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select
@@ -29,11 +30,13 @@ from backend.db.models import (
     Evidence,
     Feedback,
     IngestTask,
+    LoginSession,
     Message,
     Run,
     RunStep,
     Session,
     ToolCall,
+    User,
     utcnow,
 )
 
@@ -56,7 +59,7 @@ class TestSchema:
             )
 
         expected = {
-            "sessions", "messages",
+            "users", "login_sessions", "sessions", "messages",
             "runs", "run_steps", "tool_calls", "evidence", "citations",
             "feedback", "eval_runs", "eval_results",
             "ingest_tasks", "documents", "document_versions",
@@ -64,13 +67,84 @@ class TestSchema:
         assert expected <= set(names), f"缺表: {expected - set(names)}"
 
     def test_metadata_table_count(self):
-        """13 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
-        assert len(Base.metadata.tables) == 13
+        """15 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
+        assert len(Base.metadata.tables) == 15
 
 
 # ============================================================
 # 写读往返
 # ============================================================
+
+class TestIdentity:
+    @pytest.mark.asyncio
+    async def test_login_roundtrip_keeps_utc_defaults_and_chat_independent(self, db):
+        expires = datetime(2026, 12, 13, 9, tzinfo=timezone(timedelta(hours=8)))
+        digest = "a" * 64
+        async with db.session_scope() as s:
+            user = User(username="alice", password_hash="synthetic-hash")
+            s.add(user)
+            await s.flush()
+            assert str(UUID(user.id)) == user.id
+            s.add(Session(id=user.id))
+            s.add(LoginSession(token_hash=digest, user_id=user.id, expires_at=expires))
+
+        await db.dispose_engine()
+        async with db.session_scope() as s:
+            account = await s.get(User, user.id)
+            login = await s.get(LoginSession, digest)
+            assert (account.username, account.password_hash) == ("alice", "synthetic-hash")
+            assert account.role == "user" and account.active is True
+            assert login.user_id == account.id
+            assert login.expires_at == datetime(2026, 12, 13, 1, tzinfo=timezone.utc)
+            for stamp in (account.created_at, login.created_at, login.last_seen_at, login.expires_at):
+                assert stamp.tzinfo == timezone.utc
+            await s.delete(account)
+
+        async with db.session_scope() as s:
+            assert await s.get(LoginSession, digest) is None
+            assert await s.get(Session, user.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_duplicate_username_and_library_role_are_rejected(self, db):
+        async with db.session_scope() as s:
+            s.add(User(username="alice", password_hash="hash", role="admin", active=False))
+        for name, role in (("alice", "user"), ("bob", "owner")):
+            with pytest.raises(IntegrityError):
+                async with db.session_scope() as s:
+                    s.add(User(username=name, password_hash="hash", role=role))
+        async with db.session_scope() as s:
+            account = (await s.scalars(select(User))).one()
+            assert account.role == "admin" and account.active is False
+
+    @pytest.mark.asyncio
+    async def test_clear_chat_keeps_run_owner_and_prevents_user_deletion(self, db):
+        async with db.session_scope() as s:
+            user = User(username="alice", password_hash="hash")
+            s.add(user)
+            await s.flush()
+            s.add(Session(id="chat", owner_id=user.id))
+            await s.flush()
+            run = Run(session_id="chat", owner_id=user.id, query="question")
+            s.add(run)
+            await s.flush()
+            s.add(Message(session_id="chat", run_id=run.id, role="assistant", content="answer"))
+
+        async with db.session_scope() as s:
+            chat = await s.get(Session, "chat")
+            assert chat.owner_id == user.id
+            assert (await s.scalars(select(Message))).one().run_id == run.id
+            await s.delete(chat)
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            async with db.session_scope() as s:
+                await s.delete(await s.get(User, user.id))
+
+        async with db.session_scope() as s:
+            saved = await s.get(Run, run.id)
+            assert saved.session_id is None and saved.owner_id == user.id
+            assert await s.get(User, user.id) is not None
+            assert await s.get(Session, "chat") is None
+            assert await s.scalar(select(Message.id)) is None
+
 
 class TestRunRoundtrip:
     @pytest.mark.asyncio
