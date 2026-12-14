@@ -60,6 +60,7 @@ jieba>=0.42.1
 # ==================== 测试 ====================
 pytest==8.0.0
 pytest-asyncio==0.23.5
+psutil==5.9.8
 
 # 注：评测（rag/eval/）只用上面这些依赖，不需要 ragas。
 # 忠实度判分自己实现，原因见 docs/eval/report.md 第 7 节 ——
