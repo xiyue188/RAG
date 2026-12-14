@@ -66,9 +66,14 @@ async def list_libraries(sql, actor_id):
     by_library = {grant.kb_id: grant for grant in grants}
     query = (select(Library).where(Library.id != 'local',
              or_(Library.owner_id == actor_id, Library.id.in_(by_library))).order_by(Library.created_at, Library.id))
-    entries = [{'kb_id': lib.id, 'name': lib.name,
-                'role': 'owner' if lib.owner_id == actor_id else by_library[lib.id].role}
-               for lib in await sql.scalars(query)]
+    entries = []
+    for lib in await sql.scalars(query):
+        entry = {'kb_id': lib.id, 'name': lib.name, 'role': 'owner'}
+        if lib.owner_id != actor_id:
+            # The same account may have left and rejoined between two page visits.
+            grant = by_library[lib.id]
+            entry.update(role=grant.role, member_id=grant.id)
+        entries.append(entry)
     return entries, frozenset(grant.id for grant in grants)
 
 

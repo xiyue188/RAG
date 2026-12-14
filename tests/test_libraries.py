@@ -31,6 +31,7 @@ async def test_library_lifecycle(db):
         await document(db, kb, '已退役.pdf', active=False)
         await document(db, 'local')
         member = await grant(owner, kb)
+        assert (await other.get(LIBS)).json()['libraries'][0]['member_id'] == member
         assert (await other.get(LIBS)).json()['libraries'][0]['role'] == 'viewer'
         assert (await other.get(url + '/documents')).json()['documents'] == [
             {'document_id': doc, 'filename': '手记.pdf', 'version_id': version, 'chunk_count': 1}]
@@ -46,7 +47,9 @@ async def test_library_lifecycle(db):
         assert (await owner.delete(url + '/members/' + member)).status_code == 204
         assert (await other.get(url + '/documents')).status_code == 404
         assert (await other.get(LIBS)).json() == {'libraries': []}
-        assert await grant(owner, kb) != member
+        replacement = await grant(owner, kb)
+        assert replacement != member
+        assert (await other.get(LIBS)).json()['libraries'][0]['member_id'] == replacement
         assert (await owner.delete(url + '/members/' + member)).status_code == 404
         stale = {'username':'bob', 'role':'editor', 'member_id':member}
         assert (await owner.put(url + '/members', json=stale)).status_code == 409
