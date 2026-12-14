@@ -31,6 +31,10 @@ const success = () => stream(connected(), hits, chunk(), citations, done());
 const failure = (status, detail) => Response.json({ detail }, { status });
 
 function setup(t, ...responses) {
+  return setupWithRecheck(t, undefined, ...responses);
+}
+
+function setupWithRecheck(t, recheckScope, ...responses) {
   const scope = ref({ kb_id: 'course' });
   const logs = ref([]), highlights = [], callbacks = [], calls = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -38,7 +42,7 @@ function setup(t, ...responses) {
     return responses.shift();
   });
   const chat = useChat(logs, ids => highlights.push(ids), {
-    ownerId: 'alice', getScope: () => scope.value,
+    ownerId: 'alice', getScope: () => scope.value, recheckScope,
     onInvalid: () => callbacks.push('invalid'), onUnavailable: () => callbacks.push('unavailable'),
     onRevoked: () => callbacks.push('revoked'),
   });
@@ -302,10 +306,125 @@ test('a scoped history denial clears all restricted content, including partial t
   cleared(c);
 });
 
+test('a scoped history 404 before commit allows another GET only after the scope is verified', async t => {
+  const check = t.mock.fn(async () => true);
+  const c = setupWithRecheck(t, check, stream(connected(), hits, chunk('甲')),
+    failure(404, 'conversation_unavailable'), history());
+  c.scope.value.document_ids = ['d1'];
+  await c.sendMessage('Q');
+  const original = c.answer();
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(check.mock.callCount(), 1);
+  assert.deepEqual(c.callbacks, []);
+  assert.equal(c.answer(), original);
+  assert.equal(c.answer().status, 'unconfirmed');
+  assert.equal(c.answer().content, '甲');
+  assert.equal(c.canRecover.value, true);
+  assert.deepEqual(c.calls.map(r => r.method), ['POST', 'GET']);
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(c.answer().traceId, 't1');
+  assert.equal(c.answer().source, undefined);
+  assert.deepEqual(c.calls.map(r => r.method), ['POST', 'GET', 'GET']);
+});
+
+for (const [result, recheck] of [
+  ['denied', async () => false],
+  ['unavailable', async () => { throw new Error('PRIVATE'); }],
+]) {
+  test(`scope recheck ${result} after history 404 clears the provisional answer`, async t => {
+    const check = t.mock.fn(recheck);
+    const c = setupWithRecheck(t, check, stream(connected(), hits, chunk()), failure(404, 'conversation_unavailable'));
+    await c.sendMessage('Q');
+    assert.equal(await c.recoverLast(), false);
+    assert.equal(check.mock.callCount(), 1);
+    assert.deepEqual(c.callbacks, ['revoked']);
+    cleared(c);
+    assert.equal(await c.recoverLast(), false);
+    assert.equal(c.calls.length, 2);
+  });
+}
+
+for (const verified of [true, false]) {
+  test(`a late scope recheck (${verified}) cannot touch a new chat in the same library`, async t => {
+    const started = Promise.withResolvers(), pending = Promise.withResolvers();
+    const c = setupWithRecheck(t, () => { started.resolve(); return pending.promise; },
+      stream(connected(), chunk()), failure(404, 'conversation_unavailable'),
+      stream(connected('s2'), chunk('new'), done('general', 't2')));
+    await c.sendMessage('Q');
+    const reading = c.recoverLast();
+    await Promise.race([started.promise, reading]);
+    assert.equal(c.isThinking.value, true);
+    assert.equal(c.canRecover.value, false);
+    assert.equal(await c.recoverLast(), false);
+    c.clearChat();
+    await c.sendMessage('Next');
+    pending.resolve(verified);
+    assert.equal(await reading, false);
+    assert.deepEqual(c.callbacks, []);
+    assert.equal(c.answer().traceId, 't2');
+    assert.equal(c.canRecover.value, false);
+    assert.deepEqual(c.calls.map(r => r.method), ['POST', 'GET', 'POST']);
+  });
+}
+
+test('stopping during a scope recheck cannot release an unverified answer for retry', async t => {
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  const c = setupWithRecheck(t, () => { started.resolve(); return pending.promise; },
+    stream(connected(), hits, chunk()), failure(404, 'conversation_unavailable'));
+  await c.sendMessage('Q');
+  const reading = c.recoverLast();
+  await Promise.race([started.promise, reading]);
+  c.stopReceiving();
+  assert.equal(c.canRecover.value, false);
+  pending.resolve(true);
+  assert.equal(await reading, false);
+  cleared(c);
+  assert.deepEqual(c.callbacks, []);
+});
+
+test('a positive recheck cannot retain an answer after an in-place selection change', async t => {
+  const c = setupWithRecheck(t, async () => { c.scope.value.document_ids.pop(); return true; },
+    stream(connected(), chunk()), failure(404, 'conversation_unavailable'));
+  c.scope.value.document_ids = ['d1'];
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), false);
+  cleared(c);
+  assert.deepEqual(c.callbacks, []);
+});
+
+test('question POST 404, explicit revocation and non-404 history denials bypass recheck', async t => {
+  const check = t.mock.fn(async () => true);
+  const c = setupWithRecheck(t, check, failure(404, 'conversation_unavailable'),
+    stream(connected(), chunk()), failure(404, 'library_access_revoked'),
+    stream(connected(), chunk()), failure(403, 'conversation_unavailable'));
+  await c.sendMessage('Q');
+  cleared(c);
+  for (let i = 0; i < 2; i++) {
+    await c.sendMessage('Q');
+    assert.equal(await c.recoverLast(), false);
+    cleared(c);
+  }
+  assert.deepEqual(c.callbacks, ['revoked', 'revoked', 'revoked']);
+  assert.equal(check.mock.callCount(), 0);
+});
+
+test('personal chat still retries a missing history without invoking the library recheck', async t => {
+  const check = t.mock.fn(async () => false);
+  const c = setupWithRecheck(t, check, stream(connected(), chunk()), failure(404, 'conversation_unavailable'), history());
+  c.scope.value = undefined;
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(c.answer().source, 'disabled');
+  assert.deepEqual(c.callbacks, []);
+  assert.equal(check.mock.callCount(), 0);
+});
+
 for (const path of ['stream', 'history']) {
   test(`clearing before a late ${path} error cannot invalidate the next selection`, async t => {
     const pending = Promise.withResolvers();
-    const c = setup(t, ...(path === 'history' ? [stream(connected(), chunk())] : []), pending.promise,
+    const check = t.mock.fn(async () => false);
+    const c = setupWithRecheck(t, check, ...(path === 'history' ? [stream(connected(), chunk())] : []), pending.promise,
       stream(connected('s2'), chunk('new'), done('general', 't2')));
     if (path === 'history') await c.sendMessage('Q');
     const reading = path === 'history' ? c.recoverLast() : c.sendMessage('Q');
@@ -316,6 +435,7 @@ for (const path of ['stream', 'history']) {
     await c.sendMessage('next');
     pending.resolve(path === 'stream' ? failure(401, 'authentication_required') : failure(404, 'conversation_unavailable'));
     await reading;
+    assert.equal(check.mock.callCount(), 0);
     assert.deepEqual(c.callbacks, []);
     assert.equal(c.answer().traceId, 't2');
     assert.equal(c.calls.at(-1).body.session_id, undefined);

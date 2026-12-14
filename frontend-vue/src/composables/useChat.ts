@@ -20,6 +20,7 @@ export type PrivateChatOptions = {
   onInvalid: () => void;
   onUnavailable: () => void;
   getScope?: () => ChatScope | undefined;
+  recheckScope?: () => Promise<boolean>;
   onRevoked?: () => void;
 };
 
@@ -28,7 +29,7 @@ export function useChat(
 ) {
   const ownerId = workspace?.ownerId;
   const messages: Ref<Message[]> = ref([]);
-  const active = shallowRef<{ controller: AbortController; answer: Message } | null>(null);
+  const active = shallowRef<{ controller: AbortController; answer: Message; recheckingScope?: boolean } | null>(null);
   const isThinking = computed(() => !!active.value);
   const localRag = ref(true);
   const isRagEnabled = workspace ? computed(() => workspace.getScope?.() !== undefined) : localRag;
@@ -151,7 +152,20 @@ export function useChat(
       }
       return true;
     } catch (error) {
-      if (isCurrent(controller) && error instanceof ChatRequestError) handleAccess(error.code);
+      if (!isCurrent(controller) || !(error instanceof ChatRequestError)) return false;
+      if (chatScope && error.code === 'conversation_unavailable') {
+        // 父组件遮蔽内容并复核授权与版本。通过后仍需下一次读历史确认本轮。
+        active.value.recheckingScope = true;
+        let verified = false;
+        try {
+          verified = (await workspace?.recheckScope?.()) === true;
+        } catch {
+          // 无法复核时按库失效处理。
+        }
+        if (isCurrent(controller) && !verified) handleAccess('library_access_revoked');
+      } else {
+        handleAccess(error.code);
+      }
       return false;
     } finally {
       if (active.value?.controller === controller) active.value = null;
@@ -294,6 +308,7 @@ export function useChat(
 
   const stopReceiving = () => {
     if (!active.value) return;
+    if (active.value.recheckingScope) return reset();
     const { controller, answer } = active.value;
     if (answer.status === 'streaming') finish(answer, 'stopped');
     else active.value = null;

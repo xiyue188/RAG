@@ -36,11 +36,16 @@ function accessError(code: unknown) {
   }
 }
 
-async function checkChatResponse(response: Response) {
+async function checkChatResponse(response: Response, operation: 'history' | 'stream') {
   if (response.ok) return;
   if (response.status === 401) throw new ChatRequestError('access_revoked');
   const body = await response.json().catch(() => null);
-  throw new ChatRequestError(accessError(body?.detail ?? body?.code) ?? 'http_error');
+  const code = body?.detail ?? body?.code;
+  // 首轮尚未提交和无权读取会话都可能返回同一个历史 404。
+  if (operation === 'history' && response.status === 404 && code === 'conversation_unavailable') {
+    throw new ChatRequestError(code);
+  }
+  throw new ChatRequestError(accessError(code) ?? 'http_error');
 }
 
 // 省略 document_ids 表示全库，不能把拼错的字段或非法数组过滤成省略。
@@ -190,7 +195,7 @@ class ApiService {
     const response = await fetch(`${this.baseUrl}/chat/history/${encodeURIComponent(sessionId)}`, {
       method: 'GET', mode: 'same-origin', cache: 'no-store', headers: workspaceHeaders(ownerId), signal,
     });
-    await checkChatResponse(response);
+    await checkChatResponse(response, 'history');
     const body = await response.json();
     signal?.throwIfAborted();
     const rows = body?.history;
@@ -259,7 +264,7 @@ class ApiService {
       signal
     });
 
-    await checkChatResponse(response);
+    await checkChatResponse(response, 'stream');
 
     // 正文实时交付；成功回执等到排除后续重复终态和残帧后再交付。
     let receipt: SSEEvent | undefined;
