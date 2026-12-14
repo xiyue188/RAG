@@ -1,0 +1,203 @@
+"""Library ownership, membership and published resources. Never infer membership from a system role."""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from sqlalchemy import or_, select
+
+import config
+from backend.db.models import Document, DocumentVersion, Library, LibraryMember, Session, User
+from backend.db.session import session_scope
+from backend.services import identity
+
+
+class NotSignedIn(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    """Unknown and inaccessible resources have the same external result."""
+
+
+class Forbidden(Exception):
+    pass
+
+
+class Conflict(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Grant:
+    kb_id: str
+    member_id: str | None
+    role: str
+
+
+@asynccontextmanager
+async def operation(token, actor_id):
+    async with session_scope() as sql:
+        principal = await identity.locked_user(sql, token)
+        if not principal or principal.id != actor_id:
+            raise NotSignedIn
+        yield sql
+
+
+async def authorize(sql, actor_id, kb_id, *, manage=False) -> Grant:
+    # Membership changes take the same library lock exclusively. Do not retain it during generation.
+    library = await sql.get(Library, kb_id, with_for_update={'read': not manage})
+    if library is None or kb_id == 'local':
+        raise Unavailable
+    if library.owner_id == actor_id:
+        return Grant(kb_id, None, 'owner')
+    member = await sql.scalar(select(LibraryMember).where(
+        LibraryMember.kb_id == kb_id, LibraryMember.user_id == actor_id))
+    if member is None:
+        raise Unavailable
+    if manage:
+        raise Forbidden
+    return Grant(kb_id, member.id, member.role)
+
+
+async def list_libraries(sql, actor_id):
+    grants = (await sql.scalars(select(LibraryMember).where(
+        LibraryMember.user_id == actor_id).with_for_update(read=True))).all()
+    by_library = {grant.kb_id: grant for grant in grants}
+    query = (select(Library).where(Library.id != 'local',
+             or_(Library.owner_id == actor_id, Library.id.in_(by_library))).order_by(Library.created_at, Library.id))
+    entries = [{'kb_id': lib.id, 'name': lib.name,
+                'role': 'owner' if lib.owner_id == actor_id else by_library[lib.id].role}
+               for lib in await sql.scalars(query)]
+    return entries, frozenset(grant.id for grant in grants)
+
+
+async def create(sql, actor_id, name):
+    library = Library(name=name, owner_id=actor_id)
+    sql.add(library)
+    await sql.flush()
+    return {'kb_id': library.id, 'name': library.name, 'role': 'owner'}
+
+
+async def members(sql, actor_id, kb_id):
+    await authorize(sql, actor_id, kb_id, manage=True)
+    owner = await sql.get(User, actor_id)
+    rows = await sql.execute(select(LibraryMember, User.username).join(User)
+                             .where(LibraryMember.kb_id == kb_id).order_by(User.username))
+    return [{'member_id': None, 'username': owner.username, 'role': 'owner'},
+            *[{'member_id': m.id, 'username': name, 'role': m.role} for m, name in rows]]
+
+
+async def set_member(sql, actor_id, kb_id, username, role, member_id=None):
+    await authorize(sql, actor_id, kb_id, manage=True)
+    account = await sql.scalar(select(User).where(User.username == username.lower(), User.active.is_(True)))
+    if account is None:
+        raise Unavailable
+    if account.id == actor_id or role not in ('editor', 'viewer'):
+        raise Conflict
+    member = await sql.scalar(select(LibraryMember).where(
+        LibraryMember.kb_id == kb_id, LibraryMember.user_id == account.id))
+    if (member.id if member else None) != member_id:
+        raise Conflict
+    if member is None:
+        member = LibraryMember(kb_id=kb_id, user_id=account.id)
+        sql.add(member)
+    member.role = role
+    await sql.flush()
+    return {'member_id': member.id, 'username': account.username, 'role': member.role}
+
+
+async def remove_member(sql, actor_id, kb_id, member_id):
+    await authorize(sql, actor_id, kb_id, manage=True)
+    member = await sql.get(LibraryMember, member_id, with_for_update=True)
+    if member is None or member.kb_id != kb_id:
+        raise Unavailable
+    await sql.delete(member)
+
+
+async def published(sql, grant: Grant):
+    query = (select(Document.filename, DocumentVersion).join(DocumentVersion)
+             .where(Document.kb_id == grant.kb_id, DocumentVersion.active.is_(True))
+             .order_by(Document.filename))
+    rows = (await sql.execute(query)).all()
+    if any(v.collection_name != config.PUBLISHED_COLLECTION for _, v in rows):
+        raise RuntimeError('Published collection changed')
+    return [{'filename': name, 'document_id': v.document_id, 'version_id': v.id, 'chunk_count': v.chunk_count}
+            for name, v in rows]
+
+
+@dataclass(frozen=True)
+class LibraryScope:
+    kb_id: str
+    member_id: str | None
+    all_documents: bool
+    documents: tuple[tuple[str, str, int], ...]
+
+    @property
+    def versions(self):
+        return {version: count for _, version, count in self.documents}
+
+    def snapshot(self):
+        return {'kb_id': self.kb_id, 'member_id': self.member_id, 'all_documents': self.all_documents,
+                'versions': {doc: version for doc, version, _ in self.documents}}
+
+    async def recheck(self, sql, actor_id):
+        grant = await authorize(sql, actor_id, self.kb_id)
+        if grant.member_id != self.member_id:
+            raise Unavailable
+        # New releases outside this selection never expand an in-flight request.
+        if self.documents:
+            current = await _versions(sql, grant, [doc for doc, _, _ in self.documents])
+            if current.documents != self.documents:
+                raise Unavailable
+
+
+async def _versions(sql, grant, ids):
+    query = (select(Document.id, DocumentVersion.id, DocumentVersion.chunk_count, DocumentVersion.collection_name)
+             .join(DocumentVersion).where(Document.kb_id == grant.kb_id, DocumentVersion.active.is_(True))
+             .order_by(Document.id))
+    if ids is not None:
+        query = query.where(Document.id.in_(ids))
+    rows = (await sql.execute(query)).all() if ids != [] else []
+    if ids is not None and len(rows) != len(ids):
+        raise Unavailable
+    if any(collection != config.PUBLISHED_COLLECTION for *_, collection in rows):
+        raise RuntimeError('Published collection changed')
+    return LibraryScope(grant.kb_id, grant.member_id, ids is None,
+                        tuple((doc, version, size) for doc, version, size, _ in rows))
+
+
+async def check_history(sql, actor_id, session_id):
+    meta = await sql.scalar(select(Session.meta).where(Session.id == session_id, Session.owner_id == actor_id))
+    if meta is None or 'library_scope' not in meta:
+        return meta, None
+    saved = meta['library_scope']
+    grant = await authorize(sql, actor_id, saved['kb_id'])
+    if grant.member_id != saved['member_id']:
+        raise Unavailable
+    current = await _versions(sql, grant, list(saved['versions']))
+    if current.snapshot()['versions'] != saved['versions']:
+        raise Unavailable
+    return meta, LibraryScope(grant.kb_id, grant.member_id, saved['all_documents'], current.documents)
+
+
+async def bind_chat(actor_id, session_id, *, retrieval, kb_id, document_ids):
+    """Resolve only owned chats. History keeps the saved selection even when the library grows."""
+    async with session_scope() as sql:
+        saved = None
+        if session_id is not None:
+            meta, original = await check_history(sql, actor_id, session_id)
+            if meta is None:
+                raise Unavailable
+            if retrieval is None:
+                return original
+            saved = meta.get('library_scope')
+        if retrieval is None:
+            return None
+        scope = None
+        if retrieval:
+            grant = await authorize(sql, actor_id, kb_id)
+            scope = await _versions(sql, grant, document_ids)
+        if session_id is not None and saved != (scope.snapshot() if scope else None):
+            raise Conflict
+        return scope

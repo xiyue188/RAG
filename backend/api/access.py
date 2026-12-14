@@ -9,7 +9,8 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 
 from backend.api.auth import auth_router, cookie_name
-from backend.services import identity
+from backend.services import identity, libraries
+from backend.db.session import session_scope
 
 logger = logging.getLogger(__name__)
 _PREFIX = '/api/v1'
@@ -19,40 +20,85 @@ _AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout', 'mo
 
 @dataclass(eq=False, repr=False)
 class _Delivery:
-    """Only lives from the final SQL check through ASGI send, on one event loop."""
+    """Request-local guard for a single application event loop, removed even on disconnect."""
     owner: str
     chat: str
     token: str
+    grants: frozenset[str] = frozenset()
+    membership_changed: bool = False
     cleared: bool = False
     revoked: bool = False
     sending: bool = False
 
+    async def confirm_membership(self, library: libraries.LibraryScope) -> None:
+        # A delete may still roll back. A fresh read acquires the same library lock
+        # after the writer releases it, covering retries while this query is closing.
+        while self.membership_changed:
+            self.membership_changed = False
+            async with session_scope() as sql:
+                await library.recheck(sql, self.owner)
+
+
+def track_delivery(request: Request, chat='', grants=frozenset()) -> _Delivery:
+    delivery = getattr(request.state, 'delivery', None)
+    if delivery is None:
+        delivery = _Delivery(request.state.principal.id, chat, request.state.login_token, grants)
+        request.state.delivery = delivery
+        request.state.deliveries.add(delivery)
+    return delivery
+
+
+def interrupt_member(request: Request, member_id: str) -> None:
+    # Called under the library and member write locks. Never wait on a network send.
+    active = [d for d in request.state.deliveries if member_id in d.grants]
+    if any(d.sending for d in active):
+        raise libraries.Conflict
+    for delivery in active:
+        delivery.membership_changed = True
+
 
 async def chat_options(
     request: Request | None, session_id: str | None, *, retrieval: bool | None = None,
-    clear: bool = False, recheck: bool = False,
+    clear: bool = False, recheck: bool = False, kb_id: str | None = None, document_ids: list[str] | None = None,
 ):
     """Reject foreign and unknown IDs before loading even a cached conversation."""
     actor = getattr(request.state, 'principal', None) if request is not None else None
+    if (actor is None or not retrieval) and (kb_id is not None or document_ids is not None):
+        raise HTTPException(422, 'unexpected_library_scope')
     if actor is None:
         return {}
-    if session_id is not None:
+    if retrieval and not kb_id:
+        raise HTTPException(403, 'library_access_unavailable')
+    library = None
+    if session_id is not None or retrieval:
         try:
-            owns = await identity.owns_chat(actor.id, session_id)
+            library = await libraries.bind_chat(actor.id, session_id, retrieval=retrieval,
+                                                kb_id=kb_id, document_ids=document_ids)
+        except libraries.Unavailable:
+            raise HTTPException(404, 'conversation_unavailable') from None
+        except libraries.Conflict:
+            raise HTTPException(409, 'new_conversation_required') from None
         except Exception as exc:
             logger.error('Ownership unavailable: %s', type(exc).__name__)
             raise HTTPException(503, 'identity_unavailable') from None
-        if not owns:
-            raise HTTPException(404, 'conversation_unavailable')
-    if retrieval:
-        raise HTTPException(403, 'library_access_unavailable')
+    delivery = None
+    if not clear and (library or retrieval is None):
+        grants = frozenset([library.member_id]) if library and library.member_id else frozenset()
+        delivery = track_delivery(request, session_id or '', grants)
     if recheck:
         try:
             current = await identity.current_user(request.state.login_token, touch=False)
+            if library:
+                await delivery.confirm_membership(library)
+        except libraries.Unavailable:
+            raise HTTPException(404, 'conversation_unavailable') from None
         except Exception:
             raise HTTPException(503, 'identity_unavailable') from None
-        if current is None or current.id != actor.id:
+        if current is None or current.id != actor.id or delivery.revoked:
             raise HTTPException(401, 'authentication_required')
+        if delivery.cleared:
+            raise HTTPException(404, 'conversation_unavailable')
+        delivery.sending = True
     if retrieval is None and not clear:
         return {'owner_id': actor.id}
     token = request.state.login_token
@@ -63,25 +109,35 @@ async def chat_options(
         request.state.clearing = session_id
 
     async def still_authorized(transaction=None, *, answer=None):
+        nonlocal delivery
         if answer is not None:
-            delivery = _Delivery(actor.id, answer[0], token)
-            request.state.delivery = delivery
-            pending.add(delivery)
+            delivery = track_delivery(request, answer[0])
+            delivery.chat = answer[0]
         if transaction is None:
             current = await identity.current_user(token, touch=False, answer=answer)
         else:
             current = await identity.locked_user(transaction, token)
         if current is None or current.id != actor.id:
             return False
+        if library is not None:
+            if transaction is not None:
+                await library.recheck(transaction, actor.id)
+            else:
+                async with session_scope() as sql:
+                    await library.recheck(sql, actor.id)
+                if delivery:
+                    await delivery.confirm_membership(library)
+        if delivery and delivery.revoked:
+            return False
         if answer is not None:
-            if delivery.revoked:
-                return False
             if delivery.cleared:
                 raise identity.AnswerUnavailable
             delivery.sending = True
         return True
 
     options = {'owner_id': actor.id, 'still_authorized': still_authorized}
+    if library is not None and not clear:
+        options['library_scope'] = library
     if retrieval is not None:
         options['require_existing'] = session_id is not None
     return options
@@ -114,8 +170,9 @@ class IdentityGate:
         expected = request.headers.getlist('x-workspace-user')
         if actor is None or (expected and expected != [actor.id]):
             return 401, 'authentication_required'
-        if not (path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream', _PREFIX + '/config/thresholds'}
-                or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/'))):
+        if not (path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream', _PREFIX + '/config/thresholds',
+                         _PREFIX + '/libraries'}
+                or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/', _PREFIX + '/libraries/'))):
             return 403, 'resource_unavailable'
         request.state.principal = actor
         request.state.login_token = token
@@ -153,7 +210,16 @@ class IdentityGate:
                     for item in self.deliveries:
                         if item.token == token:
                             item.revoked = True
-            await send(message)
+            delivery = getattr(request.state, 'delivery', None)
+            if delivery and delivery.grants and not delivery.sending and message.get('body'):
+                # Only protect the actual send of a streaming frame, never model generation.
+                delivery.sending = True
+                try:
+                    await send(message)
+                finally:
+                    delivery.sending = False
+            else:
+                await send(message)
 
         try:
             await self.app(scope, receive, private_send)
@@ -170,6 +236,8 @@ def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = Fa
         return JSONResponse({'mode': 'account' if origin else 'local'}, headers={'Cache-Control': 'no-store'})
 
     if origin is not None:
+        from backend.api.libraries import router as library_router
+        app.include_router(library_router, prefix=_PREFIX)
         app.include_router(auth_router(origin, allow_local_http=allow_local_http), prefix=_PREFIX)
     app.include_router(routes.router, prefix=_PREFIX, tags=['REST API'])
     app.include_router(sse.post_router if origin else sse.router, prefix=_PREFIX, tags=['SSE Stream'])
