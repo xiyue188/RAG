@@ -1,5 +1,6 @@
 """Readiness uses only the isolated SQLite URL, never a local .env or service."""
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -146,6 +147,92 @@ async def test_global_404_preserves_conversation_error_without_echoing_id(migrat
         assert missing.status_code == 404
         assert missing.json() == {"detail": "conversation_unavailable"}
         assert missing.headers["cache-control"] == "no-store"
+        missing = await client.get('/api/v1/libraries/unknown-id/documents')
+        assert missing.status_code == 404
+        assert missing.json() == {'detail': 'resource_unavailable'}
+        assert missing.headers['cache-control'] == 'no-store'
+
+
+@pytest.mark.asyncio
+async def test_grants_survive_real_lifespan_but_revocation_stops_old_chat(migrated_app, offline_chat, monkeypatch):
+    from library_support import LIBS, create, grant
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as alice, _browser(app) as bob:
+        await _sign_in(alice, 'alice')
+        await _sign_in(bob, 'bob')
+        kb = await create(alice)
+        member = await grant(alice, kb)
+        payload = {'kb_id': kb, 'question': 'empty selection', 'document_ids': []}
+        reply = await bob.post('/api/v1/chat/message', json=payload)
+        assert reply.status_code == 200 and reply.json()['metadata']['source'] == 'general'
+        offline_chat.assert_called_once_with()
+        sid = reply.json()['session_id']
+        cookies = alice.cookies, bob.cookies
+    monkeypatch.setattr(chat_service, '_chat_service_instance', None)
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app, cookies[0]) as alice, _browser(app, cookies[1]) as bob:
+        path = '/api/v1/chat/history/' + sid
+        assert (await bob.get(path)).json()['history'][-1]['metadata']['trace_id'] == reply.json()['metadata']['trace_id']
+        assert (await alice.get(path)).status_code == 404
+        assert (await alice.delete(f'{LIBS}/{kb}/members/{member}')).status_code == 204
+        assert (await bob.get(path)).status_code == 404
+        assert (await bob.get(LIBS)).json() == {'libraries': []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('part', ['message', 'history', 'documents', 'libraries', 'answer_chunk', 'citations', 'done'])
+async def test_actual_application_guards_outer_send(migrated_app, monkeypatch, part):
+    from library_support import LIBS, create, document, grant
+    from test_library_chat import CHAT
+
+    class Model:
+        def answer_with_citations_stream(self, question, results, context):
+            yield '核对[doc_1]'
+
+    class Snapshot:
+        def retrieve_advanced(self, *args, **kwargs):
+            return {'results': [{'id': version + '_chunk_0', 'document': '记录', 'relevance': 1.0,
+                                 'metadata': {'file': '记录.pdf', 'version_id': version}}]}
+
+    async def snapshot(original, *, versions, check):
+        assert versions == {version: 1}
+        return Snapshot()
+
+    instance = chat_service.ChatService()
+    instance.llm = Model()
+    instance.retriever = object()
+    monkeypatch.setattr(chat_service, '_chat_service_instance', instance)
+    monkeypatch.setattr(chat_service, 'retrieval_snapshot', snapshot)
+    app = migrated_app(ORIGIN)
+    async with app.router.lifespan_context(app), _browser(app) as alice, _browser(app) as bob:
+        await _sign_in(alice, 'alice')
+        await _sign_in(bob, 'bob')
+        kb = await create(alice)
+        member = await grant(alice, kb)
+        _, version = await document(db_session, kb)
+        payload = {'question': '核对', 'kb_id': kb}
+        sid = (await bob.post(CHAT + 'message', json=payload)).json()['session_id']
+        routes = {'history': CHAT + 'history/' + sid, 'libraries': LIBS, 'documents': f'{LIBS}/{kb}/documents'}
+        deletion = f'{LIBS}/{kb}/members/{member}'
+        attempts = []
+
+        async def slow(scope, receive, send):
+            async def blocked(message):
+                body = message.get('body', b'')
+                if body and (part in routes or part == 'message' or json.loads(body[6:])['type'] == part):
+                    await asyncio.sleep(0)
+                    attempts.append((await alice.delete(deletion)).status_code)
+                await send(message)
+            await app(scope, receive, blocked)
+
+        async with _browser(slow, bob.cookies) as browser:
+            if part in routes:
+                result = await browser.get(routes[part])
+            else:
+                result = await browser.post(CHAT + ('message' if part == 'message' else 'stream'), json=payload)
+        assert attempts == [409]
+        assert result.status_code == 200
+        assert (await alice.delete(deletion)).status_code == 204
 
 
 @pytest.mark.asyncio
@@ -185,11 +272,27 @@ def offline_chat(monkeypatch):
         yield "answer to "
         yield question
 
-    model = create_autospec(chat_service.LLMClient, instance=True)
+    client_type = chat_service.LLMClient
+    attempts = Mock()
+
+    def with_check(check):
+        scoped = create_autospec(client_type, instance=True)
+
+        def checked_answer(*args, **kwargs):
+            check()
+            attempts()
+            yield from answer(*args, **kwargs)
+
+        scoped.answer_smart_stream.side_effect = checked_answer
+        return scoped
+
+    model = create_autospec(client_type, instance=True)
+    model.with_attempt_check.side_effect = with_check
     model.answer_smart_stream.side_effect = answer
     monkeypatch.setattr(chat_service, "LLMClient", lambda: model)
     monkeypatch.setattr(chat_service, "get_vectordb", lambda: pytest.fail("unexpected library access"))
     monkeypatch.setattr(chat_service, "_chat_service_instance", None)
+    return attempts
 
 
 @pytest.mark.asyncio
