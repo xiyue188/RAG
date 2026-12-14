@@ -8,7 +8,7 @@
 
 ## 下一步：唯一当前队列
 
-**M3A-08 账号文档、版本预览与任务管理**。先详规和可操作样稿，再按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)实施。账号库可建库、授权及使用已发布资料，尚未开放上传。真实资料归属迁移需另行批准。
+**M3A-08.1 待看稿**。[文档 V1](docs/prototypes/DeepBlue-Brain-documents-v1.html) 与[详规和复验](docs/plans/M3A-08-documents.md)已交付。按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)确认上传、同名替换、原文节选、处理记录、失败重试与窄屏状态后，进入 08.2 账号任务反例。账号库可建库、授权及使用已发布资料，尚未开放上传。真实资料归属迁移需另行批准。
 
 所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 

@@ -1,10 +1,10 @@
-# 交接 · 2026-12-14 · M3A-07 通过，进入 08
+# 交接 · 2026-12-14 · M3A-07 通过，08 文档 V1 待看稿
 
 [当前队列](../../STATUS.md) · [07 详规](../plans/M3A-07-libraries.md) · [知识库 V1](../prototypes/DeepBlue-Brain-library-v1.html) · [审查与复验](../reviews/2026-12-14-M3A-07.md) · [ADR-009](../decisions/ADR-009-library-scope.md)。
 
 ## 下一步
 
-所有者确认 [V5 工作区](../prototypes/DeepBlue-Brain-v5.html)、[登录 V1](../prototypes/DeepBlue-Brain-login-v1.html) 及知识库 V1。07.6 已按[正式入口复验](../reviews/2026-12-14-M3A-07-ui.md)交付。下一项是账号上传、版本预览与任务重试。继续按[界面确认关卡](../plans/PROTOCOL.md#界面确认关卡)先看稿。
+所有者确认 [V5 工作区](../prototypes/DeepBlue-Brain-v5.html)、[登录 V1](../prototypes/DeepBlue-Brain-login-v1.html) 及知识库 V1。07.6 已按[正式入口复验](../reviews/2026-12-14-M3A-07-ui.md)交付。[文档 V1](../prototypes/DeepBlue-Brain-documents-v1.html) 处于[界面确认关卡](../plans/PROTOCOL.md#界面确认关卡)。`node docs/prototypes/check-documents.cjs` 八组离线验证通过，证据见 [08 详规](../plans/M3A-08-documents.md)。确认稿件与授权后从 08.2 账号任务红测开始，保留单机旧行的隔离。样稿没有调用账号上传服务。
 
 正式入口 [App.vue](../../frontend-vue/src/App.vue) 与 [useIdentity.ts](../../frontend-vue/src/composables/useIdentity.ts) 核对模式、身份与退出状态。账号走 [AccountWorkspace.vue](../../frontend-vue/src/AccountWorkspace.vue) → [useLibraries.ts](../../frontend-vue/src/composables/useLibraries.ts) → [ReadingDesk.vue](../../frontend-vue/src/components/ReadingDesk.vue)。新建对话使用灯塔卷首。个人问答与库问答分别处理。中断只查原会话，未知 ID 仍需 M3B 历史列表。单机模式保留旧 `WorkspaceView.vue`。
 
