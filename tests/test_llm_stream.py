@@ -2,6 +2,8 @@
 
 import asyncio
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
@@ -70,6 +72,77 @@ def _delta(content=None, finish=None, *, model=ChatCompletionChunk):
     return model(id="id", created=1, model="test", object="chat.completion.chunk", choices=[{
         "index": 0, "delta": {"content": content}, "finish_reason": finish,
     }])
+
+
+def _generate(client, stream):
+    if stream:
+        return "".join(client.stream_generate("question", system_prompt="system"))
+    return client.generate("question", system_prompt="system")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+def test_attempt_check_failure_is_never_retried_or_wrapped(monkeypatch, stream):
+    client, request = _client(monkeypatch, "openai")
+    failure = TimeoutError("timeout checking access")
+    check = Mock(side_effect=failure)
+    scoped = client.with_attempt_check(check)
+    check.assert_not_called()
+    with pytest.raises(TimeoutError) as error:
+        _generate(scoped, stream)
+    assert error.value is failure
+    check.assert_called_once_with()
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+@pytest.mark.parametrize("provider, sdk", [("openai", OpenAI), ("anthropic", Anthropic)])
+def test_attempt_check_rejects_retry_after_timeout(monkeypatch, provider, sdk, stream):
+    events = []
+    revoked = PermissionError("access revoked")
+
+    def check():
+        events.append("check")
+        if "backoff" in events:
+            raise revoked
+
+    def offline(request):
+        events.append(request.method)
+        raise httpx.ReadTimeout(PRIVATE, request=request)
+
+    monkeypatch.setattr(llm.time, "sleep", lambda seconds: events.append("backoff"))
+    client, _ = _client(monkeypatch, provider)
+    with httpx.Client(transport=httpx.MockTransport(offline), trust_env=False) as transport:
+        client.client = sdk(api_key="offline", base_url="https://offline.invalid/",
+                            http_client=transport, max_retries=1)
+        scoped = client.with_attempt_check(check)
+        with pytest.raises(PermissionError) as error:
+            _generate(scoped, stream)
+        assert error.value is revoked
+        assert events == ["check", "POST", "backoff", "check"]
+        assert client.client.max_retries == 1
+
+
+def test_attempt_checks_are_isolated_across_parallel_calls(monkeypatch):
+    client, request = _client(monkeypatch, "openai", _Stream(_delta("other", "stop")),
+                              _Stream(_delta("original", "stop")))
+    together = Barrier(2, timeout=5)
+
+    def deny():
+        together.wait()
+        raise PermissionError("access revoked")
+
+    denied = client.with_attempt_check(deny)
+    allowed = client.with_attempt_check(together.wait)
+    assert denied is not allowed and allowed is not client and denied is not client
+    assert denied.client is allowed.client is client.client
+    assert denied.config is allowed.config is client.config
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(denied.generate, "question")
+        assert _generate(allowed, stream=True) == "other"
+        with pytest.raises(PermissionError):
+            pending.result()
+    assert _generate(client, stream=True) == "original"
+    assert request.call_count == 2
 
 
 def test_timeout_after_first_token_never_replays_answer(monkeypatch, caplog):

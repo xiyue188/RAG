@@ -5,6 +5,7 @@ LLM 调用模块
 
 import sys
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -14,7 +15,7 @@ from config import (
     ANSWERABLE_MIN_RELEVANCE, RETRIEVAL_MIN_RELEVANCE,
     get_llm_config
 )
-from typing import Optional, List, Dict, Iterator, Tuple
+from typing import Callable, Optional, List, Dict, Iterator, Tuple
 import time
 import functools
 from .logger import get_logger
@@ -137,6 +138,14 @@ class LLMClient:
     封装多个 LLM 提供商的调用接口
     """
 
+    _attempt_check: Optional[Callable[[], None]] = None
+
+    def with_attempt_check(self, check: Callable[[], None]) -> "LLMClient":
+        """复用配置与连接，仅在副本每次请求模型前同步检查，检查异常原样上抛。"""
+        scoped = copy(self)
+        scoped._attempt_check = check
+        return scoped
+
     def __init__(self, provider: Optional[str] = None):
         """
         初始化 LLM 客户端
@@ -244,15 +253,20 @@ class LLMClient:
 
     def _is_retryable(self, exc: Exception) -> bool:
         """判断异常是否值得重试（网络抖动类）"""
+        # 关闭 SDK 重试后，外层也要识别文案为 'Request timed out.' 的超时。
+        if self._attempt_check is not None and self._is_transport_error(exc):
+            return True
         msg = str(exc)
         return any(kw.lower() in msg.lower() for kw in self._RETRY_KEYWORDS)
 
-    def _stream_client(self):
-        # 仅禁用本次流式调用的 SDK 重试，保留共享客户端和连接池。
+    def _client_for_attempt(self, *, stream: bool = False):
+        # 流式或需要逐次检查的请求只能由外层循环重试，不能改共享连接的设置。
+        if not stream and self._attempt_check is None:
+            return self.client
         with_options = getattr(self.client, "with_options", None)
         return with_options(max_retries=0) if with_options else self.client
 
-    def _retry_stream_error(self, exc: Exception) -> bool:
+    def _is_transport_error(self, exc: Exception) -> bool:
         """响应正文可能回显用户输入，不能通过异常文案决定是否重发。"""
         if isinstance(exc, (TimeoutError, ConnectionError)):
             return True
@@ -300,16 +314,18 @@ class LLMClient:
 
         last_exc = None
         for attempt in range(1, self._RETRY_MAX + 1):
+            if self._attempt_check is not None:
+                self._attempt_check()
             try:
                 return dispatch[self.provider]()
             except Exception as e:
                 last_exc = e
                 if self._is_retryable(e) and attempt < self._RETRY_MAX:
                     wait = self._RETRY_DELAY * (2 ** (attempt - 1))
-                    logger.warning(f"LLM 调用失败（第{attempt}次），{wait:.0f}s 后重试: {e}")
+                    logger.warning("LLM 调用失败（第 %d 次），%.0fs 后重试: %s", attempt, wait, type(e).__name__)
                     time.sleep(wait)
                 else:
-                    logger.error(f"LLM 调用失败: {e}", exc_info=True)
+                    logger.error("LLM 调用失败（第 %d 次）: %s", attempt, type(e).__name__)
                     raise
         raise last_exc  # 永远不会到这里，为了类型检查
 
@@ -344,6 +360,8 @@ class LLMClient:
         emitted = False
         has_text = False
         for attempt in range(1, self._RETRY_MAX + 1):
+            if self._attempt_check is not None:
+                self._attempt_check()
             try:
                 with _closing_stream(stream_dispatch[self.provider]()) as stream:
                     for text in stream:
@@ -359,7 +377,7 @@ class LLMClient:
                     raise RuntimeError("模型返回空回答")
                 return
             except Exception as exc:
-                if emitted or attempt == self._RETRY_MAX or not self._retry_stream_error(exc):
+                if emitted or attempt == self._RETRY_MAX or not self._is_transport_error(exc):
                     break
                 wait = self._RETRY_DELAY * (2 ** (attempt - 1))
                 logger.warning("模型流首段前连接失败（第 %d 次），%.1fs 后重试", attempt, wait)
@@ -371,7 +389,7 @@ class LLMClient:
 
     def _generate_openai(self, prompt, system_prompt, temperature, max_tokens):
         """OpenAI API 调用"""
-        response = self.client.chat.completions.create(
+        response = self._client_for_attempt().chat.completions.create(
             model=self.config["model"],
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -385,7 +403,7 @@ class LLMClient:
 
     def _stream_openai(self, prompt, system_prompt, temperature, max_tokens):
         """OpenAI API 流式调用"""
-        stream = self._stream_client().chat.completions.create(
+        stream = self._client_for_attempt(stream=True).chat.completions.create(
             model=self.config["model"],
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -401,7 +419,7 @@ class LLMClient:
 
     def _generate_anthropic(self, prompt, system_prompt, temperature, max_tokens):
         """Anthropic Claude API 调用"""
-        response = self.client.messages.create(
+        response = self._client_for_attempt().messages.create(
             model=self.config["model"],
             system=system_prompt,
             messages=[
@@ -415,7 +433,7 @@ class LLMClient:
 
     def _stream_anthropic(self, prompt, system_prompt, temperature, max_tokens):
         """Anthropic Claude API 流式调用"""
-        with self._stream_client().messages.stream(
+        with self._client_for_attempt(stream=True).messages.stream(
             model=self.config["model"],
             system=system_prompt,
             messages=[
@@ -446,7 +464,7 @@ class LLMClient:
 
     def _generate_zhipu(self, prompt, system_prompt, temperature, max_tokens):
         """智谱AI API 调用"""
-        response = self.client.chat.completions.create(
+        response = self._client_for_attempt().chat.completions.create(
             model=self.config["model"],
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -572,7 +590,7 @@ class LLMClient:
         )
 
         # 调用LLM
-        logger.info(f"生成带引用的答案（模式：{mode}）...")
+        logger.info("生成带引用的答案...")
         response = self.generate(prompt)
 
         # 解析引用
