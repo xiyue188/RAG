@@ -282,9 +282,9 @@ if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 -
 
 另开终端进入 `frontend-vue`，运行 `npm run dev -- --host 127.0.0.1 --strictPort`，访问 `http://127.0.0.1:3000`。Vite 代理 `/api` 到本机 8000 端口。终端隐藏输入两次 15 至 128 字符的口令。开户仅创建普通用户。回环 HTTP 仅供隔离本机使用。已有账号却漏配来源时，服务拒绝匿名业务访问。切换模式先停写并重启。禁用或删除配置不会授予旧资料访问权。
 
-身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。正式 Vue 账号模式目前发送 `use_retrieval=false` 的个人问答。新问题省略 session_id，追问使用服务端返回的 ID。清空会话保留本人的运行记录和原问题。离线测试使用替身，实际启动后发送问题可能调用配置的真实模型。
+身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。未选知识库时为个人问答，发送 `use_retrieval=false`。新问题省略 session_id，追问使用服务端返回的 ID。新建对话保留本人的服务端记录。离线测试使用替身，实际启动后发送问题可能调用配置的真实模型。
 
-M3A-07 的服务端已支持以下单实例用法。[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html) 是离线交互稿，使用合成资料。正式 Vue 尚未接入知识库。账号库初始为空，无法从旧单机库自动继承资料，上传和版本预览留给 08。
+正式 Vue 已接入知识库。登录后选择「知识库管理」，新建或打开库，核对已发布文档，再选「进入问答」。阅读、对照和分析使用同一次回答。装饰封皮与原件分离，引用依据返回的片段。普通账号库初始为空，无法从单机库自动继承资料。账号上传、原件预览和任务重试留给 08。单机上传每份上限 10 MiB，支持文本 PDF、DOCX 正文与表格、UTF-8 的 MD/TXT。无文本的 PDF 页需要先处理，未集成 OCR。
 
 | 任务 | `/api/v1` 下的接口与约束 |
 |---|---|
@@ -296,7 +296,16 @@ M3A-07 的服务端已支持以下单实例用法。[知识库 V1](docs/prototyp
 
 在仓库根运行 `python -m pytest tests/test_identity_access.py tests/test_readiness.py -q` 可离线验证，不需手动开户。参见 [ADR-008](docs/decisions/ADR-008-local-identity.md)。
 
-浏览器回归使用可被 Node 加载的 Playwright 和 Chromium，按需指定 `CHROME_PATH` 和 `TEST_PYTHON`。在 `frontend-vue` 运行 `npm run build`、`node tests/startup.cjs`、`node tests/login-view.mjs` 和 `node tests/identity-browser.cjs`。最后一项只在 `.tmp/identity-e2e-*` 中创建合成数据，启动并重启回环服务，替换模型后核对追踪编号，退出时停止服务。整个过程不需要真实模型密钥。网页中的清空本页只开启新问答，服务端记录保留。未确认退出时先重试，再交给下一位使用者。
+浏览器回归使用可被 Node 加载的 Playwright 和 Chromium，按需指定 `CHROME_PATH` 和 `TEST_PYTHON`。在 `frontend-vue` 运行 `npm run build`、`node tests/startup.cjs`、`node tests/login-view.mjs`、`node tests/library-view.mjs` 和 `node tests/identity-browser.cjs`。最后一项在 `.tmp/identity-e2e-*` 中创建合成数据，启动并重启回环服务，核对授权、引用和追踪号，退出时停止服务。未确认退出时先重试，再交给下一位使用者。
+
+需要亲自试用时，可在完成上述构建后从仓库根运行以下 PowerShell 命令。仅供本机临时体验，绑定回环地址。使用合成账号 `alice`、`bob` 和测试口令 `only synthetic password`。前者拥有「海洋科学」，后者初始无权。SQLite、Chroma、登录、问答流和权限检查真实运行，嵌入与生成使用固定替身，无法评估模型效果。请勿导入个人资料或用于公网部署。
+
+```powershell
+$sample = New-Item -ItemType Directory -Path (Join-Path .tmp ('identity-e2e-' + [guid]::NewGuid().ToString('N'))) -Force
+.\venv\Scripts\python.exe -u tests/identity_browser_server.py $sample.FullName 8765 frontend-vue/dist --library
+```
+
+打开进程打印的 `LOCAL_READY` 地址。回车停止。重启使用同一目录与端口可核对之前的操作。详见[正式界面联测记录](docs/reviews/2026-12-14-M3A-07-ui.md)。
 
 ### 4. Docker 启动（单副本）
 
