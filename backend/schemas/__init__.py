@@ -2,7 +2,7 @@
 数据模型定义（Pydantic v2）
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Literal, Optional
 from datetime import datetime
 
@@ -12,13 +12,23 @@ class QueryRequest(BaseModel):
     """对话查询请求"""
     question: str = Field(..., description="用户问题", min_length=1, max_length=1000)
     session_id: Optional[str] = Field(None, description="聊天 ID。私聊首轮省略，追问沿用服务端已确认的 ID")
+    kb_id: str | None = Field(default=None, min_length=1, max_length=36)
+    document_ids: list[str] | None = Field(default=None, max_length=500, description='省略取库内全部已发布资料，空数组不使用资料')
     use_retrieval: bool = Field(True, description="是否使用知识库检索（false则只用通用知识回答）")
     enable_multi_query: bool = Field(True, description="是否启用多查询扩展")
     enable_rerank: bool = Field(False, description="是否启用重排序")
     enable_hybrid: bool = Field(True, description="是否启用混合检索")
     enable_citation: bool = Field(True, description="是否启用引用追踪")
 
+    @field_validator('document_ids')
+    @classmethod
+    def selection(cls, ids):
+        if ids is None or len(set(ids)) != len(ids) or any(not item.strip() or len(item) > 36 for item in ids):
+            raise ValueError('文档选择无效')
+        return ids
+
     model_config = {
+        "extra": "forbid",
         "json_schema_extra": {
             "examples": [{
                 "question": "什么是宠物政策？",

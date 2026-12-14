@@ -21,6 +21,7 @@ from backend.schemas import (
 from backend.api.sse import checked_chat_events, get_chat_service
 from backend.services.chat_service import AccessRevoked, ConversationBusy, IdentityUnavailable, OwnershipError
 from backend.services.document_service import get_document_service
+from backend.services import libraries
 
 # 用标准库 logging 而非 rag.logger：协议层不 import rag。
 # 日志格式由 rag.logger 在应用启动时统一配置到 root logger，
@@ -53,7 +54,8 @@ async def get_thresholds():
 @router.post("/chat/message", response_model=QueryResponse, summary="发送对话消息（非流式）")
 async def send_message(request: QueryRequest, http: Request):
     """仅返回与 SSE 同样确认过的、已提交的完整回答。"""
-    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval)
+    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval,
+                                kb_id=request.kb_id, document_ids=request.document_ids)
     try:
         chat_service = get_chat_service()
         session_id = chat_service.ensure_session_id(request.session_id)
@@ -62,7 +64,7 @@ async def send_message(request: QueryRequest, http: Request):
         citations = []
         error = None
         stream = chat_service.answer_stream(
-            session_id=session_id, **request.model_dump(exclude={"session_id"}), **access
+            session_id=session_id, **request.model_dump(exclude={"session_id", "kb_id", "document_ids"}), **access
         )
         async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
@@ -85,6 +87,8 @@ async def send_message(request: QueryRequest, http: Request):
     except Exception as exc:
         logger.error("对话请求失败: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="对话请求失败，请稍后重试") from None
+    if error and error.get('code') == 'library_access_revoked':
+        raise HTTPException(404, 'library_access_revoked')
     if error and error.get('code') == 'conversation_unavailable':
         raise HTTPException(404, 'conversation_unavailable')
     if error and error.get('code') == 'access_revoked':
@@ -105,7 +109,7 @@ async def get_history(session_id: str, http: Request):
         return {"session_id": session_id, "history": history}
     except HTTPException:
         raise
-    except OwnershipError:
+    except (OwnershipError, libraries.Unavailable):
         raise HTTPException(404, "conversation_unavailable") from None
     except Exception as exc:
         logger.error("读取会话历史失败: %s", type(exc).__name__)
@@ -124,7 +128,7 @@ async def clear_session(session_id: str, http: Request):
         raise HTTPException(503, 'identity_unavailable') from None
     except ConversationBusy:
         raise HTTPException(409, 'conversation_busy') from None
-    except OwnershipError:
+    except (OwnershipError, libraries.Unavailable):
         raise HTTPException(404, "conversation_unavailable") from None
     except Exception as exc:
         logger.error("清空会话失败: %s", type(exc).__name__)

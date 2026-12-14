@@ -12,7 +12,7 @@ from backend.api.access import chat_options
 from fastapi.responses import StreamingResponse
 
 from backend.schemas import AnswerMetadata, CitationInfo, QueryRequest
-from backend.services import chat_service as service, identity
+from backend.services import chat_service as service, identity, libraries
 # 用标准库 logging：协议层不 import rag（见 tests/test_architecture.py）
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -115,6 +115,8 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
             binding = (session_id, terminal['data']['trace_id'])
             if await access['still_authorized'](answer=binding) is not True:
                 terminal = {'type': 'error', 'data': {'code': 'access_revoked', 'message': '当前会话不可访问'}}
+        except libraries.Unavailable:
+            terminal = service.library_revoked()
         except identity.AnswerUnavailable:
             terminal = {'type': 'error', 'data': {'code': 'conversation_unavailable', 'message': '当前对话不可用'}}
         except Exception as exc:
@@ -174,9 +176,10 @@ async def chat_stream_post(request: QueryRequest, http: Request = None):
     适合前端使用 fetch + ReadableStream 调用。
     session_id 从请求体中读取（前端通过 JSON body 传递）。
     """
-    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval)
+    access = await chat_options(http, request.session_id, retrieval=request.use_retrieval,
+                                kb_id=request.kb_id, document_ids=request.document_ids)
     return _ChatResponse(
-        _sse_event_generator(**request.model_dump(), access=access),
+        _sse_event_generator(**request.model_dump(exclude={'kb_id', 'document_ids'}), access=access),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
