@@ -61,24 +61,39 @@ function resize() {
   expanded.value = !mobile.value;
 }
 
-// A focus change during a read requires another check after that read finishes.
-let verification = 0;
-async function verifyScope() {
-  const ticket = ++verification;
+// Focus and recovery share the final verdict. A focus change during a read still requires a fresh read.
+let verification: Promise<boolean> | undefined;
+let checkAgain = false;
+const disposed = ref(false);
+function verifyScope(): Promise<boolean> {
+  if (disposed.value) return Promise.resolve(false);
+  if (verification) {
+    checkAgain = true;
+    return verification;
+  }
+  verification = checkScope();
+  return verification;
+}
+
+async function checkScope() {
   rechecking.value = true;
   try {
-    while (lib.busy) {
-      await new Promise<void>(resolve => {
-        const unwatch = watch(() => lib.busy, busy => {
-          if (!busy) { unwatch(); resolve(); }
-        }, {flush:'sync'});
-      });
-    }
-    if (ticket !== verification || !props.visible) return false;
-    const ok = await lib.refresh();
-    return ticket === verification && ok && !lib.blocked;
+    do {
+      while (!disposed.value && (lib.busy || !props.visible)) {
+        await new Promise<void>(resolve => {
+          watch(() => disposed.value || (!lib.busy && props.visible), () => resolve(),
+            { flush: 'sync', once: true });
+        });
+      }
+      if (disposed.value) return false;
+      checkAgain = false;
+      const ok = await lib.refresh();
+      if (!checkAgain && props.visible) return ok && !lib.blocked && !disposed.value;
+    } while (!disposed.value);
+    return false;
   } finally {
-    if (ticket === verification) rechecking.value = false;
+    verification = undefined;
+    rechecking.value = false;
   }
 }
 
@@ -147,7 +162,7 @@ onMounted(() => {
   }, 30000);
 });
 onBeforeUnmount(() => {
-  verification++;
+  disposed.value = true;
   generation++;
   window.clearInterval(poll);
   media.removeEventListener('change', resize);
