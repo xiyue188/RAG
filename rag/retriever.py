@@ -43,6 +43,10 @@ class RerankError(RuntimeError):
     """已请求精排，但无法为全部候选取得有效的原始分数。"""
 
 
+class BM25Error(RuntimeError):
+    """词法召回未完成，不能将向量结果作为混合检索结果返回。"""
+
+
 def _predict_logits(predict, pairs: List[List[str]]) -> List[float]:
     import torch
 
@@ -193,10 +197,10 @@ class Retriever:
         """
         for category, keywords in CATEGORY_KEYWORDS.items():
             if any(kw in query for kw in keywords):
-                logger.info(f"查询自动分类: '{query}' -> {category}")
+                logger.info("关键词分类命中")
                 return category
 
-        logger.info(f"查询未匹配任何类别: '{query}'")
+        logger.info("关键词分类未命中")
         return None  # 不过滤
 
     def _extract_category_from_query(self, query: str) -> Optional[str]:
@@ -226,12 +230,12 @@ class Retriever:
             query_lower = query.lower()
             for category in existing_categories:
                 if category.lower() in query_lower:
-                    logger.info(f"查询包含类别名: '{query}' -> {category}")
+                    logger.info("元数据类别匹配成功")
                     return category
 
             return None
         except Exception as e:
-            logger.warning(f"提取类别失败: {e}")
+            logger.warning("提取类别失败: %s", type(e).__name__)
             return None
 
     def retrieve_with_threshold(
@@ -317,12 +321,10 @@ class Retriever:
         if mode == "keyword":
             # 关键词分类模式
             category = self._classify_query_by_keywords(query)
-            logger.info(f"使用关键词模式，分类结果: {category}")
 
         elif mode == "metadata_only":
             # 元数据模式：从查询中提取类别名
             category = self._extract_category_from_query(query)
-            logger.info(f"使用元数据模式，提取类别: {category}")
 
         elif mode == "universal":
             # 通用模式：不分类
@@ -330,7 +332,7 @@ class Retriever:
             logger.info("使用通用模式，不进行分类")
 
         else:
-            logger.warning(f"未知检索模式: {mode}，使用通用模式")
+            logger.warning("未知检索模式，使用通用模式")
             category = None
 
         # 执行检索
@@ -382,11 +384,11 @@ class Retriever:
             if query not in variants:
                 variants.insert(0, query)
 
-            logger.info(f"多查询扩展: '{query}' -> {len(variants)} 个变体")
+            logger.info("多查询扩展: 共 %d 个查询（含原问题）", len(variants))
             return variants
 
         except Exception as e:
-            logger.error(f"多查询扩展失败: {e}")
+            logger.error("多查询扩展失败: %s", type(e).__name__)
             return [query]
 
     def _retrieve_multi_query(
@@ -519,12 +521,7 @@ class Retriever:
     # ============================================================
 
     def invalidate_bm25_cache(self):
-        """上传或删除文档后调用，强制下次检索时重建 BM25 索引。
-
-        逐个属性判断存在性：索引构建失败的路径上 _bm25_index 被设为 None
-        但 _bm25_docs 等可能未赋值，此前无条件 del 会抛 AttributeError，
-        使上传接口的缓存刷新静默失败。
-        """
+        """上传或删除文档后调用，强制下次检索时重建 BM25 索引。"""
         cleared = False
         for attr in ('_bm25_index', '_bm25_docs', '_bm25_metadatas',
                      '_bm25_ids', '_bm25_doc_count'):
@@ -535,74 +532,38 @@ class Retriever:
             logger.info("BM25 索引缓存已清除，下次检索时重建")
 
     def _build_bm25_index(self):
-        """
-        构建 BM25 索引（延迟加载，文档数变化时自动重建）
+        """延迟构建 BM25 索引。仅空库返回 None，构建失败抛出 BM25Error。"""
+        try:
+            current_count = self.vectordb.count()
+            if current_count == 0:
+                self.invalidate_bm25_cache()
+                return None
+            if getattr(self, '_bm25_doc_count', None) == current_count:
+                return self._bm25_index
 
-        使用 jieba 进行中文分词，构建 BM25 索引用于关键词检索
+            self.invalidate_bm25_cache()
+            import jieba
+            from rank_bm25 import BM25Okapi
 
-        返回:
-            BM25Okapi - BM25 索引实例
-        """
-        # 检查文档数是否变化，若变化则强制重建
-        current_count = self.vectordb.count()
-        cached_count = getattr(self, '_bm25_doc_count', -1)
-        if hasattr(self, '_bm25_index') and current_count == cached_count:
-            return self._bm25_index
-        elif hasattr(self, '_bm25_index'):
-            logger.info(f"文档数变化 ({cached_count} → {current_count})，重建 BM25 索引")
-            del self._bm25_index
+            logger.info("构建 BM25 索引...")
+            all_docs = self.vectordb.collection.get()
+            documents = all_docs['documents']
+            if len(documents) != current_count:
+                raise ValueError("BM25 文档数量与库计数不一致")
 
-        if not hasattr(self, '_bm25_index'):
-            try:
-                import jieba
-                from rank_bm25 import BM25Okapi
-
-                logger.info("构建 BM25 索引...")
-
-                # 获取所有文档
-                all_docs = self.vectordb.collection.get()
-                documents = all_docs['documents']
-
-                if not documents:
-                    logger.warning("没有文档可用于构建 BM25 索引")
-                    self._bm25_index = None
-                    self._bm25_docs = []
-                    self._bm25_metadatas = []
-                    self._bm25_ids = []
-                    return None
-
-                # 保存文档元数据（用于返回结果）
-                self._bm25_docs = documents
-                self._bm25_metadatas = all_docs.get('metadatas', [])
-                self._bm25_ids = all_docs.get('ids', [])
-
-                # 中文分词
-                tokenized_docs = []
-                for doc in documents:
-                    # 使用 jieba 分词
-                    tokens = list(jieba.cut_for_search(doc))
-                    tokenized_docs.append(tokens)
-
-                # 构建 BM25 索引
-                self._bm25_index = BM25Okapi(tokenized_docs)
-                self._bm25_doc_count = current_count
-
-                logger.info(f"BM25 索引构建完成（{len(documents)} 个文档）")
-
-            except ImportError as e:
-                logger.warning(
-                    f"缺少依赖库 rank-bm25，Hybrid 混合检索将不可用\n"
-                    f"如需使用 Hybrid 检索，请运行: pip install rank-bm25"
-                )
-                self._bm25_index = None
-            except Exception as e:
-                logger.error(f"构建 BM25 索引失败: {e}")
-                self._bm25_index = None
-                self._bm25_docs = []
-                self._bm25_metadatas = []
-                self._bm25_ids = []
-
-        return self._bm25_index
+            # 分词和建索引都成功后再缓存，失败时下次调用可直接重试。
+            index = BM25Okapi([list(jieba.cut_for_search(doc)) for doc in documents])
+            self._bm25_docs = documents
+            self._bm25_metadatas = all_docs.get('metadatas', [])
+            self._bm25_ids = all_docs.get('ids', [])
+            self._bm25_index = index
+            self._bm25_doc_count = current_count
+            logger.info("BM25 索引构建完成（%d 个文档）", current_count)
+            return index
+        except Exception as exc:
+            logger.error("构建 BM25 索引失败: %s", type(exc).__name__)
+        # 离开异常处理块再抛出，避免把含原文的底层异常挂到 __context__。
+        raise BM25Error("BM25 索引构建失败") from None
 
     def _bm25_search(self, query: str, top_k: int = None) -> List[Dict]:
         """
@@ -626,7 +587,6 @@ class Retriever:
         bm25_index = self._build_bm25_index()
 
         if bm25_index is None:
-            logger.warning("BM25 索引不可用，返回空结果")
             return []
 
         try:
@@ -657,9 +617,9 @@ class Retriever:
 
             return results
 
-        except Exception as e:
-            logger.error(f"BM25 检索失败: {e}")
-            return []
+        except Exception as exc:
+            logger.error("BM25 检索失败: %s", type(exc).__name__)
+        raise BM25Error("BM25 检索失败") from None
 
     def _hybrid_search(
         self,
@@ -811,6 +771,9 @@ class Retriever:
                 - expanded_queries: List[str] | None - 扩展的查询列表
                 - mode: str - 使用的检索模式
                 - stats: Dict - 统计信息
+
+        异常:
+            BM25Error - 混合检索的索引构建或关键词检索失败。
         """
         if top_k is None:
             top_k = TOP_K_RESULTS

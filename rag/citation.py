@@ -351,7 +351,7 @@ class CitationManager:
             return result
 
         except json.JSONDecodeError as e:
-            logger.warning(f"JSON解析失败: {e}，返回原始文本")
+            logger.warning("JSON解析失败: %s，返回原始文本", type(e).__name__)
             # JSON解析失败，返回原始文本
             return {
                 'answer': response,
@@ -361,7 +361,7 @@ class CitationManager:
                 'error': f'JSON解析失败: {str(e)}'
             }
         except Exception as e:
-            logger.error(f"引用解析异常: {e}", exc_info=True)
+            logger.error("引用解析异常: %s", type(e).__name__)
             return {
                 'answer': response,
                 'citations': [],
