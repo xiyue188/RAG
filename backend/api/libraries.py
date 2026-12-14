@@ -85,4 +85,5 @@ async def documents(request: Request, kb_id: str):
         entries = await service.published(sql, grant)
         if grant.member_id:
             track_delivery(request, grants=frozenset([grant.member_id])).sending = True
+            return {'documents': entries, 'member_id': grant.member_id}
         return {'documents': entries}
