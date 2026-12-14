@@ -269,7 +269,7 @@ npm run dev
 - 后端接口文档: `http://localhost:8000/docs`
 - 就绪: `http://localhost:8000/health`；存活: `http://localhost:8000/live`
 
-#### 可选的 M3A-06 身份联测
+#### 可选的 M3A 身份和知识库联测
 
 正式 Vue 通过 `GET /api/v1/auth/mode` 区分单机与账号模式。浏览器访问的来源必须和 `AUTH_ORIGIN` 完全一致。使用隔离的全新数据库并停止旧服务，完成上文迁移后，在同一个 PowerShell 窗口运行以下命令。不要使用个人库存或真实口令。[离线样稿](docs/prototypes/DeepBlue-Brain-login-v1.html) 的示例账号不能用于真实登录。
 
@@ -282,7 +282,17 @@ if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 -
 
 另开终端进入 `frontend-vue`，运行 `npm run dev -- --host 127.0.0.1 --strictPort`，访问 `http://127.0.0.1:3000`。Vite 代理 `/api` 到本机 8000 端口。终端隐藏输入两次 15 至 128 字符的口令。开户仅创建普通用户。回环 HTTP 仅供隔离本机使用。已有账号却漏配来源时，服务拒绝匿名业务访问。切换模式先停写并重启。禁用或删除配置不会授予旧资料访问权。
 
-身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。登录模式只开放个人历史、清空、阈值和显式 `use_retrieval=false` 的 POST 问答及 POST SSE。新问题省略 session_id，追问使用服务端返回的 ID。清空会话保留本人的运行记录和原问题。知识库授权仍待 M3A-07。联测使用替身，实际启动后发送问题可能调用配置的真实模型。
+身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。正式 Vue 账号模式目前发送 `use_retrieval=false` 的个人问答。新问题省略 session_id，追问使用服务端返回的 ID。清空会话保留本人的运行记录和原问题。离线测试使用替身，实际启动后发送问题可能调用配置的真实模型。
+
+M3A-07 的服务端已支持以下单实例用法。[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html) 是离线交互稿，使用合成资料。正式 Vue 尚未接入知识库。账号库初始为空，无法从旧单机库自动继承资料，上传和版本预览留给 08。
+
+| 任务 | `/api/v1` 下的接口与约束 |
+|---|---|
+| 列库、建库 | `GET /libraries`，`POST /libraries` 收 `name`。建库人是固定 Owner。 |
+| 维护成员 | Owner 用 `GET /libraries/{kb_id}/members` 查成员。`PUT` 同路径传已有 `username` 和 `role`，取 `editor` 或 `viewer`。调整角色另带原 `member_id`。`DELETE /libraries/{kb_id}/members/{member_id}` 移除一次授权。409 先刷新再决定是否重试。 |
+| 查目录与提问 | `GET /libraries/{kb_id}/documents` 只列已发布版本。`POST /chat/message` 和 `/chat/stream` 携带 `question`、`kb_id`。省略 `document_ids` 取全库已发布版本，数组只选指定文档，`[]` 表示无文档依据。变更范围需新建问答。 |
+
+从仓库根运行 `python -m pytest tests/test_libraries.py tests/test_library_chat.py tests/test_retrieval_snapshot.py -q`，可用临时库、合成向量和模型替身验证双账号访问、引用与撤权。使用下文的浏览器环境运行 `node docs/prototypes/check-library.cjs` 可单独复验离线样稿。详见 [M3A-07](docs/plans/M3A-07-libraries.md)。
 
 在仓库根运行 `python -m pytest tests/test_identity_access.py tests/test_readiness.py -q` 可离线验证，不需手动开户。参见 [ADR-008](docs/decisions/ADR-008-local-identity.md)。
 
