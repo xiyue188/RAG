@@ -30,6 +30,8 @@ from backend.db.models import (
     Evidence,
     Feedback,
     IngestTask,
+    Library,
+    LibraryMember,
     LoginSession,
     Message,
     Run,
@@ -59,7 +61,8 @@ class TestSchema:
             )
 
         expected = {
-            "users", "login_sessions", "sessions", "messages",
+            "users", "login_sessions", "libraries", "library_members",
+            "sessions", "messages",
             "runs", "run_steps", "tool_calls", "evidence", "citations",
             "feedback", "eval_runs", "eval_results",
             "ingest_tasks", "documents", "document_versions",
@@ -67,8 +70,8 @@ class TestSchema:
         assert expected <= set(names), f"缺表: {expected - set(names)}"
 
     def test_metadata_table_count(self):
-        """15 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
-        assert len(Base.metadata.tables) == 15
+        """17 张表。数量变了要么是新增需求，要么是误删，都该显式改这里。"""
+        assert len(Base.metadata.tables) == 17
 
 
 # ============================================================
@@ -144,6 +147,70 @@ class TestIdentity:
             assert await s.get(User, user.id) is not None
             assert await s.get(Session, "chat") is None
             assert await s.scalar(select(Message.id)) is None
+
+
+class TestLibraries:
+    @pytest.mark.asyncio
+    async def test_role_change_keeps_grant_but_rejoining_gets_a_new_uuid(self, db):
+        async with db.session_scope() as s:
+            owner = User(username="alice", password_hash="hash")
+            reader = User(username="bob", password_hash="hash")
+            s.add_all([owner, reader])
+            await s.flush()
+            library = Library(name="\t " + "课" * 80 + "\u3000", owner_id=owner.id)
+            s.add(library)
+            await s.flush()
+            grant = LibraryMember(kb_id=library.id, user_id=reader.id, role="viewer")
+            s.add(grant)
+
+        await db.dispose_engine()
+        async with db.session_scope() as s:
+            saved = await s.get(Library, library.id)
+            member = (await s.scalars(select(LibraryMember))).one()
+            assert (saved.name, saved.owner_id) == ("课" * 80, owner.id)
+            assert (member.kb_id, member.user_id, member.role) == (saved.id, reader.id, "viewer")
+            for row in (saved, member):
+                assert str(UUID(row.id)) == row.id
+                assert row.created_at.tzinfo == timezone.utc
+            member.role = "editor"
+
+        async with db.session_scope() as s:
+            member = await s.get(LibraryMember, grant.id)
+            assert member.role == "editor"
+            await s.delete(member)
+        async with db.session_scope() as s:
+            s.add(LibraryMember(kb_id=library.id, user_id=reader.id, role="editor"))
+        async with db.session_scope() as s:
+            replacement = (await s.scalars(select(LibraryMember))).one()
+            assert str(UUID(replacement.id)) == replacement.id
+            assert replacement.id != grant.id
+            assert await s.get(LibraryMember, grant.id) is None
+
+    @pytest.mark.asyncio
+    async def test_name_role_and_membership_constraints(self, db):
+        async with db.session_scope() as s:
+            owner = User(username="alice", password_hash="hash")
+            reader = User(username="bob", password_hash="hash")
+            s.add_all([owner, reader])
+            await s.flush()
+            library = Library(name="A", owner_id=owner.id)
+            s.add(library)
+        for name in (" \t\u3000", "x" * 81):
+            with pytest.raises(IntegrityError, match="CHECK"):
+                async with db.session_scope() as s:
+                    s.add(Library(name=name, owner_id=owner.id))
+        # Core inserts skip the ORM name validator.
+        with pytest.raises(IntegrityError, match="CHECK"):
+            async with db.session_scope() as s:
+                await s.execute(Library.__table__.insert().values(name="\t\u3000", owner_id=owner.id))
+        with pytest.raises(IntegrityError, match="CHECK"):
+            async with db.session_scope() as s:
+                s.add(LibraryMember(kb_id=library.id, user_id=reader.id, role="owner"))
+        async with db.session_scope() as s:
+            s.add(LibraryMember(kb_id=library.id, user_id=reader.id, role="viewer"))
+        with pytest.raises(IntegrityError, match="UNIQUE"):
+            async with db.session_scope() as s:
+                s.add(LibraryMember(kb_id=library.id, user_id=reader.id, role="editor"))
 
 
 class TestRunRoundtrip:

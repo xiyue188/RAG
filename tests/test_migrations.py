@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -27,14 +28,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 PRE_IDENTITY = "302abc10da25"
 IDENTITY_REV = "b391ce7a4d62"
+OWNER_REV = "c782ab91e405"
+LIBRARY_REV = "af90d54315b0"
 IDENTITY_TABLES = {"users", "login_sessions"}
+LIBRARY_TABLES = {"libraries", "library_members"}
 ALICE_ID = "11111111-1111-4111-8111-111111111111"
 BOB_ID = "22222222-2222-4222-8222-222222222222"
+KB_ID = "33333333-3333-4333-8333-333333333333"
+GRANT_ID = "44444444-4444-4444-8444-444444444444"
+SECOND_KB_ID = "55555555-5555-4555-8555-555555555555"
+SECOND_GRANT_ID = "66666666-6666-4666-8666-666666666666"
 
 # 这里写死表名而不是从 metadata 反推：反推的话模型删了表测试也跟着"通过"，
 # 而删表是需要有人显式确认的动作。
 EXPECTED_TABLES = {
     *IDENTITY_TABLES,
+    *LIBRARY_TABLES,
     "sessions", "messages",
     "runs", "run_steps", "tool_calls", "evidence", "citations",
     "feedback", "eval_runs", "eval_results",
@@ -60,7 +69,9 @@ def alembic_cfg(monkeypatch, tmp_path: Path) -> Config:
         config, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}"
     )
 
-    cfg = Config(str(PROJECT_ROOT / "alembic.ini"))
+    # The CLI ini invokes fileConfig and disables application loggers for every later test.
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    cfg = Config()
     cfg.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
     cfg.attributes["_test_db_path"] = db_path
     return cfg
@@ -358,12 +369,15 @@ def test_identity_upgrade_conflict_does_not_leave_half_a_schema(alembic_cfg):
         assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [(PRE_IDENTITY,)]
 
 
-@pytest.mark.parametrize("start,target", [
-    (IDENTITY_REV, PRE_IDENTITY),
-    (IDENTITY_REV, "head"),
-    ("head", IDENTITY_REV),
-], ids=["identity-downgrade", "owner-upgrade", "owner-downgrade"])
-def test_revision_failure_rolls_back_schema_and_indexes(alembic_cfg, start, target):
+@pytest.mark.parametrize("start,migrate,target", [
+    (IDENTITY_REV, command.downgrade, PRE_IDENTITY),
+    (IDENTITY_REV, command.upgrade, OWNER_REV),
+    (OWNER_REV, command.downgrade, IDENTITY_REV),
+    (OWNER_REV, command.upgrade, LIBRARY_REV),
+    (LIBRARY_REV, command.downgrade, OWNER_REV),
+], ids=["identity-downgrade", "owner-upgrade", "owner-downgrade",
+        "library-upgrade", "library-downgrade"])
+def test_revision_failure_rolls_back_schema_and_indexes(alembic_cfg, start, migrate, target):
     command.upgrade(alembic_cfg, start)
     path = alembic_cfg.attributes["_test_db_path"]
     schema = "SELECT name,sql FROM sqlite_master WHERE type IN ('table','index') ORDER BY name"
@@ -372,7 +386,6 @@ def test_revision_failure_rolls_back_schema_and_indexes(alembic_cfg, start, targ
         before = conn.execute(schema).fetchall()
         conn.execute("CREATE TRIGGER reject_revision BEFORE UPDATE ON alembic_version "
                      "BEGIN SELECT RAISE(ABORT, 'revision write blocked'); END")
-    migrate = command.upgrade if target == "head" else command.downgrade
     with pytest.raises(IntegrityError, match="revision write blocked"):
         migrate(alembic_cfg, target)
     with closing(sqlite3.connect(path)) as conn:
@@ -422,7 +435,7 @@ def test_owner_fk_and_downgrade_protect_each_owner_independently(alembic_cfg, ta
         conn.execute("INSERT INTO runs(trace_id,query,status,created_at) "
                      "VALUES ('orphan','old','ok','2026-12-10')")
 
-    command.upgrade(alembic_cfg, "head")
+    command.upgrade(alembic_cfg, OWNER_REV)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         for name in ("sessions", "runs"):
@@ -441,3 +454,113 @@ def test_owner_fk_and_downgrade_protect_each_owner_independently(alembic_cfg, ta
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == head
         assert conn.execute(f"SELECT owner_id FROM {table}").fetchall() == [(ALICE_ID,)]
         assert conn.execute("SELECT id FROM users").fetchall() == [(ALICE_ID,)]
+
+
+def test_library_roundtrip_preserves_owners_and_unclaimed_documents(alembic_cfg):
+    command.upgrade(alembic_cfg, OWNER_REV)
+    path = alembic_cfg.attributes["_test_db_path"]
+    old_tables = table_names(path)
+
+    def snapshot(conn):
+        return {table: conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                for table in ("users", "sessions", "runs", "documents")}
+
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("INSERT INTO users(id,username,password_hash,created_at) "
+                     "VALUES (?,'alice','hash','2026-12-12')", (ALICE_ID,))
+        conn.execute("INSERT INTO sessions(id,owner_id,created_at,last_active_at,meta) "
+                     "VALUES ('chat',?,'2026-12-12','2026-12-12','{}')", (ALICE_ID,))
+        conn.execute("INSERT INTO runs(trace_id,session_id,owner_id,query,status,created_at) "
+                     "VALUES ('trace','chat',?,'question','ok','2026-12-12')", (ALICE_ID,))
+        conn.execute("INSERT INTO documents(id,kb_id,filename) "
+                     "VALUES ('a','local','same.md'), ('b',?,'same.md')", (ALICE_ID,))
+        before = snapshot(conn)
+
+    for migrate, target in ((command.upgrade, LIBRARY_REV), (command.downgrade, OWNER_REV),
+                            (command.upgrade, LIBRARY_REV)):
+        migrate(alembic_cfg, target)
+        added = LIBRARY_TABLES if target == LIBRARY_REV else set()
+        assert table_names(path) == old_tables | added
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [(target,)]
+            assert snapshot(conn) == before
+            assert conn.execute("PRAGMA foreign_key_list(documents)").fetchall() == []
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            for table in added:
+                assert conn.execute(f"SELECT 1 FROM {table}").fetchone() is None
+
+
+def test_library_constraints_after_migration(alembic_cfg):
+    command.upgrade(alembic_cfg, "head")
+    path = alembic_cfg.attributes["_test_db_path"]
+    assert LIBRARY_TABLES <= table_names(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        for table, columns in (
+            ("libraries", ["id", "name", "owner_id", "created_at"]),
+            ("library_members", ["id", "kb_id", "user_id", "role", "created_at"]),
+        ):
+            info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            assert [row[1] for row in info] == columns
+            assert all(row[3] for row in info)  # NOT NULL
+            assert [row[1] for row in info if row[5]] == ["id"]
+
+        conn.executemany("INSERT INTO users(id,username,password_hash,created_at) "
+                         "VALUES (?,?,'hash','2026-12-12')", [(ALICE_ID, "alice"), (BOB_ID, "bob")])
+        library = "INSERT INTO libraries(id,name,owner_id,created_at) VALUES (?,?,?,'2026-12-13')"
+        member = ("INSERT INTO library_members(id,kb_id,user_id,role,created_at) "
+                  "VALUES (?,?,?,?,'2026-12-13')")
+        for name in ("", "   ", " padded ", "x" * 81, "\t", "\u3000", "A\xa0"):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                conn.execute(library, (KB_ID, name, ALICE_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute(library, ("local", "A", ALICE_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute(library, (KB_ID, "A", GRANT_ID))
+        conn.execute(library, (KB_ID, "课" * 80, ALICE_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute(member, ("short", KB_ID, BOB_ID, "viewer"))
+        for role in ("owner", "admin", "Viewer"):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                conn.execute(member, (GRANT_ID, KB_ID, BOB_ID, role))
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute(member, (GRANT_ID, KB_ID, GRANT_ID, "viewer"))
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute(member, (GRANT_ID, GRANT_ID, BOB_ID, "viewer"))
+        conn.execute(member, (GRANT_ID, KB_ID, BOB_ID, "viewer"))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            conn.execute(member, (SECOND_GRANT_ID, KB_ID, BOB_ID, "editor"))
+        conn.execute(library, (SECOND_KB_ID, "B", ALICE_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            conn.execute(member, (GRANT_ID, SECOND_KB_ID, BOB_ID, "editor"))
+        conn.execute(member, (SECOND_GRANT_ID, SECOND_KB_ID, BOB_ID, "editor"))
+
+
+@pytest.mark.parametrize("record", ["library", "orphan-member"])
+def test_library_downgrade_refuses_either_nonempty_table(alembic_cfg, record):
+    command.upgrade(alembic_cfg, LIBRARY_REV)
+    path = alembic_cfg.attributes["_test_db_path"]
+    assert LIBRARY_TABLES <= table_names(path)
+
+    def snapshot(conn):
+        return {table: conn.execute(f"SELECT * FROM {table}").fetchall()
+                for table in LIBRARY_TABLES | {"alembic_version"}}
+
+    with closing(sqlite3.connect(path)) as conn, conn:
+        if record == "library":
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("INSERT INTO users(id,username,password_hash,created_at) "
+                         "VALUES (?,'alice','hash','2026-12-12')", (ALICE_ID,))
+            conn.execute("INSERT INTO libraries VALUES (?,'Library',?,'2026-12-13')",
+                         (KB_ID, ALICE_ID))
+        else:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("INSERT INTO library_members VALUES (?,?,?,'viewer','2026-12-13')",
+                         (GRANT_ID, KB_ID, BOB_ID))
+        before = snapshot(conn)
+
+    with pytest.raises(RuntimeError, match="non-empty"):
+        command.downgrade(alembic_cfg, OWNER_REV)
+    with closing(sqlite3.connect(path)) as conn:
+        assert snapshot(conn) == before

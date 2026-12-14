@@ -39,7 +39,7 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 from sqlalchemy.types import JSON, TypeDecorator
 
 
@@ -510,3 +510,49 @@ class LoginSession(Base):
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)
+
+
+# SQL trim() defaults to ASCII space. Match str.strip() for direct writes too.
+_NAME_WHITESPACE = (
+    " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+    "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+class Library(Base):
+    """The owner is recorded here, independently of revocable grants."""
+
+    __tablename__ = "libraries"
+    __table_args__ = (
+        CheckConstraint("length(id) = 36", name="ck_libraries_id_length"),
+        CheckConstraint(
+            f"name = trim(name, '{_NAME_WHITESPACE}') AND length(name) BETWEEN 1 AND 80",
+            name="ck_libraries_name",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(80))
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+
+    @validates("name")
+    def _strip_name(self, key: str, value: str) -> str:
+        return value.strip()
+
+
+class LibraryMember(Base):
+    """A role change keeps the grant ID. Rejoining creates a fresh grant."""
+
+    __tablename__ = "library_members"
+    __table_args__ = (
+        UniqueConstraint("kb_id", "user_id", name="uq_library_members_kb_user"),
+        CheckConstraint("length(id) = 36", name="ck_library_members_id_length"),
+        CheckConstraint("role IN ('editor', 'viewer')", name="ck_library_members_role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    kb_id: Mapped[str] = mapped_column(ForeignKey("libraries.id"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
