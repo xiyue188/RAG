@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, watch } from 'vue';
 import IdentityShell from './components/IdentityShell.vue';
 import WorkspaceView from './WorkspaceView.vue';
+import AccountWorkspace from './AccountWorkspace.vue';
 import { createIdentity, LOGOUT_PENDING } from './composables/useIdentity';
 
 let storage: Storage | undefined;
@@ -51,7 +52,10 @@ onBeforeUnmount(() => {
   <WorkspaceView v-if="phase === 'local'" />
   <IdentityShell v-else :phase="phase" :username="user?.username ?? ''" :notice="notice" :error="error"
     @login="auth.login" @logout="auth.logout" @retry="auth.retry">
-    <WorkspaceView v-if="user" :key="user.id" :owner-id="user.id"
-      @invalid="auth.invalidate" @unavailable="auth.unavailable" />
+    <template #workbench="ui">
+      <AccountWorkspace v-if="user" :key="user.id" :owner-id="user.id" :username="user.username"
+        :visible="phase === 'private'" :look="ui.look" :illustrated="ui.illustrated"
+        @palette="ui.appearance" @logout="ui.logout" @invalid="auth.invalidate" @unavailable="auth.unavailable" />
+    </template>
   </IdentityShell>
 </template>

@@ -15,7 +15,7 @@ const dir = mkdtempSync(join(tmp, 'identity-e2e-'));
 let server, origin;
 
 async function start() {
-  server = spawn(python, ['-u', 'tests/identity_browser_server.py', dir, origin ? new URL(origin).port : '0', build],
+  server = spawn(python, ['-u', 'tests/identity_browser_server.py', dir, origin ? new URL(origin).port : '0', build, '--library'],
     {cwd:root, windowsHide:true, stdio:['pipe','pipe','inherit']});
   const lines = createInterface({input:server.stdout});
   try {
@@ -48,7 +48,7 @@ async function pageFor(context, width, height) {
     if (['error','warning'].includes(m.type()) && !/Failed to load resource/.test(m.text())) issues.push(m.text());
   });
   page.on('request', req => {
-    if (req.url().includes('/documents')) issues.push('unexpected local document request');
+    if (new URL(req.url()).pathname.startsWith('/api/v1/documents')) issues.push('unexpected local document request');
   });
   await page.setViewportSize({width,height});
   await page.goto(origin);
@@ -62,7 +62,7 @@ async function login(page, name) {
   await page.fill('#password','only synthetic password');
   await page.click('#submit');
   await page.waitForSelector('#workspace');
-  assert.equal(await page.locator('.account').innerText(), name);
+  assert.equal(await page.locator('.account').textContent(), name);
   assert.equal(await page.evaluate(() => document.cookie), '');
 }
 
@@ -84,6 +84,73 @@ async function ask(page, question) {
 async function snapshot(page, name) {
   if (process.env.SHOTS) await page.screenshot({path:join(process.env.SHOTS, name+'.png')});
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.reading,.desk,.entry,.catalogue,.tools,.surface')]
+    .filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 1).map(e => e.className)), []);
+}
+
+const button = (page, name) => page.getByRole('button', {name, exact:true});
+async function directory(page) {
+  if (await button(page,'展开侧栏').isVisible()) await button(page,'展开侧栏').click();
+  await button(page,'知识库管理').click();
+}
+
+async function checkLibrary(alice,bob) {
+  const click = name => button(alice, name).click();
+  await directory(alice);
+  await alice.locator('.kb').filter({hasText:'海洋科学'}).click();
+  await alice.locator('.catalogue').waitFor();
+  assert.ok((await alice.locator('.catalogue .jacket-action').first().boundingBox()).width <= 152);
+  await snapshot(alice,'library-desktop');
+  await click('成员');
+  await click('添加成员');
+  await alice.getByLabel('用户名',{exact:true}).fill('bob');
+  await alice.getByLabel('库内角色').selectOption('viewer');
+  await click('添加');
+  await button(alice,'移除 bob').waitFor();
+  await directory(bob);
+  await bob.locator('.kb').filter({hasText:'海洋科学'}).click();
+  await bob.locator('.catalogue').waitFor();
+  assert.equal(await button(bob,'成员').count(),0);
+  await bob.getByLabel('选择 深海热泉.md').uncheck();
+  await snapshot(bob,'library-mobile');
+  await button(bob,'进入问答').click();
+  const input = bob.getByLabel('问题',{exact:true});
+  await input.waitFor();
+  await snapshot(bob,'scoped-opening');
+  const askInLibrary = async text => {
+    await input.fill(text);
+    const stream = bob.waitForResponse('**/chat/stream');
+    await input.press('Enter');
+    const response = await stream;
+    assert.equal(response.status(),200);
+    return response.request().postDataJSON();
+  };
+  const scoped = await askInLibrary('核对资料');
+  assert.equal(scoped.document_ids.length,1);
+  assert.ok(scoped.kb_id && scoped.use_retrieval && scoped.enable_citation && !scoped.session_id);
+  await bob.locator('.answer .citation-marker').first().click();
+  await bob.locator('.source').getByText(/海洋碳汇.md/).waitFor();
+  assert.doesNotMatch(await bob.locator('body').innerText(), /深海热泉/);
+  await snapshot(bob,'source-mobile');
+  await button(bob,'阅读').click();
+  await directory(bob);
+  await button(bob,'清空').click();
+  await button(bob,'进入问答').click();
+  const none = await askInLibrary('空选核对');
+  assert.deepEqual(none.document_ids,[]);
+  assert.equal(none.kb_id,scoped.kb_id);
+  assert.ok(!none.session_id);
+  await bob.getByText('通用知识，未找到可用文档依据',{exact:true}).waitFor();
+  await input.fill('受限草稿');
+  await click('移除 bob');
+  await click('确认移除');
+  await button(alice,'移除 bob').waitFor({state:'detached'});
+  await bob.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await bob.getByRole('alert').filter({hasText:'权限已变更'}).waitFor();
+  assert.equal(await bob.locator('.answer,textarea,.source').count(),0);
+  assert.doesNotMatch(await bob.locator('#workspace').textContent(), /受限草稿|海洋碳汇|空选核对/);
+  await snapshot(bob,'revoked-mobile');
+  console.log('PASS published library, member grant, selection, citation, empty selection, revocation');
 }
 
 async function check(browser) {
@@ -96,13 +163,32 @@ async function check(browser) {
   await snapshot(bob,'login-phone');
   await login(alice,'alice');
   await login(bob,'bob');
+  assert.equal(await button(alice, '知识库管理').count(), 1, 'Missing account directory');
+  await alice.getByRole('heading', {name:/想从资料中了解什么\s*\?/}).waitFor();
+  assert.ok(await alice.locator('.frontispiece').evaluate(canvas => {
+    const copy = canvas.cloneNode(false);
+    const ctx = copy.getContext('2d');
+    ctx.drawImage(canvas,0,0);
+    const data = ctx.getImageData(0,0,canvas.width,canvas.height).data;
+    const ink = data.filter((v,i) => i % 4 === 3 && v).length;
+    return ink > 20000 && ink < canvas.width * canvas.height * .9;
+  }));
+  assert.equal(await alice.locator('.prompts button').count(), 3);
+  await button(alice, '知识库管理').click();
+  await button(alice, '新建知识库').first().click();
+  await alice.getByLabel('知识库名称').fill('个人读书笔记');
+  await button(alice, '创建').click();
+  await alice.getByRole('heading',{name:'个人读书笔记'}).waitFor();
+  await button(alice, '新建对话').click();
+  await button(alice, '资料范围').click();
+  await button(alice, '不使用知识库').click();
   await snapshot(alice,'workspace-desktop');
   const first = await ask(alice, 'alpha');
   assert.equal('session_id' in first.sent, false);
   assert.equal(first.sent.use_retrieval, false);
   const second = await ask(alice, 'beta');
   assert.equal(second.sent.session_id, first.id);
-  const summary = alice.getByRole('button',{name:'追踪摘要'});
+  const summary = alice.getByRole('button',{name:'追踪摘要'}).last();
   if (await summary.getAttribute('aria-expanded') === 'false') await summary.click();
   await alice.locator('dd').getByText(second.trace,{exact:true}).waitFor();
   const other = await ask(bob, 'gamma');
@@ -118,6 +204,7 @@ async function check(browser) {
   assert.equal(records[3].metadata.trace_id,second.trace);
   await bob.reload();
   await bob.waitForSelector('#workspace');
+  await checkLibrary(alice,bob);
   const tab = await pageFor(a,820,1040);
   await tab.waitForSelector('#workspace');
   await tab.fill('[aria-label="问题"]','private draft');

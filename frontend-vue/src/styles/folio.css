@@ -1,0 +1,61 @@
+.account-workspace { position:relative; display:flex; height:100%; overflow:hidden }
+.account-workspace :deep(*) { scrollbar-color:var(--rule) transparent; scrollbar-width:thin }
+.account-workspace :deep(button:focus-visible) { outline:2px solid var(--blue); outline-offset:2px }
+button,.identity,footer,.new,.bar,.modes,dialog div { display:flex; align-items:center; gap:8px }
+button { justify-content:center; border-radius:6px; min-height:34px; padding:5px 8px; color:var(--rail-ink) }
+button:hover { color:var(--blue); background:var(--soft) }
+svg { width:17px; height:17px; flex:none; stroke-width:1.75 }
+.rail { width:var(--nav); background:var(--rail); border-right:1px solid var(--line); display:flex; flex-direction:column; flex:none }
+.identity { padding:0 10px 0 18px; height:69px; flex:none; gap:7px; color:var(--spine); font:18px/1.2 var(--display); white-space:nowrap }
+.identity span { font-weight:400 }
+.brand { width:36px; height:36px }
+.identity button,footer button { margin-left:auto }
+.new { padding:10px 17px 16px; gap:9px }
+.new button { height:40px; width:40px; background:var(--page); border-radius:8px; box-shadow:0 1px 3px #25262712 }
+.new button:hover { color:var(--blue); background:white }
+.new .primary { flex:1; background:var(--blue); color:white; font-weight:600; box-shadow:0 3px 7px #20263913 }
+.new .primary:hover { background:var(--spine); color:white }
+nav { padding:0 14px; flex:1; overflow:auto }
+nav button { width:100%; justify-content:flex-start; margin:2px 0; gap:13px; padding:0 14px; height:39px; color:var(--ink) }
+nav svg { color:var(--rail-ink) }
+nav button[aria-current] { background:var(--page); color:var(--blue); font-weight:600 }
+nav h3 { color:var(--muted); font-size:12px; margin:23px 14px 9px; display:flex; align-items:center; gap:12px }
+nav h3:after { content:''; flex:1; height:1px; background:var(--rule) }
+nav button:has(span) { font-size:13px; gap:10px; height:35px; color:var(--text) }
+nav span,.account { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+footer { padding:17px 19px; gap:11px }
+footer strong { display:grid; place-items:center; color:white; background:var(--spine); border-radius:50%; flex:none; width:35px; height:35px }
+.account { font-weight:600 }
+main { flex:1; display:flex; flex-direction:column; min-width:0 }
+.bar { padding:0 23px 0 30px; height:65px; flex:none; gap:12px }
+.bar b { margin-right:auto; white-space:nowrap }
+.bar #palette { margin-left:6px }
+.modes { background:var(--soft); border-radius:7px; padding:4px; gap:2px }
+.modes button { padding:0 14px; min-height:29px; font-size:13px; color:var(--muted) }
+.modes svg { width:15px }
+.modes button[aria-pressed=true] { color:var(--blue); background:var(--page); box-shadow:0 1px 4px #22252c19; font-weight:600 }
+.surface { flex:1; min-height:0 }
+main>p { margin:auto; color:var(--muted) }
+dialog { padding:20px; margin:auto; width:min(440px,100% - 32px); color:var(--ink); background:var(--page); border-radius:8px }
+dialog::backdrop,.shade { background:#17354342 }
+dialog div { padding-bottom:10px; border-bottom:1px solid var(--line) }
+dialog input { min-width:0; flex:1; background:transparent; outline:none }
+dialog section { padding-top:10px; max-height:55dvh; overflow:auto }
+dialog section button { text-align:left; justify-content:start; width:100%; display:block }
+dialog section svg { display:inline; margin-right:6px }
+dialog p { padding:15px 0; color:var(--muted) }
+dialog section button ~ p { display:none }
+@media(min-width:1600px){ .rail { width:252px } }
+@media(max-width:1280px){ .rail { width:218px } .identity{ padding-inline:12px 6px; font-size:16px; gap:4px } .brand{width:29px;height:29px} }
+@media(max-width:1100px){ .rail { width:204px } .identity{ padding-left:9px; font-size:15px } .bar {padding-inline:15px} }
+@media(max-width:980px){ .bar {height:56px} }
+@media(max-width:780px){
+  .drawer,.shade { position:absolute; inset:0; z-index:4 }
+  .drawer { width:244px; z-index:5 }
+  .identity { font-size:18px; padding-inline:16px 9px; gap:7px }
+  .bar { padding-inline:6px 10px; gap:4px }
+  .bar .modes { margin-left:auto }
+  .modes button {padding-inline:10px}
+}
+@media(max-width:520px){ .modes svg {display:none} .modes button { padding-inline:9px } .bar #palette { margin-left:0 } }
+@media(max-width:360px){ .bar:has(.modes) b {display:none} .bar .modes { margin-inline:auto } }

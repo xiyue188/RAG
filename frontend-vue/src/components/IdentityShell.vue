@@ -1,13 +1,8 @@
 <template>
   <div class="tide" :data-look="look" :data-illustrated="illustrated" :class="{ compact: phase === 'private' }">
-    <header>
+    <header v-if="phase !== 'private' || !$slots.workbench">
       <div id="logo" class="logo">
-        <svg class="brand" aria-hidden="true" viewBox="0 0 48 48">
-          <path fill="var(--sun)" d="M16 15a9 9 0 1 1 17-4q-5 1-10 7z" />
-          <path fill="var(--blue)" d="M2 11c9 0 14 3 21 10C29 14 35 8 46 8v14c-9 0-17 4-23 11C17 26 10 22 2 22z" />
-          <path fill="var(--fold)" d="M24 22Q34 10 46 8v6q-13 1-22 13z" />
-          <path fill="var(--spine)" d="M2 25c8 0 16 5 21 11 7-8 15-11 23-11v8c-10 0-17 4-23 11C17 37 10 33 2 33Z" />
-        </svg>
+        <TideMark class="brand" />
         <span class="wordmark">DeepBlue<span> Brain</span></span>
       </div>
       <bdi v-if="phase === 'private'" class="account" :title="username">{{ username }}</bdi>
@@ -23,7 +18,9 @@
 
     <div v-if="username && (phase === 'private' || phase === 'checking' || phase === 'unavailable')"
       v-show="phase === 'private'" id="workspace" :key="username" :inert="phase !== 'private'">
-      <slot />
+      <slot name="workbench" :look="look" :illustrated="illustrated" :appearance="showAppearance" :logout="showLogout">
+        <slot />
+      </slot>
     </div>
     <main v-if="phase !== 'private'">
       <canvas v-show="illustrated && hasCanvas" :key="look" id="print" ref="plate"
@@ -105,6 +102,7 @@
 import { computed, ref, useTemplateRef, watch } from 'vue';
 import { ArrowRight, Eye, EyeOff, LockKeyhole, LogOut, Palette, RotateCcw, UserRound, X } from 'lucide-vue-next';
 import { drawTidePlate } from '../assets/tidePlate';
+import TideMark from './TideMark.vue';
 
 const props = defineProps<{
   phase: 'checking' | 'login' | 'signing-in' | 'private' | 'signing-out' | 'locked' | 'unavailable';
@@ -125,6 +123,8 @@ const plate = useTemplateRef<HTMLCanvasElement>('plate');
 const look = ref<'atlas' | 'pine'>('atlas');
 const illustrated = ref(true);
 const hasCanvas = ref(true);
+const showAppearance = () => appearanceBox.value?.showModal();
+const showLogout = () => logoutBox.value?.showModal();
 
 function chooseLook(theme: 'atlas' | 'pine') {
   look.value = theme;

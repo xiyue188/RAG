@@ -16,7 +16,11 @@ async function check(browser, mode) {
     if (name === '/vite.svg' || name === '/favicon.ico') return route.fulfill({status:204});
     if (name.startsWith('/api/')) {
       requests.push(name);
-      if (mode === 'interrupted' || mode === 'cancel-check') {
+      if (mode === 'scoped') {
+        if (name.endsWith('/libraries')) return route.fulfill({json:{libraries:[{kb_id:'kb',name:'个人笔记',role:'owner'}]}});
+        if (name.endsWith('/documents')) return route.fulfill({json:{documents:[{document_id:'D1',filename:'笔记.md',version_id:'V1',chunk_count:1}]}});
+      }
+      if (mode === 'interrupted' || mode === 'cancel-check' || mode === 'scoped') {
         if (name.endsWith('/mode')) return route.fulfill({json:{mode:'account'}});
         if (name.endsWith('/me')) return route.fulfill({json:{id:'a',username:'alice',role:'user'}});
         if (name.endsWith('/stream')) return route.fulfill({contentType:'text/event-stream',body:[
@@ -26,7 +30,7 @@ async function check(browser, mode) {
           if (requests.filter(n => n === name).length === 4) return;
           return route.fulfill({status:404});
         }
-        if (name.endsWith('/history/one') && requests.filter(n=>n===name).length === 1) return route.fulfill({status:404});
+        if (name.endsWith('/history/one') && requests.filter(n=>n===name).length === 1) return route.fulfill({status:404,json:{detail:'conversation_unavailable'}});
         if (name.endsWith('/history/one')) return route.fulfill({json:{session_id:'one',history:[
           {role:'user',content:'问题一'}, {role:'assistant',content:'开头和结尾',metadata:{trace_id:'confirmed'}},
         ]}});
@@ -44,7 +48,45 @@ async function check(browser, mode) {
   await page.waitForLoadState('networkidle');
   assert.deepEqual(errors, []);
   assert.equal(requests[0], '/api/v1/auth/mode', JSON.stringify(requests));
-  if (mode === 'interrupted') {
+  if (mode === 'scoped') {
+    const click = name => page.getByRole('button',{name,exact:true}).click({timeout:3500});
+    await click('知识库管理');
+    await page.locator('.kb').click();
+    await click('清空');
+    await page.getByLabel('选择 笔记.md').check();
+    await click('进入问答');
+    await click('资料范围');
+    await click('应用范围');
+    const input = page.getByLabel('问题',{exact:true});
+    await input.fill('问题一');
+    const request = page.waitForRequest('**/chat/stream');
+    await input.press('Enter');
+    assert.deepEqual((await request).postDataJSON().document_ids,['D1']);
+    await page.getByText('开头和结尾',{exact:true}).first().waitFor({timeout:4000});
+    await click('分析');
+    assert.equal(await page.locator('dt').getByText('引用数').locator('..').locator('dd').last().textContent(),'未确认');
+    await click('对照');
+    await page.getByText('尚未确认引用。').waitFor({timeout:3000});
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    const loading = page.waitForRequest('**/documents');
+    await page.route('**/documents', async route => { await paused; await route.fallback(); }, {times:1});
+    const focus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await focus();
+    await loading;
+    await page.route('**/libraries', route => route.fulfill({json:{libraries:[]}}),{times:1});
+    const me = page.waitForResponse('**/auth/me');
+    await focus();
+    await me;
+    release();
+    await page.getByRole('alert').filter({hasText:'权限已变更'}).waitFor({timeout:3000});
+    await click('重试');
+    await page.locator('.kb').waitFor({timeout:3500});
+    await click('智能问答');
+    assert.equal(await page.locator('textarea').count(),0);
+    assert.equal(requests.filter(n=>n.endsWith('/stream')).length,1);
+    assert.deepEqual(errors,[]);
+  } else if (mode === 'interrupted') {
     const input = page.getByLabel('问题', {exact:true});
     await input.fill('问题一');
     await input.press('Enter');
@@ -91,6 +133,6 @@ async function check(browser, mode) {
 
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROME_PATH});
-  try { for (const mode of ['cancel-check', 'interrupted', null, 'account', 'local']) await check(browser, mode); }
+  try { for (const mode of ['scoped','cancel-check', 'interrupted', null, 'account', 'local']) await check(browser, mode); }
   finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

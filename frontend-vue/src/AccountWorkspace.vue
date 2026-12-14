@@ -1,0 +1,219 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
+import { AlignLeft, CodeXml, Columns2, LibraryBig, LogOut, MessagesSquare, Palette, PanelLeftClose,
+  PanelLeftOpen, Plus, Search, MessageSquare, X } from 'lucide-vue-next';
+import TideMark from './components/TideMark.vue';
+import LibraryDirectory from './components/LibraryDirectory.vue';
+import ReadingDesk from './components/ReadingDesk.vue';
+import { useChat } from './composables/useChat';
+import { useLibraries } from './composables/useLibraries';
+import type { LogEntry } from './types';
+
+const props = defineProps<{
+  ownerId: string; username: string; visible: boolean; look: 'atlas' | 'pine'; illustrated: boolean;
+}>();
+const emit = defineEmits<{ invalid: []; unavailable: []; palette: []; logout: [] }>();
+const directory = ref(false);
+const modes = [
+  { id: 'read', label: '阅读', icon: AlignLeft }, { id: 'pair', label: '对照', icon: Columns2 },
+  { id: 'dev', label: '分析', icon: CodeXml },
+] as const;
+const mode = ref<typeof modes[number]['id']>('read');
+const logs = ref<LogEntry[]>([]);
+const draft = ref('');
+let generation = 0;
+const invalid = () => emit('invalid');
+const lib = useLibraries(props.ownerId, invalid, reset);
+const chat = useChat(logs, undefined, {
+  ownerId: props.ownerId, getScope: () => lib.scope, onInvalid: invalid,
+  recheckScope: () => verifyScope(),
+  onRevoked: () => lib.revoke(), onUnavailable: () => { generation++; emit('unavailable'); },
+});
+const { messages, lastAnswer, isThinking } = chat;
+const questions = computed(() => messages.value.filter(m => m.role === 'user'));
+const search = useTemplateRef<HTMLDialogElement>('search');
+const term = ref('');
+const desk = useTemplateRef<InstanceType<typeof ReadingDesk>>('desk');
+const rail = useTemplateRef<HTMLElement>('rail');
+const openRail = useTemplateRef<HTMLButtonElement>('openRail');
+const media = window.matchMedia('(max-width: 780px)');
+const mobile = ref(media.matches);
+const expanded = ref(!media.matches);
+const drawer = computed(() => mobile.value && expanded.value);
+const rechecking = ref(false);
+const canAsk = computed(() => props.visible && !lib.blocked && !lib.busy && !rechecking.value);
+
+function reset() {
+  generation++;
+  chat.clearChat();
+  draft.value = term.value = '';
+  search.value?.close();
+  desk.value?.reset();
+}
+
+function fold() {
+  expanded.value = !expanded.value;
+  nextTick(() => expanded.value ? rail.value?.querySelector('button')?.focus() : openRail.value?.focus());
+}
+
+function resize() {
+  mobile.value = media.matches;
+  expanded.value = !mobile.value;
+}
+
+// A focus change during a read requires another check after that read finishes.
+let verification = 0;
+async function verifyScope() {
+  const ticket = ++verification;
+  rechecking.value = true;
+  try {
+    while (lib.busy) {
+      await new Promise<void>(resolve => {
+        const unwatch = watch(() => lib.busy, busy => {
+          if (!busy) { unwatch(); resolve(); }
+        }, {flush:'sync'});
+      });
+    }
+    if (ticket !== verification || !props.visible) return false;
+    const ok = await lib.refresh();
+    return ticket === verification && ok && !lib.blocked;
+  } finally {
+    if (ticket === verification) rechecking.value = false;
+  }
+}
+
+async function navigate(toDirectory: boolean, fresh = false) {
+  if (mobile.value) expanded.value = false;
+  if (fresh) reset();
+  if (toDirectory || lib.blocked) {
+    directory.value = true;
+    if (!lib.busy) await lib.refresh();
+  } else {
+    if (lib.current && !await verifyScope()) return;
+    if (fresh || mobile.value) mode.value = 'read';
+    directory.value = false;
+    nextTick(() => desk.value?.focus());
+  }
+}
+
+async function jump(id: string) {
+  search.value?.close();
+  if (mobile.value) expanded.value = false;
+  if (directory.value) await navigate(false);
+  desk.value?.jump(id);
+}
+
+function stop() {
+  generation++;
+  chat.stopReceiving();
+}
+
+// After an ambiguous end only a saved turn can confirm the result. Never auto-resend.
+async function send(retry = false) {
+  if (!canAsk.value || isThinking.value) return;
+  const text = draft.value.trim();
+  if (!retry && !text) return;
+  const version = ++generation;
+  if (retry) {
+    if (chat.canRecover.value && await chat.recoverLast()) return;
+    if (version !== generation || !canAsk.value) return;
+    await chat.retryLast();
+  } else {
+    draft.value = '';
+    await chat.sendMessage(text);
+  }
+  const answer = lastAnswer.value;
+  if (answer?.status === 'stopped') return;
+  for (const delay of [0, 500, 1500]) {
+    if (!chat.canRecover.value || version !== generation) return;
+    if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
+    if (version !== generation || !props.visible || answer !== lastAnswer.value ||
+        !chat.canRecover.value || await chat.recoverLast()) return;
+  }
+}
+
+watch(() => lib.blocked, blocked => { if (blocked) directory.value = true; });
+watch(() => props.visible, visible => {
+  if (!visible) {
+    search.value?.close();
+    rail.value?.closest('#workspace')?.querySelectorAll('dialog[open]').forEach(d => (d as HTMLDialogElement).close());
+  } else if (lib.current || directory.value) void verifyScope();
+}, {flush:'sync'});
+let poll: number;
+onMounted(() => {
+  media.addEventListener('change', resize);
+  poll = window.setInterval(() => {
+    if (props.visible && !document.hidden && lib.current && !lib.blocked && !lib.busy) void lib.refresh();
+  }, 30000);
+});
+onBeforeUnmount(() => {
+  verification++;
+  generation++;
+  window.clearInterval(poll);
+  media.removeEventListener('change', resize);
+  lib.dispose();
+  chat.dispose();
+});
+</script>
+
+<template>
+  <div class="account-workspace" @keydown.esc="drawer && fold()">
+    <div v-if="drawer" class="shade" @click="fold" />
+    <aside ref="rail" v-show="expanded" class="rail" aria-label="主导航" :class="{drawer}" :inert="rechecking">
+      <div class="identity">
+        <TideMark class="brand" /><b>DeepBlue <span>Brain</span></b>
+        <button title="收起侧栏" aria-label="收起侧栏" @click="fold"><PanelLeftClose /></button>
+      </div>
+      <div class="new">
+        <button class="primary" @click="navigate(false,true)"><Plus />新建对话</button>
+        <button title="搜索当前问答和资料" aria-label="搜索当前问答和资料" @click="term = ''; search?.showModal()"><Search /></button>
+      </div>
+      <nav v-show="!rechecking">
+        <button :aria-current="directory ? 'page' : undefined" @click="navigate(true)"><LibraryBig />知识库管理</button>
+        <button :aria-current="!directory ? 'page' : undefined" @click="navigate(false)"><MessagesSquare />智能问答</button>
+        <template v-if="questions.length">
+          <h3>本次对话</h3>
+          <button v-for="q in questions" :key="q.id" @click="jump(q.id)"><MessageSquare /><span>{{ q.content }}</span></button>
+        </template>
+        <template v-if="lib.current">
+          <h3>当前知识库</h3>
+          <button @click="navigate(true)"><LibraryBig /><span>{{ lib.current.name }}</span></button>
+        </template>
+      </nav>
+      <footer><strong>{{ username[0].toUpperCase() }}</strong><bdi class="account" :title="username">{{ username }}</bdi>
+        <button id="logout" title="退出登录" aria-label="退出登录" @click="emit('logout')"><LogOut /></button>
+      </footer>
+    </aside>
+    <main :inert="drawer">
+      <header class="bar">
+        <button v-if="!expanded" ref="openRail" title="展开侧栏" aria-label="展开侧栏" @click="fold"><PanelLeftOpen /></button>
+        <b>{{ directory ? '知识库管理' : '智能问答' }}</b>
+        <div v-if="!directory" class="modes" role="group" aria-label="问答布局">
+          <button v-for="item in modes" :key="item.id" :aria-pressed="mode === item.id" @click="mode = item.id">
+            <component :is="item.icon" />{{item.label}}
+          </button>
+        </div>
+        <button id="palette" title="工作区外观" aria-label="工作区外观" @click="emit('palette')"><Palette /></button>
+      </header>
+      <div v-show="!rechecking" class="surface">
+        <LibraryDirectory v-if="directory" :lib="lib" :illustrated="illustrated" @ask="navigate(false)" />
+        <ReadingDesk v-else ref="desk" v-model="draft" :lib="lib" :look="look" :illustrated="illustrated"
+          :messages="messages" :mode="mode" :busy="isThinking" :enabled="canAsk" :logs="logs"
+          @send="send()" @stop="stop" @retry="send(true)" @directory="navigate(true)" @mode="mode = $event" />
+      </div>
+      <p v-if="rechecking" role="status">正在核对资料范围…</p>
+    </main>
+    <dialog ref="search" aria-label="搜索当前问答和资料">
+      <div><Search /><input autofocus v-model="term" aria-label="搜索" placeholder="搜索当前问答和资料" />
+        <button aria-label="关闭" @click="search?.close()"><X /></button></div>
+      <section>
+        <button v-for="q in questions.filter(q => q.content.includes(term))" :key="q.id" @click="jump(q.id)">{{ q.content }}</button>
+        <button v-for="doc in lib.documents.filter(d => d.filename.includes(term))" :key="doc.document_id"
+          @click="search?.close(); navigate(true)"><LibraryBig />{{doc.filename}}</button>
+        <p>当前问答与资料中没有匹配项</p>
+      </section>
+    </dialog>
+  </div>
+</template>
+
+<style scoped src="./styles/folio.css"></style>
