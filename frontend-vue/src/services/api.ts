@@ -1,11 +1,12 @@
 import { API_BASE_URL } from '@/constants';
 import type {
-  BackendChunkInfo, BackendDocumentListResponse, SSEEvent, ThresholdConfig,
+  AnswerSource, BackendChunkInfo, BackendDocumentListResponse, SSEEvent, ThresholdConfig,
 } from '@/types';
 import { readSSE } from './sse.ts';
 
 type Replacement = { document_id: string; expected_version: string };
 type ChatHistoryTurn = { question: string; content: string; traceId: string };
+export type ChatScope = { kb_id: string; document_ids?: string[] };
 
 function workspaceHeaders(ownerId: string) {
   if (!ownerId.trim() || ownerId.trim() !== ownerId) throw new Error('缺少工作区身份');
@@ -21,12 +22,34 @@ export class ChatRequestError extends Error {
   }
 }
 
+// 只保留可处理的业务码。通用 403（如来源被拒）不能据此判断库或登录失效。
+function accessError(code: unknown) {
+  switch (code) {
+    case 'authentication_required':
+    case 'access_revoked': return 'access_revoked';
+    case 'identity_unavailable': return code;
+    case 'library_access_revoked':
+    case 'library_access_unavailable':
+    case 'conversation_unavailable': return 'library_access_revoked';
+    case 'new_conversation_required':
+    case 'unexpected_library_scope': return 'unexpected_library_scope';
+  }
+}
+
 async function checkChatResponse(response: Response) {
   if (response.ok) return;
   if (response.status === 401) throw new ChatRequestError('access_revoked');
   const body = await response.json().catch(() => null);
-  const code = body?.detail ?? body?.code;
-  throw new ChatRequestError(code === 'identity_unavailable' || code === 'access_revoked' ? code : 'http_error');
+  throw new ChatRequestError(accessError(body?.detail ?? body?.code) ?? 'http_error');
+}
+
+// 省略 document_ids 表示全库，不能把拼错的字段或非法数组过滤成省略。
+function validChatScope(scope: ChatScope) {
+  const validId = (id: string) => typeof id === 'string' && id.length > 0 && id.length <= 36 && id.trim() === id;
+  if (!scope || !validId(scope.kb_id) || scope.kb_id === 'local' ||
+      Object.keys(scope).some(key => key !== 'kb_id' && key !== 'document_ids')) return false;
+  const ids = scope.document_ids;
+  return ids === undefined || (Array.isArray(ids) && ids.length <= 500 && ids.every(validId) && new Set(ids).size === ids.length);
 }
 
 function checkUploadReceipt(data: Record<string, unknown>, filename: string, target?: Replacement) {
@@ -196,7 +219,8 @@ class ApiService {
    * @param onEvent SSE 事件回调
    * @param signal 停止接收，不代表服务端已撤销本轮
    * @param ownerId 私聊工作区预期账号，由服务端与登录身份核对
-   * @param onPendingTrace 仅供中断后核对历史，正常结束前不交付 done
+   * @param onPendingTrace 暂存待核对的追踪号和来源，正常结束前不交付 done
+   * @param scope 账号库问答范围。省略是个人问答，空数组仍绑定知识库。
    */
   async sendChatStream(
     question: string,
@@ -205,23 +229,30 @@ class ApiService {
     onEvent: (event: SSEEvent) => void,
     signal?: AbortSignal,
     ownerId?: string,
-    onPendingTrace?: (traceId: string) => void
+    onPendingTrace?: (traceId: string, source: AnswerSource) => void,
+    scope?: ChatScope,
   ): Promise<void> {
     signal?.throwIfAborted();
-    const privateChat = ownerId !== undefined;
-    if (privateChat && useRetrieval) throw new Error('私聊暂不支持检索');
+    const account = ownerId !== undefined;
+    const scoped = scope !== undefined;
+    if ((account && useRetrieval !== scoped) || (scoped && (!account || !validChatScope(scope)))) {
+      throw new ChatRequestError('unexpected_library_scope');
+    }
+    const emptySelection = scope?.document_ids?.length === 0;
     const requestBody = {
       question,
       session_id: sessionId,
       use_retrieval: useRetrieval,
-      enable_citation: !privateChat
+      enable_citation: !account || scoped,
+      kb_id: scope?.kb_id,
+      document_ids: scope?.document_ids,
     };
 
     const response = await fetch(`${this.baseUrl}/chat/stream`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(privateChat && workspaceHeaders(ownerId)),
+        ...(account && workspaceHeaders(ownerId)),
       },
       mode: 'same-origin',
       body: JSON.stringify(requestBody),
@@ -236,31 +267,41 @@ class ApiService {
     for await (const event of readSSE(response, signal)) {
       signal?.throwIfAborted();
       const { type, data } = event;
-      if (privateChat && type === 'error' && (data.code === 'access_revoked' || data.code === 'identity_unavailable')) {
-        throw new ChatRequestError(data.code);
+      if (account && type === 'error') {
+        const code = accessError(data.code);
+        if (code) throw new ChatRequestError(code);
       }
       if (receipt || type === 'all_complete' || type === 'upload_complete') {
-        if (privateChat) throw new ChatRequestError('invalid_stream');
+        if (account) throw new ChatRequestError('invalid_stream');
         throw new Error('回答终态重复或顺序错误');
       }
       if (type === 'error') {
         await onEvent(event);
         throw new Error(data.message || data.error || '回答失败');
       }
-      if (privateChat && type === 'connected') connectedId = data.session_id;
+      if (account && type === 'connected') connectedId = data.session_id;
+      if (emptySelection && ((type === 'retrieval_results' && (data.results?.length || data.total > 0)) ||
+          (type === 'generation_start' && data.num_docs > 0) || (type === 'citations' && data.citations?.length))) {
+        throw new ChatRequestError('unexpected_library_scope');
+      }
       if (type === 'done') {
         const { success, trace_id, source } = data;
         if (success !== true || typeof trace_id !== 'string' || !trace_id.trim() ||
             (source !== 'documents' && source !== 'general' && source !== 'disabled')) {
-          if (privateChat) throw new ChatRequestError('invalid_stream');
+          if (account) throw new ChatRequestError('invalid_stream');
           throw new Error('回答完成回执无效');
         }
-        if (privateChat) {
-          if (!connectedId || source !== 'disabled' || trace_id.trim() !== trace_id ||
-              (data.session_id !== undefined && data.session_id !== connectedId)) {
+        if (account) {
+          if (scoped && (source === 'disabled' || (emptySelection && source === 'documents'))) {
+            throw new ChatRequestError('unexpected_library_scope');
+          }
+          if (data.session_id !== undefined && data.session_id !== connectedId) {
+            throw new ChatRequestError(scoped ? 'session_mismatch' : 'invalid_stream');
+          }
+          if (!connectedId || (!scoped && source !== 'disabled') || trace_id.trim() !== trace_id) {
             throw new ChatRequestError('invalid_stream');
           }
-          onPendingTrace?.(trace_id);
+          onPendingTrace?.(trace_id, source);
         }
         receipt = { type, data: { success, trace_id, source } };
         continue;

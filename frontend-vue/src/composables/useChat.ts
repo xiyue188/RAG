@@ -1,17 +1,26 @@
 import { computed, reactive, ref, shallowRef, type Ref } from 'vue';
-import { apiService, ChatRequestError } from '@/services/api';
+import { apiService, ChatRequestError, type ChatScope } from '@/services/api';
 import { ANSWER_STATUS } from '@/constants';
 import type { AnswerSource, AnswerStatus, CitationDetail, LogEntry, Message, SSEEvent } from '@/types';
 import { useSSEStream } from './useSSEStream';
 
 const newSession = () => `session-${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
 type StreamCitation = Omit<CitationDetail, 'chunkId'> & { chunk_id: string };
-type Recovery = { sessionId: string; question: string; answer: Message; traceId?: string };
+type Receipt = { source: AnswerSource; traceId: string; citations: CitationDetail[] };
+type Recovery = { sessionId: string; question: string; answer: Message; receipt?: Receipt };
+
+// 账号日志不记录消解、改写或扩展后的私人问题。
+const libraryEvents = new Set([
+  'retrieval_status', 'hybrid_search_start', 'bm25_indexing', 'bm25_indexed',
+  'rerank_start', 'rerank_done', 'retrieval_results', 'retrieval_done', 'citations',
+]);
 
 export type PrivateChatOptions = {
   ownerId: string;
   onInvalid: () => void;
   onUnavailable: () => void;
+  getScope?: () => ChatScope | undefined;
+  onRevoked?: () => void;
 };
 
 export function useChat(
@@ -21,7 +30,8 @@ export function useChat(
   const messages: Ref<Message[]> = ref([]);
   const active = shallowRef<{ controller: AbortController; answer: Message } | null>(null);
   const isThinking = computed(() => !!active.value);
-  const isRagEnabled = ref(!workspace);
+  const localRag = ref(true);
+  const isRagEnabled = workspace ? computed(() => workspace.getScope?.() !== undefined) : localRag;
   const currentRelevance = ref(0);
   const lastAnswer = computed(() => messages.value.at(-1));
   const recovery = shallowRef<Recovery>();
@@ -30,6 +40,7 @@ export function useChat(
   const relevanceBasis = computed(() => lastAnswer.value?.relevanceBasis ?? null);
   const { eventToLog, updateStatusFromEvent, currentStatus, resetStatus } = useSSEStream({ isolated: !!workspace });
   let sessionId = workspace ? undefined : newSession();
+  let chatScope: ChatScope | undefined;
   let disposed = false;
   let turn = 0;
 
@@ -46,6 +57,16 @@ export function useChat(
     onCitationsReceived?.(answer.citations ?? []);
   };
 
+  const confirm = (answer: Message, receipt: Receipt) => {
+    answer.source = receipt.source;
+    answer.traceId = receipt.traceId;
+    if (receipt.source === 'documents') {
+      answer.citationDetails = receipt.citations;
+      answer.citations = [...new Set(receipt.citations.map(c => c.chunkId))];
+    }
+    finish(answer, 'complete');
+  };
+
   const reset = () => {
     const pending = active.value;
     active.value = null;
@@ -53,6 +74,7 @@ export function useChat(
     recovery.value = undefined;
     unresolvedQuestions.clear();
     sessionId = workspace || disposed ? undefined : newSession();
+    chatScope = undefined;
     messages.value = [];
     logs.value = workspace || disposed ? [] : logs.value.filter(log => !log.chat);
     currentRelevance.value = 0;
@@ -71,13 +93,30 @@ export function useChat(
     reset();
   };
 
-  const handleIdentity = (code: unknown) => {
+  // 父组件切换范围时会清空对话。另核对当前值以覆盖原地修改和清空前已到达的帧。
+  const sameScope = (scope: ChatScope | undefined) => {
+    const ids = chatScope?.document_ids;
+    return chatScope?.kb_id === scope?.kb_id && ids?.length === scope?.document_ids?.length &&
+      (!Array.isArray(ids) || ids.every((id, i) => id === scope?.document_ids?.[i]));
+  };
+
+  const isCurrent = (controller: AbortController) => {
+    if (active.value?.controller !== controller) return false;
+    if (sameScope(workspace?.getScope?.())) return true;
+    reset();
+    return false;
+  };
+
+  const handleAccess = (code: unknown) => {
     if (!workspace) return;
     if (code === 'access_revoked') {
       dispose();
       workspace.onInvalid();
     } else if (code === 'identity_unavailable') {
       workspace.onUnavailable();
+    } else if (chatScope !== undefined && (code === 'library_access_revoked' || code === 'unexpected_library_scope')) {
+      reset();
+      workspace.onRevoked?.();
     }
   };
 
@@ -86,36 +125,48 @@ export function useChat(
     const target = recovery.value;
     if (!target || !ownerId || active.value || target.answer !== lastAnswer.value) return false;
     const controller = new AbortController();
-    const { answer } = target;
+    const { answer, receipt } = target;
     active.value = { controller, answer };
+    if (!isCurrent(controller)) return false;
     try {
       const history = await apiService.getChatHistory(target.sessionId, ownerId, controller.signal);
-      if (active.value?.controller !== controller) return false;
+      if (!isCurrent(controller)) return false;
       const confirmed = messages.value.filter(m => m.status === 'complete');
       const saved = history.at(-1);
       if (!saved || history.length !== confirmed.length + 1 ||
           confirmed.some((m, i) => m.traceId !== history[i].traceId || m.traceId === saved.traceId) ||
           saved.question !== target.question || !saved.content.startsWith(answer.content) ||
-          (target.traceId && saved.traceId !== target.traceId)) return false;
+          (receipt && (saved.traceId !== receipt.traceId || saved.content !== answer.content))) return false;
 
       sessionId = target.sessionId;
       recovery.value = undefined;
       answer.content = saved.content;
-      answer.traceId = saved.traceId;
-      answer.source = 'disabled';
       delete answer.failureHint;
-      finish(answer, 'complete');
+      // 历史只有正文和 trace。没有同轮回执时，库问答无法区分文档与通用来源。
+      if (receipt) confirm(answer, receipt);
+      else {
+        answer.traceId = saved.traceId;
+        if (!chatScope) answer.source = 'disabled';
+        finish(answer, 'complete');
+      }
       return true;
     } catch (error) {
-      if (active.value?.controller === controller && error instanceof ChatRequestError) handleIdentity(error.code);
+      if (isCurrent(controller) && error instanceof ChatRequestError) handleAccess(error.code);
       return false;
     } finally {
       if (active.value?.controller === controller) active.value = null;
     }
   };
 
-  const sendMessage = async (text: string, useRetrieval = isRagEnabled.value) => {
-    if (disposed || !text.trim() || active.value || (workspace && (!ownerId?.trim() || useRetrieval))) return;
+  const sendMessage = async (text: string, requestedRetrieval?: boolean) => {
+    if (disposed || !text.trim() || active.value || (workspace && !ownerId?.trim())) return;
+    const selected = workspace?.getScope?.();
+    if (messages.value.length && !sameScope(selected)) return reset();
+    const useRetrieval = requestedRetrieval ?? (workspace ? selected !== undefined : localRag.value);
+    if (workspace && useRetrieval !== (selected !== undefined)) return;
+    const scope = selected && { ...selected };
+    if (Array.isArray(scope?.document_ids)) scope.document_ids = [...scope.document_ids];
+    chatScope = scope;
     // 同会话此前中断的同题也可能已经提交，单靠一个新编号无法区分两次请求。
     if (workspace && sessionId && (recovery.value || lastAnswer.value?.status === 'unconfirmed')) {
       const previous = messages.value.at(-2);
@@ -137,24 +188,33 @@ export function useChat(
     onCitationsReceived?.([]);
 
     // 正文实时显示；引用、来源与追踪 ID 仅在整条流成功后一起生效。
-    let receipt: { source: AnswerSource; traceId: string } | undefined;
+    let receipt: Receipt | undefined;
     let citations: CitationDetail[] = [];
     let failed = false;
     let failureCode: string | undefined;
     let connectedId: string | undefined;
+    const logStart = logs.value.length;
     const rejectSession = () => {
       failed = true;
       answer.content = '';
       recovery.value = undefined;
+      if (scope) {
+        logs.value.splice(logStart);
+        currentRelevance.value = 0;
+        delete answer.relevanceBasis;
+      }
     };
     const onEvent = ({ type, data }: SSEEvent) => {
-      if (active.value?.controller !== controller || failed) return;
+      if (!isCurrent(controller) || failed) return;
       if (type === 'error') {
         failed = true;
         failureCode = data.code;
         if (data.code !== 'persistence' && data.code !== 'chat_unconfirmed') recovery.value = undefined;
         if (data.code === 'persistence') answer.failureHint = '未确认保存，请核对会话历史';
         if (data.code === 'busy') answer.failureHint = '当前会话仍在处理，请稍后再试';
+        if (scope && data.code === 'history') answer.failureHint = '会话历史读取失败，请稍后再试';
+        if (scope && data.code === 'retrieval') answer.failureHint = '检索未完成，请核对知识库状态';
+        if (scope && data.code === 'generation') answer.failureHint = '回答生成中断，内容不完整';
         return;
       }
       if (workspace && type === 'connected') {
@@ -170,14 +230,15 @@ export function useChat(
       if (type === 'done') {
         recovery.value = undefined;
         const { success, trace_id, source } = data;
-        if (workspace && (!connectedId || source !== 'disabled' || messages.value.some(m => m.traceId === trace_id))) return;
+        if (workspace && (!connectedId || messages.value.some(m => m.traceId === trace_id))) return;
         if (success === true && typeof trace_id === 'string' && trace_id.trim() &&
             (source === 'documents' || source === 'general' || source === 'disabled')) {
-          receipt = { source, traceId: trace_id };
+          receipt = { source, traceId: trace_id, citations };
         }
         return;
       }
-      if (workspace && type !== 'answer_chunk' && type !== 'generation_chunk' && type !== 'generation_start') return;
+      if (workspace && type !== 'answer_chunk' && type !== 'generation_chunk' && type !== 'generation_start' &&
+          !(scope && scope.document_ids?.length !== 0 && libraryEvents.has(type))) return;
       if (workspace && !connectedId) return rejectSession();
       if (type === 'answer_complete') return;
       updateStatusFromEvent(type);
@@ -185,7 +246,7 @@ export function useChat(
         answer.content += data.content ?? data.chunk ?? '';
         return;
       }
-      logs.value.push({ ...eventToLog({ type, data }), chat: true });
+      if (!scope || type !== 'citations') logs.value.push({ ...eventToLog({ type, data }), chat: true });
       if (type === 'retrieval_results') {
         const top = data.results?.[0];
         if (typeof top?.relevance === 'number') currentRelevance.value = Math.max(0, Math.min(1, top.relevance));
@@ -202,16 +263,17 @@ export function useChat(
       }
     };
 
-    const onPendingTrace = (traceId: string) => {
-      if (active.value?.controller !== controller || !connectedId || failed) return;
+    const onPendingTrace = (traceId: string, source: AnswerSource) => {
+      if (!isCurrent(controller) || !connectedId || failed) return;
       recovery.value = answer.content.trim() && !messages.value.some(m => m.traceId === traceId)
-        ? { sessionId: connectedId, question: text, answer, traceId } : undefined;
+        ? { sessionId: connectedId, question: text, answer, receipt: { traceId, source, citations } } : undefined;
     };
     try {
-      await apiService.sendChatStream(text, sessionId, useRetrieval, onEvent, controller.signal, ownerId, onPendingTrace);
+      await apiService.sendChatStream(text, sessionId, useRetrieval, onEvent, controller.signal, ownerId, onPendingTrace, scope);
     } catch (error) {
-      if (active.value?.controller !== controller) return;
+      if (!isCurrent(controller)) return;
       if (workspace && error instanceof ChatRequestError) {
+        if (error.code === 'session_mismatch') rejectSession();
         failed = error.code !== 'invalid_stream';
         failureCode = error.code;
         recovery.value = undefined;
@@ -219,21 +281,15 @@ export function useChat(
       // 断流或协议错误不能推断是否已提交。
       receipt = undefined;
     }
-    if (active.value?.controller !== controller) return;
+    if (!isCurrent(controller)) return;
     if (failed || !receipt || !answer.content.trim()) {
       const uncertain = workspace && (failureCode === 'chat_unconfirmed' || failureCode === 'persistence');
       finish(answer, failed && !uncertain ? 'failed' : 'unconfirmed');
-      handleIdentity(failureCode);
+      handleAccess(failureCode);
       return;
     }
     if (workspace) sessionId = connectedId;
-    answer.source = receipt.source;
-    answer.traceId = receipt.traceId;
-    if (receipt.source === 'documents') {
-      answer.citationDetails = citations;
-      answer.citations = [...new Set(citations.map(c => c.chunkId))];
-    }
-    finish(answer, 'complete');
+    confirm(answer, receipt);
   };
 
   const stopReceiving = () => {
@@ -253,7 +309,7 @@ export function useChat(
   };
 
   const toggleRag = () => {
-    if (!workspace && !disposed) isRagEnabled.value = !isRagEnabled.value;
+    if (!workspace && !disposed) localRag.value = !localRag.value;
   };
 
   return {
