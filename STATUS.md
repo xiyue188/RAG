@@ -2,15 +2,15 @@
 
 ## 当前位置 · 2026-12-14
 
-[第二版路线](docs/ROADMAP.md)生效。M2.5 与 V1 至 V5 的 23 笔提交已推送至 origin/codex/m2.5-trust-baseline，远端核对到 584bead。原 37 个文件分八笔提交至 b823579。后续提交保留本地。未改 main、未迁移在用库、未部署。
+[第二版路线](docs/ROADMAP.md)生效。M3A-06、07 已在隔离环境验收。开发分支 `codex/m2.5-trust-baseline` 已纳入主线 PR #1，07 功能修复已推送至 `9a0e8a4`。未迁移在用库，未部署公网。
 
-M3A-07 的服务端和离线看稿已完成本地技术验证。后端 803 项、前端 Node 141 项、双账号正式登录回归和临时进程重启通过。目录样稿七档尺寸双主题、三档成员和故障场景通过。详见[复审与验证](docs/reviews/2026-12-14-M3A-07.md)。M3A-06 的正式登录已完成[联合验收](docs/reviews/2026-12-13-M3A-06-ui.md)。
+正式账号页已保留 V5 灯塔新建对话，接通知识库目录、成员、文档选择、引用对照和分析。后端 810 项与前端 Node 254 项通过。两账号、进程重启、权限变更和断流恢复已在浏览器复验。参见[联合审查](docs/reviews/2026-12-14-M3A-07-ui.md)、[服务端复核](docs/reviews/2026-12-14-M3A-07.md)、[登录验收](docs/reviews/2026-12-13-M3A-06-ui.md)。[本机启动](README.md)使用合成资料及固定模型，不能验证回答质量。
 
 ## 下一步：唯一当前队列
 
-**M3A-07.6 正式界面待看稿。** [知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html) 已交付。等待所有者确认此版目录、成员、资料选择、问答往返及异常状态后，按[详规](docs/plans/M3A-07-libraries.md)开始正式 Vue 的失败用例和接入。07 完整验收后再进入 08 版本预览与任务管理。真实资料归属迁移需另行批准。
+**M3A-08 账号文档、版本预览与任务管理**。先详规和可操作样稿，再按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)实施。账号库可建库、授权及使用已发布资料，尚未开放上传。真实资料归属迁移需另行批准。
 
-所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html) 视觉基线和[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 的正式实现范围。账号登录后进入现有问答与日志。单机 local、未归属数据和旧摄入任务均不向账号开放。新增页面按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)执行。
+所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 
 **M2.5 本地隔离验收通过。** [01 恢复](docs/plans/M2.5-01-baseline.md) · [02 解析](docs/plans/M2.5-02-extraction.md) · [03 迁移](docs/plans/M2.5-03-schema.md) · [04 版本发布](docs/plans/M2.5-04-publication.md) · [05 可靠流](docs/plans/M2.5-05-stream.md) · [联合审查](docs/reviews/2026-12-12-M2.5.md)。当时后端 605、前端 90 通过。替身不代表真实模型效果。存量恢复和迁移未放行。
 
