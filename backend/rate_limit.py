@@ -35,7 +35,7 @@ from typing import Iterable, Optional
 
 from fastapi import Request, status
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
 
 import config
 from backend.cache import redis_client
@@ -66,7 +66,7 @@ def _get_client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
     return forwarded_for.split(",")[0].strip() or direct_ip
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
+class RateLimitMiddleware:
     """
     速率限制：Redis 固定窗口为主，内存滑动窗口为降级。
 
@@ -88,7 +88,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         window_seconds: Optional[int] = None,
         trusted_proxies: Optional[Iterable[str]] = None,
     ):
-        super().__init__(app)
+        self.app = app
         self.requests_per_minute = requests_per_minute
         self.window_seconds = (
             window_seconds if window_seconds is not None
@@ -161,10 +161,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     # 请求处理
     # ------------------------------------------------------------------
 
-    async def dispatch(self, request: Request, call_next):
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        request = Request(scope)
         # OPTIONS 与系统端点不限流
         if request.method == "OPTIONS" or request.url.path in self._EXEMPT_PATHS:
-            return await call_next(request)
+            return await self.app(scope, receive, send)
 
         ip = _get_client_ip(request, self.trusted_proxies)
 
@@ -176,7 +179,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             is_limited, count = result
 
         if is_limited:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={
                     "error": "Rate limit exceeded",
@@ -190,9 +193,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 headers={"Retry-After": str(self.window_seconds)},
             )
 
-        response = await call_next(request)
-        response.headers["X-RateLimit-Limit"] = str(self.requests_per_minute)
-        response.headers["X-RateLimit-Remaining"] = str(
-            max(0, self.requests_per_minute - count)
-        )
-        return response
+            return await response(scope, receive, send)
+
+        # 保留实际发送的背压，避免内部缓冲提前释放受限响应的交付状态。
+        async def send_with_limits(message):
+            if message['type'] == 'http.response.start':
+                headers = MutableHeaders(scope=message)
+                headers['X-RateLimit-Limit'] = str(self.requests_per_minute)
+                headers['X-RateLimit-Remaining'] = str(max(0, self.requests_per_minute - count))
+            await send(message)
+
+        await self.app(scope, receive, send_with_limits)

@@ -107,12 +107,13 @@ app.add_middleware(
 
 
 class _RequestGate(RateLimitMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path in {"/live", "/health"}:
-            return await call_next(request)
-        if not getattr(request.app.state, "ready", False):
-            return JSONResponse({"detail": "Service not ready"}, status_code=503)
-        return await super().dispatch(request, call_next)
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or scope['path'] in {'/live', '/health'}:
+            return await self.app(scope, receive, send)
+        if not getattr(scope['app'].state, 'ready', False):
+            response = JSONResponse({'detail': 'Service not ready'}, status_code=503)
+            return await response(scope, receive, send)
+        return await super().__call__(scope, receive, send)
 
 
 app.add_middleware(_RequestGate, requests_per_minute=RATE_LIMIT_PER_MINUTE)
@@ -144,7 +145,7 @@ async def global_exception_handler(request, exc: Exception):
 @app.exception_handler(404)
 async def not_found_handler(request, exc):
     """404 错误处理"""
-    if exc.detail == "conversation_unavailable":
+    if exc.detail in ("conversation_unavailable", "resource_unavailable", "library_access_revoked"):
         return await http_exception_handler(request, exc)
     error_response = ErrorResponse(
         error=ErrorDetail(
