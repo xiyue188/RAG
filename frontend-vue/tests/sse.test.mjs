@@ -21,6 +21,10 @@ const citations = { type: 'citations', data: { citations: [
 const done = { type: 'done', data: { success: true, trace_id: 't-1', source: 'documents' } };
 const failure = { type: 'error', data: { code: 'generation', message: '回答生成失败' } };
 const chat = (onEvent, signal) => apiService.sendChatStream('问题', 's-1', true, onEvent, signal);
+const accepted = { type: 'connected', data: { session_id: 's-1', trace_id: 't-1' } };
+const accountChat = (onEvent, pending) => apiService.sendChatStream(
+  '问题', 's-1', true, onEvent, undefined, 'alice', pending, { kb_id: 'course' },
+);
 
 function response(...parts) {
   return new Response(new ReadableStream({
@@ -52,6 +56,41 @@ test('chat: every UTF-8 byte split preserves text, citation order and the CRLF t
   const seen = [];
   await chat(event => seen.push(event));
   assert.deepEqual(seen, expected);
+});
+
+test('account SSE binds the pending and final receipt to the accepted trace across byte splits', async t => {
+  const events = [accepted, chunk, done];
+  serve(t, ...Array.from(encoder.encode(events.map(frame).join('')), byte => Uint8Array.of(byte)));
+  const seen = [];
+  await accountChat(event => seen.push(event), (...args) => seen.push(args));
+  assert.deepEqual(seen, [accepted, chunk, ['t-1', 'documents'], done]);
+});
+
+for (const [name, event] of [
+  ['changed trace', { type: 'connected', data: { session_id: 's-1', trace_id: 't-2' } }],
+  ['lost trace', { type: 'connected', data: { session_id: 's-1' } }],
+  ['wrong done', { type: 'done', data: { ...done.data, trace_id: 't-2' } }],
+  ['missing done trace', { type: 'done', data: { ...done.data, trace_id: undefined } }],
+  ['wrong error', { type: 'error', data: { ...failure.data, trace_id: 't-2' } }],
+  ['missing error trace', failure],
+]) {
+  test(`account SSE rejects ${name} before delivering a terminal or pending receipt`, async t => {
+    serve(t, ...[accepted, chunk, event, done].map(frame));
+    const seen = [];
+    await assert.rejects(accountChat(e => seen.push(e), (...args) => seen.push(args)), { code: 'invalid_stream' });
+    assert.deepEqual(seen, [accepted, chunk]);
+  });
+}
+
+test('account SSE delivers a matching failure and prioritizes access loss over trace conflicts', async t => {
+  const failed = { type: 'error', data: { ...failure.data, trace_id: 't-1' } };
+  const revoked = { type: 'error', data: { code: 'access_revoked', trace_id: 'other' } };
+  const replies = [response(frame(accepted), frame(failed)), response(frame(accepted), frame(done), frame(revoked))];
+  t.mock.method(globalThis, 'fetch', async () => replies.shift());
+  const seen = [];
+  await assert.rejects(accountChat(e => seen.push(e)), /回答生成失败/);
+  assert.deepEqual(seen, [accepted, failed]);
+  await assert.rejects(accountChat(() => {}), { code: 'access_revoked' });
 });
 
 test('chat: comments, SSE metadata, optional space and multiline data', async t => {

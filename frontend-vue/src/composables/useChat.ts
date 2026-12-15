@@ -7,7 +7,7 @@ import { useSSEStream } from './useSSEStream';
 const newSession = () => `session-${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
 type StreamCitation = Omit<CitationDetail, 'chunkId'> & { chunk_id: string };
 type Receipt = { source: AnswerSource; traceId: string; citations: CitationDetail[] };
-type Recovery = { sessionId: string; question: string; answer: Message; receipt?: Receipt };
+type Recovery = { sessionId: string; question: string; answer: Message; acceptedTrace?: string; receipt?: Receipt };
 
 // 账号日志不记录消解、改写或扩展后的私人问题。
 const libraryEvents = new Set([
@@ -38,6 +38,7 @@ export function useChat(
   const recovery = shallowRef<Recovery>();
   const canRecover = computed(() => !!recovery.value && !active.value);
   const unresolvedQuestions = new Set<string>();
+  const acceptedTraces = new Set<string>();
   const relevanceBasis = computed(() => lastAnswer.value?.relevanceBasis ?? null);
   const { eventToLog, updateStatusFromEvent, currentStatus, resetStatus } = useSSEStream({ isolated: !!workspace });
   let sessionId = workspace ? undefined : newSession();
@@ -74,6 +75,7 @@ export function useChat(
     pending?.controller.abort();
     recovery.value = undefined;
     unresolvedQuestions.clear();
+    acceptedTraces.clear();
     sessionId = workspace || disposed ? undefined : newSession();
     chatScope = undefined;
     messages.value = [];
@@ -121,33 +123,43 @@ export function useChat(
     }
   };
 
-  // 核对只读历史，不重新提问。没有本轮 trace 时，只接受已确认序列之后唯一的新轮次。
+  // 新协议先确认受理的运行已保存。旧协议仍可直接核对历史。
   const recoverLast = async (): Promise<boolean> => {
     const target = recovery.value;
     if (!target || !ownerId || active.value || target.answer !== lastAnswer.value) return false;
     const controller = new AbortController();
-    const { answer, receipt } = target;
+    const { answer, receipt, acceptedTrace } = target;
     active.value = { controller, answer };
     if (!isCurrent(controller)) return false;
     try {
+      if (acceptedTrace) {
+        const runSaved = await apiService.isChatRunSaved(acceptedTrace, target.sessionId, ownerId, controller.signal);
+        if (!isCurrent(controller) || !runSaved) return false;
+      }
       const history = await apiService.getChatHistory(target.sessionId, ownerId, controller.signal);
       if (!isCurrent(controller)) return false;
-      const confirmed = messages.value.filter(m => m.status === 'complete');
       const saved = history.at(-1);
-      if (!saved || history.length !== confirmed.length + 1 ||
-          confirmed.some((m, i) => m.traceId !== history[i].traceId || m.traceId === saved.traceId) ||
+      if (!saved || (acceptedTrace ? saved.traceId !== acceptedTrace : acceptedTraces.has(saved.traceId)) ||
           saved.question !== target.question || !saved.content.startsWith(answer.content) ||
           (receipt && (saved.traceId !== receipt.traceId || saved.content !== answer.content))) return false;
+      let confirmed = 0;
+      for (const [i, message] of messages.value.entries()) {
+        if (message.status !== 'complete') continue;
+        const previous = history[confirmed++];
+        if (!previous || message.traceId === saved.traceId || message.traceId !== previous.traceId ||
+            message.content !== previous.content || messages.value[i - 1]?.content !== previous.question) return false;
+      }
+      if (history.length !== confirmed + 1) return false;
 
       sessionId = target.sessionId;
       recovery.value = undefined;
       answer.content = saved.content;
       delete answer.failureHint;
-      // 历史只有正文和 trace。没有同轮回执时，库问答无法区分文档与通用来源。
+      // 运行状态和历史不提供来源。仅保留旧版个人问答的默认值。
       if (receipt) confirm(answer, receipt);
       else {
         answer.traceId = saved.traceId;
-        if (!chatScope) answer.source = 'disabled';
+        if (!acceptedTrace && !chatScope) answer.source = 'disabled';
         finish(answer, 'complete');
       }
       return true;
@@ -181,7 +193,7 @@ export function useChat(
     const scope = selected && { ...selected };
     if (Array.isArray(scope?.document_ids)) scope.document_ids = [...scope.document_ids];
     chatScope = scope;
-    // 同会话此前中断的同题也可能已经提交，单靠一个新编号无法区分两次请求。
+    // 旧协议下此前中断的同题也可能已经提交，不能仅凭历史中多出一轮认领。
     if (workspace && sessionId && (recovery.value || lastAnswer.value?.status === 'unconfirmed')) {
       const previous = messages.value.at(-2);
       if (previous?.role === 'user') unresolvedQuestions.add(previous.content);
@@ -195,7 +207,8 @@ export function useChat(
     messages.value.push({ id, role: 'user', content: text, timestamp: Date.now() }, answer);
     const controller = new AbortController();
     active.value = { controller, answer };
-    recovery.value = workspace && sessionId && !needsTrace
+    // 已见过受理编号的对话须等本轮 connected，首帧丢失时不借用上一轮的会话。
+    recovery.value = workspace && sessionId && !acceptedTraces.size && !needsTrace
       ? { sessionId, question: text, answer } : undefined;
     updateStatusFromEvent('query_received');
     currentRelevance.value = 0;
@@ -207,6 +220,9 @@ export function useChat(
     let failed = false;
     let failureCode: string | undefined;
     let connectedId: string | undefined;
+    let acceptedTrace: string | undefined;
+    const traceConflict = (id: string) => acceptedTrace ? id !== acceptedTrace :
+      acceptedTraces.has(id) || messages.value.some(m => m.traceId === id);
     const logStart = logs.value.length;
     const rejectSession = () => {
       failed = true;
@@ -237,14 +253,17 @@ export function useChat(
             (sessionId && sessionId !== id) || (connectedId && connectedId !== id)) {
           return rejectSession();
         }
+        if (data.trace_id && traceConflict(data.trace_id)) return rejectSession();
         connectedId = id;
-        if (!needsTrace) recovery.value = { sessionId: id, question: text, answer };
+        acceptedTrace = data.trace_id;
+        if (acceptedTrace) acceptedTraces.add(acceptedTrace);
+        if (acceptedTrace || !needsTrace) recovery.value = { sessionId: id, question: text, answer, acceptedTrace };
         return;
       }
       if (type === 'done') {
         recovery.value = undefined;
         const { success, trace_id, source } = data;
-        if (workspace && (!connectedId || messages.value.some(m => m.traceId === trace_id))) return;
+        if (workspace && (!connectedId || traceConflict(trace_id))) return;
         if (success === true && typeof trace_id === 'string' && trace_id.trim() &&
             (source === 'documents' || source === 'general' || source === 'disabled')) {
           receipt = { source, traceId: trace_id, citations };
@@ -279,15 +298,15 @@ export function useChat(
 
     const onPendingTrace = (traceId: string, source: AnswerSource) => {
       if (!isCurrent(controller) || !connectedId || failed) return;
-      recovery.value = answer.content.trim() && !messages.value.some(m => m.traceId === traceId)
-        ? { sessionId: connectedId, question: text, answer, receipt: { traceId, source, citations } } : undefined;
+      recovery.value = answer.content.trim() && !traceConflict(traceId)
+        ? { sessionId: connectedId, question: text, answer, acceptedTrace, receipt: { traceId, source, citations } } : undefined;
     };
     try {
       await apiService.sendChatStream(text, sessionId, useRetrieval, onEvent, controller.signal, ownerId, onPendingTrace, scope);
     } catch (error) {
       if (!isCurrent(controller)) return;
       if (workspace && error instanceof ChatRequestError) {
-        if (error.code === 'session_mismatch') rejectSession();
+        if (error.code === 'session_mismatch' || (acceptedTrace && error.code === 'invalid_stream')) rejectSession();
         failed = error.code !== 'invalid_stream';
         failureCode = error.code;
         recovery.value = undefined;
@@ -316,6 +335,8 @@ export function useChat(
   };
 
   const retryLast = () => {
+    // 工作区在核对未通过后也会调用此入口。受理过的待核对请求只能继续只读查询。
+    if (recovery.value?.acceptedTrace) return;
     const question = messages.value.at(-2);
     const answer = lastAnswer.value;
     if (question?.role === 'user' && answer && answer.status !== 'complete') {

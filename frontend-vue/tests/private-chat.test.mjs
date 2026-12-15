@@ -219,6 +219,125 @@ const pair = (question = 'Q', trace = 't1', content = 'Answer') => [
 ];
 const history = (rows, session = 's1') => Response.json({ session_id: session, history: rows });
 const interrupted = () => stream(connected(), chunk('Ans'));
+const accepted = (trace_id = 't1') => ({ type: 'connected', data: { session_id: 's1', trace_id } });
+const run = fields => Response.json({ trace_id: 't1', status: 'ok', stage: 'complete', session_id: 's1', ...fields });
+
+test('accepted run requires owner-checked status then matching history, with no inferred source', async t => {
+  const calls = serve(t, stream(accepted(), chunk('Ans')), run(), history(pair()), success('s1', 't2'));
+  const c = setup();
+  await c.sendMessage('Q');
+  assert.equal(c.answer().traceId, undefined);
+  assert.equal(await c.recoverLast(), true);
+  assert.deepEqual(calls.map(r => r.url), ['/api/v1/chat/stream', '/api/v1/runs/t1', '/api/v1/chat/history/s1']);
+  for (const r of calls.slice(1)) {
+    assert.equal(r.method, 'GET');
+    assert.equal(r.mode, 'same-origin');
+    assert.equal(r.cache, 'no-store');
+    assert.equal(new Headers(r.headers).get('X-Workspace-User'), 'alice');
+    assert.equal(r.signal, calls[1].signal);
+    assert.equal(r.body, undefined);
+  }
+  assert.equal(c.answer().content, 'Answer');
+  assert.equal(c.answer().traceId, 't1');
+  assert.equal(c.answer().source, undefined);
+  assert.equal(c.answer().status, 'complete');
+  await c.sendMessage('Q2');
+  assert.equal(calls[3].body.session_id, 's1');
+});
+
+test('unverified runs never read history or fall through to a model retry', async t => {
+  const invalid = [
+    ...['running', 'unknown', 'error', 'cancelled', undefined].map(status => run({ status })),
+    run({ stage: 'accepted' }), run({ stage: undefined }),
+    run({ trace_id: 'other' }), run({ trace_id: undefined }), run({ session_id: 'other' }), run({ session_id: null }),
+    failure(404, 'resource_unavailable'), failure(500, 'PRIVATE'), new Response('PRIVATE'),
+  ];
+  const calls = serve(t, stream(accepted(), chunk('Ans')), ...invalid, run(), history(pair()));
+  const c = setup();
+  await c.sendMessage('Q');
+  for (const [index] of invalid.entries()) {
+    assert.equal(await c.recoverLast(), false);
+    await c.retryLast();
+    assert.equal(calls.length, index + 2);
+    assert.equal(calls.at(-1).url, '/api/v1/runs/t1');
+    assert.equal(c.answer().status, 'unconfirmed');
+    assert.equal(c.answer().content, 'Ans');
+    assert.equal(c.answer().traceId, undefined);
+  }
+  assert.equal(await c.recoverLast(), true);
+  assert.deepEqual(c.callbacks, []);
+  assert.doesNotMatch(JSON.stringify(c.logs.value), /PRIVATE/);
+});
+
+for (const traced of [true, false]) {
+  test(`follow-up interrupted before connected ${traced ? 'cannot borrow a traced session' : 'preserves legacy history checks'}`, async t => {
+    const calls = serve(t, stream(traced ? accepted() : connected(), chunk(), done()), stream(),
+      history([...pair(), ...pair('same', 'other')]));
+    const c = setup();
+    await c.sendMessage('Q');
+    assert.equal(c.answer().status, 'complete');
+    assert.equal(c.answer().source, 'disabled');
+    await c.sendMessage('same');
+    assert.equal(await c.recoverLast(), !traced);
+    assert.equal(c.answer().traceId, traced ? undefined : 'other');
+    assert.equal(calls.length, traced ? 2 : 3);
+  });
+}
+
+test('a repeated question recovers only its accepted run after every confirmed pair matches', async t => {
+  const old = pair(), current = pair('same', 't3');
+  const mismatches = [
+    [...old, ...pair('same', 't2')], [...pair('Changed'), ...current], [...pair('Q', 't1', 'Changed'), ...current],
+    [...old, ...pair('same', 't3', 'Changed')], [...old, ...pair('same', 't2'), ...current],
+  ];
+  const calls = serve(t, success(), stream(accepted('t2')), stream(accepted('t3'), chunk('Ans')),
+    ...[...mismatches, [...old, ...current]].flatMap(rows => [run({ trace_id: 't3' }), history(rows)]));
+  const c = setup();
+  for (const text of ['Q', 'same', 'same']) await c.sendMessage(text);
+  for (const [i] of mismatches.entries()) {
+    assert.equal(await c.recoverLast(), false, `wrong turn ${i}`);
+    assert.equal(c.answer().content, 'Ans');
+  }
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(c.answer().traceId, 't3');
+  assert.equal(c.messages.value[3].status, 'unconfirmed');
+  assert.ok(calls.slice(3).every((r, i) => r.url === (i % 2 ? '/api/v1/chat/history/s1' : '/api/v1/runs/t3')));
+});
+
+test('previously accepted traces cannot be reused even if the first attempt never finished', async t => {
+  serve(t, stream(accepted(), chunk('Ans')), stream(accepted(), chunk(), done()));
+  const c = setup();
+  await c.sendMessage('Q');
+  await c.sendMessage('Q');
+  assert.notEqual(c.answer().status, 'complete');
+  assert.equal(c.canRecover.value, false);
+});
+
+test('malformed accepted trace never falls back to legacy recovery', async t => {
+  const invalid = [null, 42, '', ' ', ' t1', '.', '..', 'path/t1', 'x'.repeat(37), 't1\n'];
+  const calls = serve(t, ...invalid.map(id => stream(accepted(id), chunk())));
+  const c = setup();
+  for (const id of invalid) {
+    await c.sendMessage('Q');
+    assert.equal(c.canRecover.value, false, `trace ${id}`);
+    assert.equal(c.answer().traceId, undefined);
+  }
+  assert.equal(calls.length, invalid.length);
+});
+
+test('an accepted persistence error can recover, but a foreign error cannot select a run', async t => {
+  const receipt = trace_id => ({ type: 'error', data: { code: 'persistence', trace_id } });
+  const calls = serve(t, stream(accepted(), chunk(), receipt('t1')), run(), history(pair()),
+    stream(accepted('t2'), chunk(), receipt('t1')));
+  const c = setup();
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(c.answer().failureHint, undefined);
+  await c.sendMessage('Q2');
+  assert.equal(c.canRecover.value, false);
+  assert.equal(c.answer().traceId, undefined);
+  assert.equal(calls.length, 4);
+});
 
 test('EOF leaves a provisional ID for owner-checked history only, never for a new POST', async t => {
   const calls = serve(t, interrupted(), success('s2', 't2'));
@@ -290,6 +409,42 @@ function openStream(events, pull) {
     },
     pull,
   }, { highWaterMark: 0 }));
+}
+
+test('stopping an accepted stream retains its run for explicit verification only', async t => {
+  const started = Promise.withResolvers();
+  const calls = serve(t, openStream([accepted()], () => started.resolve()), run(), history(pair()));
+  const c = setup();
+  const reading = c.sendMessage('Q');
+  await started.promise;
+  c.stopReceiving();
+  await reading;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(c.answer().status, 'stopped');
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(calls[1].url, '/api/v1/runs/t1');
+  assert.equal(c.answer().traceId, 't1');
+});
+
+for (const action of ['stopReceiving', 'clearChat', 'dispose']) {
+  test(`${action} ignores a late run lookup even after another question starts`, async t => {
+    const pending = Promise.withResolvers();
+    const calls = serve(t, stream(accepted()), pending.promise, success('s2', 't2'));
+    const c = setup();
+    await c.sendMessage('Q');
+    const reading = c.recoverLast();
+    assert.equal(await c.recoverLast(), false);
+    c[action]();
+    assert.equal(calls[1].signal.aborted, true);
+    await c.sendMessage('Q');
+    pending.resolve(action === 'stopReceiving' ? run() : failure(401, 'authentication_required'));
+    assert.equal(await reading, false);
+    assert.deepEqual(c.callbacks, []);
+    assert.equal(calls[1].url, '/api/v1/runs/t1');
+    assert.equal(calls.length, action === 'dispose' ? 2 : 3);
+    assert.equal(c.answer()?.traceId, action === 'dispose' ? undefined : 't2');
+  });
 }
 
 for (const stop of [false, true]) {

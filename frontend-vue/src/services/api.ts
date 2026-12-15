@@ -36,16 +36,22 @@ function accessError(code: unknown) {
   }
 }
 
-async function checkChatResponse(response: Response, operation: 'history' | 'stream') {
+async function checkChatResponse(response: Response, operation: 'history' | 'run' | 'stream') {
   if (response.ok) return;
   if (response.status === 401) throw new ChatRequestError('access_revoked');
   const body = await response.json().catch(() => null);
   const code = body?.detail ?? body?.code;
-  // 首轮尚未提交和无权读取会话都可能返回同一个历史 404。
-  if (operation === 'history' && response.status === 404 && code === 'conversation_unavailable') {
-    throw new ChatRequestError(code);
+  const access = accessError(code);
+  // 运行或会话不可见时，库问答需要复核原选区。明确的撤权仍直接处理。
+  if (response.status === 404 && operation !== 'stream' &&
+      (code === 'conversation_unavailable' || (operation === 'run' && !access))) {
+    throw new ChatRequestError('conversation_unavailable');
   }
-  throw new ChatRequestError(accessError(code) ?? 'http_error');
+  throw new ChatRequestError(access ?? 'http_error');
+}
+
+function validRunTrace(id: unknown): id is string {
+  return typeof id === 'string' && id !== '.' && id !== '..' && /^[A-Za-z0-9_.-]{1,36}$/.test(id);
 }
 
 // 省略 document_ids 表示全库，不能把拼错的字段或非法数组过滤成省略。
@@ -189,6 +195,19 @@ class ApiService {
 
   // ==================== 聊天 API ====================
 
+  async isChatRunSaved(traceId: string, sessionId: string, ownerId: string, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    if (!validRunTrace(traceId)) return false;
+    const response = await fetch(`${this.baseUrl}/runs/${encodeURIComponent(traceId)}`, {
+      method: 'GET', mode: 'same-origin', cache: 'no-store', headers: workspaceHeaders(ownerId), signal,
+    });
+    await checkChatResponse(response, 'run');
+    const run = await response.json();
+    signal?.throwIfAborted();
+    return response.status === 200 && run?.trace_id === traceId && run.status === 'ok' &&
+      run.stage === 'complete' && run.session_id === sessionId;
+  }
+
   async getChatHistory(sessionId: string, ownerId: string, signal?: AbortSignal): Promise<ChatHistoryTurn[]> {
     signal?.throwIfAborted();
     if (!sessionId.trim() || sessionId === '.' || sessionId === '..') throw new Error('会话 ID 无效');
@@ -269,12 +288,24 @@ class ApiService {
     // 正文实时交付；成功回执等到排除后续重复终态和残帧后再交付。
     let receipt: SSEEvent | undefined;
     let connectedId: string | undefined;
+    let acceptedTrace: string | undefined;
     for await (const event of readSSE(response, signal)) {
       signal?.throwIfAborted();
       const { type, data } = event;
       if (account && type === 'error') {
         const code = accessError(data.code);
         if (code) throw new ChatRequestError(code);
+      }
+      if (account && type === 'connected') {
+        if ((data.trace_id !== undefined && !validRunTrace(data.trace_id)) ||
+            (connectedId !== undefined && data.trace_id !== acceptedTrace)) {
+          throw new ChatRequestError('invalid_stream');
+        }
+        connectedId = data.session_id;
+        acceptedTrace = data.trace_id;
+      }
+      if (acceptedTrace && (type === 'done' || type === 'error') && data.trace_id !== acceptedTrace) {
+        throw new ChatRequestError('invalid_stream');
       }
       if (receipt || type === 'all_complete' || type === 'upload_complete') {
         if (account) throw new ChatRequestError('invalid_stream');
@@ -284,7 +315,6 @@ class ApiService {
         await onEvent(event);
         throw new Error(data.message || data.error || '回答失败');
       }
-      if (account && type === 'connected') connectedId = data.session_id;
       if (emptySelection && ((type === 'retrieval_results' && (data.results?.length || data.total > 0)) ||
           (type === 'generation_start' && data.num_docs > 0) || (type === 'citations' && data.citations?.length))) {
         throw new ChatRequestError('unexpected_library_scope');

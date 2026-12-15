@@ -259,6 +259,87 @@ const history = (trace = 't1', content = '甲[1]乙[2]') => Response.json({ sess
   { role: 'assistant', content, metadata: { trace_id: trace, run_id: 9 } },
 ] });
 
+const accepted = { type: 'connected', data: { session_id: 's1', trace_id: 't1' } };
+const run = () => Response.json({ trace_id: 't1', status: 'ok', stage: 'complete', session_id: 's1' });
+
+test('a scoped run without done recovers only text after a fresh status and history check', async t => {
+  const check = t.mock.fn(async () => true);
+  const c = setupWithRecheck(t, check, stream(accepted, hits, chunk('甲'), citations),
+    failure(404, 'resource_unavailable'), run(), failure(404, 'conversation_unavailable'), run(), history());
+  c.scope.value.document_ids = ['d1'];
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(check.mock.callCount(), 1);
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(check.mock.callCount(), 2);
+  assert.equal(await c.recoverLast(), true);
+  assert.deepEqual(c.calls.slice(1).map(r => r.url), [
+    '/api/v1/runs/t1', '/api/v1/runs/t1', '/api/v1/chat/history/s1', '/api/v1/runs/t1', '/api/v1/chat/history/s1',
+  ]);
+  assert.equal(c.answer().content, '甲[1]乙[2]');
+  assert.equal(c.answer().source, undefined);
+  assert.equal(c.answer().citationDetails, undefined);
+  assert.deepEqual(c.highlights.at(-1), []);
+});
+
+test('a pending document receipt requires accepted trace, status, saved trace and exact text', async t => {
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(frames([accepted, hits, chunk(), citations, done()])); },
+    pull(controller) { controller.error(new Error('connection reset')); },
+  }, { highWaterMark: 0 }));
+  const c = setup(t, response, run(), history('other'), run(), history('t1', '甲[1]乙[2] MORE'), run(), history());
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(c.answer().traceId, undefined);
+  assert.equal(c.answer().source, undefined);
+  assert.deepEqual(c.highlights.at(-1), []);
+  assert.equal(await c.recoverLast(), true);
+  assert.equal(c.answer().source, 'documents');
+  assert.deepEqual(c.highlights.at(-1), ['v2_chunk_0', 'v1_chunk_1']);
+});
+
+test('a foreign document receipt discards unbound content and cannot recover by its trace', async t => {
+  const c = setup(t, stream(accepted, hits, chunk(), citations, done('documents', 't2')));
+  await c.sendMessage('Q');
+  assert.equal(await c.recoverLast(), false);
+  assert.equal(c.answer().content, '');
+  assert.equal(c.answer().source, undefined);
+  assert.equal(c.currentRelevance.value, 0);
+  assert.doesNotMatch(JSON.stringify(c.logs.value), /手记/);
+  assert.deepEqual(c.highlights.at(-1), []);
+  assert.equal(c.calls.length, 1);
+});
+
+for (const [status, code, callback, checks] of [
+  [404, 'resource_unavailable', 'revoked', 1], [404, 'library_access_revoked', 'revoked', 0],
+  [409, 'new_conversation_required', 'revoked', 0], [401, 'authentication_required', 'invalid', 0],
+]) {
+  test(`run lookup ${code} clears protected data and never falls back to history`, async t => {
+    const check = t.mock.fn(async () => false);
+    const c = setupWithRecheck(t, check, stream(accepted, hits, chunk(), citations), failure(status, code));
+    await c.sendMessage('Q');
+    assert.equal(await c.recoverLast(), false);
+    assert.equal(check.mock.callCount(), checks);
+    assert.deepEqual(c.callbacks, [callback]);
+    cleared(c);
+    assert.deepEqual(c.calls.map(r => r.url), ['/api/v1/chat/stream', '/api/v1/runs/t1']);
+  });
+}
+
+test('a changed document selection invalidates a delayed run before requesting history', async t => {
+  const pending = Promise.withResolvers();
+  const c = setup(t, stream(accepted, hits, chunk()), pending.promise);
+  c.scope.value.document_ids = ['d1'];
+  await c.sendMessage('Q');
+  const reading = c.recoverLast();
+  c.scope.value.document_ids.pop();
+  pending.resolve(run());
+  assert.equal(await reading, false);
+  cleared(c);
+  assert.deepEqual(c.calls.map(r => r.url), ['/api/v1/chat/stream', '/api/v1/runs/t1']);
+});
+
 test('history without source confirms the text only, even after hits, markers and a citations event', async t => {
   const c = setup(t, stream(connected(), hits, chunk(), citations), history(),
     stream(connected(), chunk('Next'), done('general', 't2')));
