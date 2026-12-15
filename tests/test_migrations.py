@@ -30,6 +30,7 @@ PRE_IDENTITY = "302abc10da25"
 IDENTITY_REV = "b391ce7a4d62"
 OWNER_REV = "c782ab91e405"
 LIBRARY_REV = "af90d54315b0"
+INGEST_REV = "f30913dfad3e"
 IDENTITY_TABLES = {"users", "login_sessions"}
 LIBRARY_TABLES = {"libraries", "library_members"}
 ALICE_ID = "11111111-1111-4111-8111-111111111111"
@@ -293,7 +294,9 @@ def test_identity_and_owner_roundtrip_preserve_unowned_legacy_rows(alembic_cfg):
             VALUES ('v1','doc',0,'first','old',1,'2026-12-10'),
                    ('v2','doc',1,'second','current',2,'2026-12-11');
             INSERT INTO ingest_tasks(id,filename,size_bytes,category,status,created_at)
-            VALUES ('unbound','notes.md',42,'uploaded','pending','2026-12-12');
+            VALUES ('unbound','notes.md',42,'uploaded','pending','2026-12-12'),
+                   ('published','notes.md',41,'uploaded','done','2026-12-11');
+            UPDATE document_versions SET task_id='published' WHERE id='v2';
         """)
         before = legacy_rows(conn)
 
@@ -309,7 +312,9 @@ def test_identity_and_owner_roundtrip_preserve_unowned_legacy_rows(alembic_cfg):
         expected = before.copy()
         for table in ("sessions", "runs"):
             expected[table] = [(*row, None) for row in before[table]]
+        expected["ingest_tasks"] = [row + (None,) * 8 for row in before["ingest_tasks"]]
         assert legacy_rows(conn) == expected
+        assert conn.execute("SELECT task_id FROM document_versions WHERE id='v2'").fetchone() == ("published",)
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
     command.downgrade(alembic_cfg, IDENTITY_REV)
@@ -375,8 +380,10 @@ def test_identity_upgrade_conflict_does_not_leave_half_a_schema(alembic_cfg):
     (OWNER_REV, command.downgrade, IDENTITY_REV),
     (OWNER_REV, command.upgrade, LIBRARY_REV),
     (LIBRARY_REV, command.downgrade, OWNER_REV),
+    (LIBRARY_REV, command.upgrade, INGEST_REV),
+    (INGEST_REV, command.downgrade, LIBRARY_REV),
 ], ids=["identity-downgrade", "owner-upgrade", "owner-downgrade",
-        "library-upgrade", "library-downgrade"])
+        "library-upgrade", "library-downgrade", "ingest-upgrade", "ingest-downgrade"])
 def test_revision_failure_rolls_back_schema_and_indexes(alembic_cfg, start, migrate, target):
     command.upgrade(alembic_cfg, start)
     path = alembic_cfg.attributes["_test_db_path"]
@@ -564,3 +571,40 @@ def test_library_downgrade_refuses_either_nonempty_table(alembic_cfg, record):
         command.downgrade(alembic_cfg, OWNER_REV)
     with closing(sqlite3.connect(path)) as conn:
         assert snapshot(conn) == before
+
+
+def test_ingest_operation_is_unique_per_library_and_actor_after_revocation(alembic_cfg):
+    command.upgrade(alembic_cfg, "head")
+    path = alembic_cfg.attributes["_test_db_path"]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ingest_tasks)") if not row[3]}
+        assert {"kb_id", "actor_id", "member_id", "operation_id", "document_id",
+                "expected_version", "retry_of", "source_sha256"} <= columns
+        conn.executemany("INSERT INTO users(id,username,password_hash,created_at) "
+                         "VALUES (?,?,'hash','2026-12-15')", [(ALICE_ID, "alice"), (BOB_ID, "bob")])
+        conn.executemany("INSERT INTO libraries(id,name,owner_id,created_at) VALUES (?,?,?,'2026-12-15')",
+                         [(KB_ID, "A", ALICE_ID), (SECOND_KB_ID, "B", ALICE_ID)])
+        grant = ("INSERT INTO library_members(id,kb_id,user_id,role,created_at) "
+                 "VALUES (?,?,?,'editor','2026-12-15')")
+        conn.execute(grant, (GRANT_ID, KB_ID, BOB_ID))
+        submit = ("INSERT INTO ingest_tasks(id,kb_id,actor_id,member_id,operation_id,filename,"
+                  "size_bytes,category,status,created_at) "
+                  "VALUES (?,?,?,?,'op','same.md',1,'uploaded','pending','2026-12-15')")
+        conn.execute(submit, ("owner", KB_ID, ALICE_ID, None))
+        conn.execute(submit, ("other-library", SECOND_KB_ID, ALICE_ID, None))
+        conn.execute(submit, ("editor", KB_ID, BOB_ID, GRANT_ID))
+        conn.execute("DELETE FROM library_members WHERE id=?", (GRANT_ID,))
+        conn.execute(grant, (SECOND_GRANT_ID, KB_ID, BOB_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            conn.execute(submit, ("duplicate", KB_ID, BOB_ID, SECOND_GRANT_ID))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            conn.execute(submit, ("duplicate-owner", KB_ID, ALICE_ID, None))
+        assert conn.execute("SELECT member_id FROM ingest_tasks WHERE id='editor'").fetchone() == (GRANT_ID,)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    with pytest.raises(RuntimeError, match="ingest"):
+        command.downgrade(alembic_cfg, LIBRARY_REV)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (INGEST_REV,)
+        assert conn.execute("SELECT COUNT(*) FROM ingest_tasks WHERE operation_id='op'").fetchone() == (3,)

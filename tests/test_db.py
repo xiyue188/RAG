@@ -751,6 +751,34 @@ class TestRemainingTables:
             assert task.category == "uploaded"
             assert task.chunk_count is None
             assert task.finished_at is None
+            assert (task.kb_id, task.actor_id, task.member_id, task.operation_id) == (None,) * 4
+            assert (task.document_id, task.expected_version, task.retry_of, task.source_sha256) == (None,) * 4
+
+    @pytest.mark.asyncio
+    async def test_ingest_retry_keeps_replacement_target_and_operation_after_restart(self, db):
+        async with db.session_scope() as s:
+            owner = User(username="alice", password_hash="hash")
+            s.add(owner)
+            await s.flush()
+            library = Library(name="Notes", owner_id=owner.id)
+            s.add(library)
+            await s.flush()
+            target = dict(kb_id=library.id, actor_id=owner.id, filename="a.md", size_bytes=7,
+                          document_id="doc", expected_version="v1")
+            s.add(IngestTask(id="first", operation_id="op1", status="error", source_sha256="a" * 64, **target))
+            await s.flush()
+            s.add(IngestTask(id="retry", operation_id="op2", retry_of="first", source_sha256="b" * 64, **target))
+
+        await db.dispose_engine()
+        async with db.session_scope() as s:
+            retry = await s.get(IngestTask, "retry")
+            assert (retry.kb_id, retry.actor_id, retry.member_id) == (library.id, owner.id, None)
+            assert (retry.document_id, retry.expected_version, retry.retry_of) == ("doc", "v1", "first")
+            assert (retry.operation_id, retry.source_sha256) == ("op2", "b" * 64)
+            assert (await s.get(IngestTask, "first")).source_sha256 == "a" * 64
+        with pytest.raises(IntegrityError, match="UNIQUE"):
+            async with db.session_scope() as s:
+                s.add(IngestTask(id="repeat", operation_id="op2", **target))
 
     @pytest.mark.asyncio
     async def test_eval_run_with_results(self, db):

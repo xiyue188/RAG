@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, MissingGreenlet
 from sqlalchemy.orm.exc import DetachedInstanceError
 
-from backend.db.models import Evidence, IngestTask, Message, Run, Session, utcnow
+from backend.db.models import Evidence, IngestTask, Library, Message, Run, Session, User, utcnow
 from backend.repositories import (
     EvidenceRepository,
     IngestTaskRepository,
@@ -734,6 +734,62 @@ class TestIngestTask:
                 assert task.finished_at is not None
             assert (await repo.get("old-d")).status == "done"
             assert (await repo.get("fresh")).status == "pending"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode,affected", [
+        ("local", {"local-old-p", "local-old-r"}),
+        ("account", {"account-old-p", "account-old-r"}),
+        ("restart", {"account-old-p", "account-old-r", "account-new-p", "account-new-r"}),
+    ])
+    async def test_sweepers_and_restart_only_fail_their_own_unfinished_tasks(self, db, mode, affected):
+        now = utcnow()
+        old = now - timedelta(hours=2)
+        before = {}
+        async with db.session_scope() as s:
+            owner = User(username="alice", password_hash="hash")
+            s.add(owner)
+            await s.flush()
+            library = Library(name="Notes", owner_id=owner.id)
+            s.add(library)
+            await s.flush()
+            for prefix in ("local", "account"):
+                for name, status, created in (
+                    ("old-p", "pending", old), ("old-r", "running", old),
+                    ("new-p", "pending", now), ("new-r", "running", now),
+                    ("done", "done", old), ("error", "error", old),
+                ):
+                    task = IngestTask(id=f"{prefix}-{name}", filename="a.md", size_bytes=1,
+                                      status=status, created_at=created)
+                    if prefix == "account":
+                        task.kb_id, task.actor_id, task.operation_id = library.id, owner.id, name
+                    if status in ("done", "error"):
+                        task.finished_at = old
+                    if status == "error":
+                        task.error = "original"
+                    before[task.id] = (task.status, task.error, task.finished_at)
+                    s.add(task)
+
+        async with db.session_scope() as s:
+            repo = IngestTaskRepository(s)
+            if mode == "local":
+                count = await repo.fail_stale(1800, error=mode)
+            elif mode == "account":
+                count = await repo.fail_stale(1800, account=True, error=mode)
+            else:
+                count = await repo.fail_interrupted(error=mode)
+                assert await repo.fail_interrupted(error="again") == 0
+                assert not await repo.mark_done("account-new-r", chunk_count=1)
+            assert count == len(affected)
+
+        async with db.session_scope() as s:
+            rows = {t.id: t for t in (await s.scalars(select(IngestTask))).all()}
+            assert rows.keys() == before.keys()
+            for task_id, task in rows.items():
+                if task_id in affected:
+                    assert (task.status, task.error) == ("error", mode)
+                    assert task.finished_at >= now
+                else:
+                    assert (task.status, task.error, task.finished_at) == before[task_id]
 
 
 # ============================================================

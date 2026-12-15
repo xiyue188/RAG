@@ -117,8 +117,8 @@ class IngestTaskRepository(BaseRepository):
         )
         return result.scalars().all()
 
-    async def fail_stale(self, older_than_seconds: int, *, error: str) -> int:
-        """把超时仍未结束（pending / running）的任务标为 error，返回处理数量。
+    async def fail_stale(self, older_than_seconds: int, *, error: str, account: bool = False) -> int:
+        """按运行模式清扫超时的 pending / running 任务，默认只处理单机任务。
 
         **为什么是标 error 而不是打回 pending 重跑**：此前这里是
         `reclaim_stale_running`（running → pending），理由是"摄入幂等，重跑
@@ -138,9 +138,22 @@ class IngestTaskRepository(BaseRepository):
         result = await self.session.execute(
             update(IngestTask)
             .where(
+                IngestTask.kb_id.is_not(None) if account else IngestTask.kb_id.is_(None),
                 IngestTask.status.in_(("pending", "running")),
                 IngestTask.created_at < cutoff,
             )
             .values(status="error", error=error, finished_at=now)
+        )
+        return result.rowcount
+
+    async def fail_interrupted(self, *, error: str) -> int:
+        """仅在单进程账号队列启动前调用，结束重启后已丢失原件的在途任务。"""
+        result = await self.session.execute(
+            update(IngestTask)
+            .where(
+                IngestTask.kb_id.is_not(None),
+                IngestTask.status.in_(("pending", "running")),
+            )
+            .values(status="error", error=error, finished_at=utcnow())
         )
         return result.rowcount

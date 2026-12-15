@@ -425,6 +425,7 @@ class IngestTask(Base):
     __tablename__ = "ingest_tasks"
     __table_args__ = (
         Index("ix_ingest_tasks_status", "status", "created_at"),
+        UniqueConstraint("kb_id", "actor_id", "operation_id", name="uq_ingest_tasks_operation"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -441,6 +442,16 @@ class IngestTask(Base):
     finished_at: Mapped[Optional[datetime]] = mapped_column(
         UtcDateTime, nullable=True
     )
+    # 单机旧任务保持空归属。成员撤销后仍需保留原授权代次，Owner 无成员记录。
+    kb_id: Mapped[Optional[str]] = mapped_column(ForeignKey("libraries.id"))
+    actor_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id"))
+    member_id: Mapped[Optional[str]] = mapped_column(String(36))
+    operation_id: Mapped[Optional[str]] = mapped_column(String(128))
+    # 替换时确认的目标快照。实际发布结果由 DocumentVersion.task_id 关联。
+    document_id: Mapped[Optional[str]] = mapped_column(String(36))
+    expected_version: Mapped[Optional[str]] = mapped_column(String(36))
+    retry_of: Mapped[Optional[str]] = mapped_column(String(36))
+    source_sha256: Mapped[Optional[str]] = mapped_column(String(64))
 
 
 class Document(Base):
