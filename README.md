@@ -284,12 +284,16 @@ if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 -
 
 身份接口前缀为 `/api/v1/auth`。`POST /login` 提交 username 和 password，`GET /me` 读回当前账号，`POST /logout` 确认退出。写请求须带完全一致的浏览器 Origin，后续请求由浏览器携带 HttpOnly Cookie。未选知识库时为个人问答，发送 `use_retrieval=false`。新问题省略 session_id，追问使用服务端返回的 ID。新建对话保留本人的服务端记录。离线测试使用替身，实际启动后发送问题可能调用配置的真实模型。
 
-正式 Vue 已接入知识库。登录后选择「知识库管理」，新建或打开库，核对已发布文档，再选「进入问答」。阅读、对照和分析使用同一次回答。装饰封皮与原件分离，引用依据返回的片段。普通账号库初始为空，无法从单机库自动继承资料。账号上传、原件预览和任务重试留给 08。单机上传每份上限 10 MiB，支持文本 PDF、DOCX 正文与表格、UTF-8 的 MD/TXT。无文本的 PDF 页需要先处理，未集成 OCR。
+正式 Vue 已接入知识库。登录后选择「知识库管理」，新建或打开库。所有者和编辑者可上传文件，在「处理记录」查看自己的结果。发布后打开原文预览，选定文档再进入问答。阅读、对照和分析使用同一次回答。新库初始为空，单机资料保持原归属。每份上限 10 MiB，支持文本 PDF、DOCX 正文与表格、UTF-8 的 MD/TXT。PDF 每页都需要文字层，未集成 OCR。
+
+同名替换要确认当前版本。失败时旧版仍可问答，重新选择同名修正稿会生成关联的新任务。回执中断时先核对结果。个人任务不会随退出登录取消，失去写权限将终止未发布任务。当前只支持单进程，重启后未完成的账号任务需要重新选文件。预览最多返回 100 个片段或 12,000 个字符，封皮独立于原件。迁移头为 `f30913dfad3e`，仅在隔离库按前文升级。
 
 | 任务 | `/api/v1` 下的接口与约束 |
 |---|---|
 | 列库、建库 | `GET /libraries`，`POST /libraries` 收 `name`。建库人是固定 Owner。 |
 | 维护成员 | Owner 用 `GET /libraries/{kb_id}/members` 查成员。`PUT` 同路径传已有 `username` 和 `role`，取 `editor` 或 `viewer`。调整角色另带原 `member_id`。`DELETE /libraries/{kb_id}/members/{member_id}` 移除一次授权。409 先刷新再决定是否重试。 |
+| 上传与核对 | `POST /libraries/{kb_id}/uploads` 接收 multipart `file` 和 UUID `operation_id`，替换另带 `document_id` 与 `expected_version`，重试带 `retry_of`。202 表示已受理。`GET /libraries/{kb_id}/tasks` 可按 `operation_id` 查询，`/tasks/{task_id}` 查单次任务。 |
+| 文件预览 | `GET /libraries/{kb_id}/documents/{document_id}/versions/{version_id}/preview` 仅返回当前版提取文字。以上上传、任务及预览接口的非库主请求均须带 `X-Library-Member`，值为当前 `member_id`。 |
 | 查目录与提问 | `GET /libraries/{kb_id}/documents` 只列已发布版本。`POST /chat/message` 和 `/chat/stream` 携带 `question`、`kb_id`。省略 `document_ids` 取全库已发布版本，数组只选指定文档，`[]` 表示无文档依据。变更范围需新建问答。 |
 
 从仓库根运行 `python -m pytest tests/test_libraries.py tests/test_library_chat.py tests/test_retrieval_snapshot.py -q`，可用临时库、合成向量和模型替身验证双账号访问、引用与撤权。使用下文的浏览器环境运行 `node docs/prototypes/check-library.cjs` 可单独复验离线样稿。详见 [M3A-07](docs/plans/M3A-07-libraries.md)。
@@ -305,7 +309,7 @@ $sample = New-Item -ItemType Directory -Path (Join-Path .tmp ('identity-e2e-' + 
 .\venv\Scripts\python.exe -u tests/identity_browser_server.py $sample.FullName 8765 frontend-vue/dist --library
 ```
 
-打开进程打印的 `LOCAL_READY` 地址。回车停止。重启使用同一目录与端口可核对之前的操作。详见[正式界面联测记录](docs/reviews/2026-12-14-M3A-07-ui.md)。
+打开进程打印的 `LOCAL_READY` 地址。回车停止。重启使用同一目录与端口可核对之前的操作。`carol` 可作为第三个测试账号，口令与上述相同。可在 `frontend-vue` 运行 `node tests/documents-browser.cjs dist`，自动用临时库验证所有者、编辑者与阅读者三条路径。详见[文档验收记录](docs/reviews/2026-12-15-M3A-08.md)。
 
 ### 4. Docker 启动（单副本）
 
