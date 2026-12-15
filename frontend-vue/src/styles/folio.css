@@ -26,7 +26,7 @@ nav span,.account { white-space:nowrap; text-overflow:ellipsis; overflow:hidden 
 footer { padding:17px 19px; gap:11px }
 footer strong { display:grid; place-items:center; color:white; background:var(--spine); border-radius:50%; flex:none; width:35px; height:35px }
 .account { font-weight:600 }
-main { flex:1; display:flex; flex-direction:column; min-width:0 }
+main { position:relative; flex:1; display:flex; flex-direction:column; min-width:0 }
 .bar { padding:0 23px 0 30px; height:65px; flex:none; gap:12px }
 .bar b { margin-right:auto; white-space:nowrap }
 .bar #palette { margin-left:6px }
@@ -35,7 +35,8 @@ main { flex:1; display:flex; flex-direction:column; min-width:0 }
 .modes svg { width:15px }
 .modes button[aria-pressed=true] { color:var(--blue); background:var(--page); box-shadow:0 1px 4px #22252c19; font-weight:600 }
 .surface { flex:1; min-height:0 }
-main>p { margin:auto; color:var(--muted) }
+.surface.masked > * { visibility:hidden }
+main>p { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); pointer-events:none }
 dialog { padding:20px; margin:auto; width:min(440px,100% - 32px); color:var(--ink); background:var(--page); border-radius:8px }
 dialog::backdrop,.shade { background:#17354342 }
 dialog div { padding-bottom:10px; border-bottom:1px solid var(--line) }

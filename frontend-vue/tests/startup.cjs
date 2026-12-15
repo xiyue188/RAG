@@ -5,6 +5,60 @@ const path = require('node:path');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '../dist'));
 const origin = 'http://127.0.0.1:3000';
 
+async function holdDocuments(page) {
+  let release;
+  const paused = new Promise(resolve => { release = resolve; });
+  const requested = page.waitForRequest('**/documents', {timeout:4000});
+  await page.route('**/documents', async route => { await paused; await route.fallback(); }, {times:1});
+  return {requested, release};
+}
+
+async function layout(page, frame) {
+  const boxes = await page.evaluate(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    function visibleBox(selector) {
+      const el = document.querySelector(selector);
+      if (!el?.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return null;
+      const {x,y,width,height} = el.getBoundingClientRect();
+      return width && height ? [x,y,width,height] : null;
+    }
+    return {
+      alice: visibleBox('.rail .account'), nav: visibleBox('.rail nav'), main: visibleBox('main'),
+      surface: visibleBox('main .surface'), composer: visibleBox('.desk .composer'),
+    };
+  });
+  if (process.env.SHOTS) await page.screenshot({path:path.join(process.env.SHOTS, frame + '.png')});
+  return boxes;
+}
+
+async function checkNavigation(page, click, input) {
+  const mobile = page.viewportSize().width <= 780;
+  const prefix = mobile ? 'mobile-' : '';
+  assert.equal(await page.locator('.rail .account').textContent(), 'alice');
+  const before = await layout(page, prefix + 'before');
+  assert.ok(before.main && before.surface && before.composer);
+  if (!mobile) assert.ok(before.alice && before.nav);
+  const frames = {};
+  for (const name of ['智能问答','新建对话']) {
+    await input.fill('未发送的草稿');
+    if (mobile) {
+      // The comparison panel occupies the whole phone. Closing the drawer should reveal reading immediately.
+      await click('对照');
+      await click('展开侧栏');
+    }
+    const check = await holdDocuments(page);
+    try {
+      await click(name);
+      await check.requested;
+      frames[name] = await layout(page, prefix + name + '-pending');
+    } finally { check.release(); }
+    await page.locator('[aria-label="资料范围"]:enabled').waitFor({timeout:3000});
+    assert.equal(await input.inputValue(), name === '新建对话' ? '' : '未发送的草稿');
+    assert.deepEqual(await layout(page, prefix + name + '-done'), before, name + '完成后布局改变');
+  }
+  assert.deepEqual(frames, {'智能问答':before, '新建对话':before}, '资料复核中工作区跳动或消失');
+}
+
 async function check(browser, mode) {
   const page = await browser.newPage();
   const requests = [], errors = [];
@@ -54,42 +108,59 @@ async function check(browser, mode) {
     await page.locator('.kb').click();
     await click('清空');
     await page.getByLabel('选择 笔记.md').check();
+    const directory = await layout(page, 'directory');
+    const entry = await holdDocuments(page);
     await click('进入问答');
+    await entry.requested;
+    assert.deepEqual(await layout(page, 'directory-pending'), directory);
+    assert.ok(await page.locator('.library-directory').isVisible());
+    assert.equal(await page.locator('.desk').count(), 0);
+    entry.release();
     await click('资料范围');
     await click('应用范围');
     const input = page.getByLabel('问题',{exact:true});
+    await checkNavigation(page, click, input);
+    const desktop = page.viewportSize();
+    await page.setViewportSize({width:390,height:844});
+    await checkNavigation(page, click, input);
+    await page.setViewportSize(desktop);
     await input.fill('问题一');
-    let resume;
-    const hold = new Promise(resolve => { resume = resolve; });
-    const verify = page.waitForRequest('**/documents');
-    await page.route('**/documents', async route => { await hold; await route.fallback(); }, {times:1});
+    const recovery = await holdDocuments(page);
     const request = page.waitForRequest('**/chat/stream');
     await input.press('Enter');
     assert.deepEqual((await request).postDataJSON().document_ids,['D1']);
-    await verify;
+    await recovery.requested;
+    assert.doesNotMatch(await page.locator('#workspace').innerText(), /个人笔记|问题一|开头/);
     const reread = page.waitForResponse('**/auth/me');
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await reread;
     await page.locator('#workspace').waitFor({state:'visible', timeout:3000});
-    resume();
+    recovery.release();
     await page.getByText('开头和结尾',{exact:true}).first().waitFor({timeout:4000});
     await click('分析');
     assert.equal(await page.locator('dt').getByText('引用数').locator('..').locator('dd').last().textContent(),'未确认');
     await click('对照');
     await page.getByText('尚未确认引用。').waitFor({timeout:3000});
-    let release;
-    const paused = new Promise(resolve => { release = resolve; });
-    const loading = page.waitForRequest('**/documents');
-    await page.route('**/documents', async route => { await paused; await route.fallback(); }, {times:1});
+    const answer = await layout(page, 'answer');
+    const loading = await holdDocuments(page);
     const focus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await click('智能问答');
+    await loading.requested;
+    assert.deepEqual(await layout(page, 'answer-pending'), answer);
+    assert.ok(await page.locator('.answer').isVisible());
+    const identity = page.waitForResponse('**/auth/me');
     await focus();
-    await loading;
+    await identity;
+    await page.locator('#workspace').waitFor({state:'visible', timeout:3000});
+    assert.deepEqual(await layout(page, 'focus-pending'), {...answer, composer:null});
+    assert.doesNotMatch(await page.locator('#workspace').innerText(), /个人笔记|问题一|开头/);
     await page.route('**/libraries', route => route.fulfill({json:{libraries:[]}}),{times:1});
     const me = page.waitForResponse('**/auth/me');
     await focus();
     await me;
-    release();
+    loading.release();
     await page.getByRole('alert').filter({hasText:'权限已变更'}).waitFor({timeout:3000});
+    assert.doesNotMatch(await page.locator('#workspace').textContent(), /个人笔记|问题一|开头/);
     await click('重试');
     await page.locator('.kb').waitFor({timeout:3500});
     await click('智能问答');

@@ -40,7 +40,10 @@ const media = window.matchMedia('(max-width: 780px)');
 const mobile = ref(media.matches);
 const expanded = ref(!media.matches);
 const drawer = computed(() => mobile.value && expanded.value);
-const rechecking = ref(false);
+type ScopeCheck = 'navigation' | 'protected';
+const scopeCheck = ref<ScopeCheck>();
+const rechecking = computed(() => !!scopeCheck.value);
+const maskScope = computed(() => scopeCheck.value === 'protected');
 const canAsk = computed(() => props.visible && !lib.blocked && !lib.busy && !rechecking.value);
 
 function reset() {
@@ -65,8 +68,11 @@ function resize() {
 let verification: Promise<boolean> | undefined;
 let checkAgain = false;
 const disposed = ref(false);
-function verifyScope(): Promise<boolean> {
+function verifyScope(kind: ScopeCheck = 'protected'): Promise<boolean> {
   if (disposed.value) return Promise.resolve(false);
+  // Focus or recovery can upgrade an in-flight navigation until the final verdict.
+  if (!maskScope.value) scopeCheck.value = kind;
+  if (maskScope.value) search.value?.close();
   if (verification) {
     checkAgain = true;
     return verification;
@@ -76,7 +82,6 @@ function verifyScope(): Promise<boolean> {
 }
 
 async function checkScope() {
-  rechecking.value = true;
   try {
     do {
       while (!disposed.value && (lib.busy || !props.visible)) {
@@ -93,7 +98,7 @@ async function checkScope() {
     return false;
   } finally {
     verification = undefined;
-    rechecking.value = false;
+    scopeCheck.value = undefined;
   }
 }
 
@@ -104,8 +109,8 @@ async function navigate(toDirectory: boolean, fresh = false) {
     directory.value = true;
     if (!lib.busy) await lib.refresh();
   } else {
-    if (lib.current && !await verifyScope()) return;
     if (fresh || mobile.value) mode.value = 'read';
+    if (lib.current && !await verifyScope('navigation')) return;
     directory.value = false;
     nextTick(() => desk.value?.focus());
   }
@@ -183,14 +188,14 @@ onBeforeUnmount(() => {
         <button class="primary" @click="navigate(false,true)"><Plus />新建对话</button>
         <button title="搜索当前问答和资料" aria-label="搜索当前问答和资料" @click="term = ''; search?.showModal()"><Search /></button>
       </div>
-      <nav v-show="!rechecking">
+      <nav>
         <button :aria-current="directory ? 'page' : undefined" @click="navigate(true)"><LibraryBig />知识库管理</button>
         <button :aria-current="!directory ? 'page' : undefined" @click="navigate(false)"><MessagesSquare />智能问答</button>
-        <template v-if="questions.length">
+        <template v-if="!maskScope && questions.length">
           <h3>本次对话</h3>
           <button v-for="q in questions" :key="q.id" @click="jump(q.id)"><MessageSquare /><span>{{ q.content }}</span></button>
         </template>
-        <template v-if="lib.current">
+        <template v-if="!maskScope && lib.current">
           <h3>当前知识库</h3>
           <button @click="navigate(true)"><LibraryBig /><span>{{ lib.current.name }}</span></button>
         </template>
@@ -210,13 +215,13 @@ onBeforeUnmount(() => {
         </div>
         <button id="palette" title="工作区外观" aria-label="工作区外观" @click="emit('palette')"><Palette /></button>
       </header>
-      <div v-show="!rechecking" class="surface">
+      <div class="surface" :class="{masked: maskScope}" :inert="rechecking" :aria-busy="rechecking">
         <LibraryDirectory v-if="directory" :lib="lib" :illustrated="illustrated" @ask="navigate(false)" />
         <ReadingDesk v-else ref="desk" v-model="draft" :lib="lib" :look="look" :illustrated="illustrated"
           :messages="messages" :mode="mode" :busy="isThinking" :enabled="canAsk" :logs="logs"
           @send="send()" @stop="stop" @retry="send(true)" @directory="navigate(true)" @mode="mode = $event" />
       </div>
-      <p v-if="rechecking" role="status">正在核对资料范围…</p>
+      <p v-if="maskScope" role="status">正在核对资料范围…</p>
     </main>
     <dialog ref="search" aria-label="搜索当前问答和资料">
       <div><Search /><input autofocus v-model="term" aria-label="搜索" placeholder="搜索当前问答和资料" />
