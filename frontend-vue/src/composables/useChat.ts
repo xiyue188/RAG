@@ -1,13 +1,32 @@
 import { computed, reactive, ref, shallowRef, type Ref } from 'vue';
-import { apiService, ChatRequestError, type ChatScope } from '@/services/api';
+import {
+  apiService, ChatRequestError, validChatScope, validRunTrace, type ChatHistoryTurn, type ChatScope,
+} from '@/services/api';
 import { ANSWER_STATUS } from '@/constants';
-import type { AnswerSource, AnswerStatus, CitationDetail, LogEntry, Message, SSEEvent } from '@/types';
+import type { AnswerSource, AnswerStatus, CitationDetail, LogEntry, Message, SourcePolicy, SSEEvent } from '@/types';
 import { useSSEStream } from './useSSEStream';
 
 const newSession = () => `session-${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
 type StreamCitation = Omit<CitationDetail, 'chunkId'> & { chunk_id: string };
 type Receipt = { source: AnswerSource; traceId: string; citations: CitationDetail[] };
 type Recovery = { sessionId: string; question: string; answer: Message; acceptedTrace?: string; receipt?: Receipt };
+
+function validSessionId(id: unknown): id is string {
+  return typeof id === 'string' && !!id.trim() && id.trim() === id && id !== '.' && id !== '..';
+}
+
+function snapshotScope(selected: ChatScope | undefined) {
+  const scope = selected && { ...selected };
+  if (Array.isArray(scope?.document_ids)) scope.document_ids = [...scope.document_ids];
+  return scope;
+}
+
+function sameScope(saved: ChatScope | undefined, selected: ChatScope | undefined) {
+  if (!saved || !selected) return saved === selected;
+  const ids = saved.document_ids;
+  return saved.kb_id === selected.kb_id && ids?.length === selected.document_ids?.length &&
+    (!Array.isArray(ids) || ids.every((id, i) => id === selected.document_ids?.[i]));
+}
 
 // 账号日志不记录消解、改写或扩展后的私人问题。
 const libraryEvents = new Set([
@@ -20,6 +39,7 @@ export type PrivateChatOptions = {
   onInvalid: () => void;
   onUnavailable: () => void;
   getScope?: () => ChatScope | undefined;
+  getPolicy?: () => SourcePolicy;
   recheckScope?: () => Promise<boolean>;
   onRevoked?: () => void;
 };
@@ -41,7 +61,7 @@ export function useChat(
   const acceptedTraces = new Set<string>();
   const relevanceBasis = computed(() => lastAnswer.value?.relevanceBasis ?? null);
   const { eventToLog, updateStatusFromEvent, currentStatus, resetStatus } = useSSEStream({ isolated: !!workspace });
-  let sessionId = workspace ? undefined : newSession();
+  const currentSessionId = ref<string>();
   let chatScope: ChatScope | undefined;
   let disposed = false;
   let turn = 0;
@@ -76,7 +96,7 @@ export function useChat(
     recovery.value = undefined;
     unresolvedQuestions.clear();
     acceptedTraces.clear();
-    sessionId = workspace || disposed ? undefined : newSession();
+    currentSessionId.value = undefined;
     chatScope = undefined;
     messages.value = [];
     logs.value = workspace || disposed ? [] : logs.value.filter(log => !log.chat);
@@ -96,16 +116,42 @@ export function useChat(
     reset();
   };
 
-  // 父组件切换范围时会清空对话。另核对当前值以覆盖原地修改和清空前已到达的帧。
-  const sameScope = (scope: ChatScope | undefined) => {
-    const ids = chatScope?.document_ids;
-    return chatScope?.kb_id === scope?.kb_id && ids?.length === scope?.document_ids?.length &&
-      (!Array.isArray(ids) || ids.every((id, i) => id === scope?.document_ids?.[i]));
+  const restoreHistory = (id: string, turns: ChatHistoryTurn[], scope: ChatScope | undefined): boolean => {
+    if (disposed || !workspace || !ownerId?.trim() || active.value) return false;
+    const selected = workspace.getScope?.();
+    if (messages.value.length && !sameScope(chatScope, selected)) reset();
+    if (!validSessionId(id) || !Array.isArray(turns) || !turns.length) return false;
+    if ((scope !== undefined && !validChatScope(scope)) || (selected !== undefined && !validChatScope(selected)) ||
+        !sameScope(scope, selected)) return false;
+
+    const traces = new Set<string>();
+    const restored: Message[] = [];
+    for (const item of turns) {
+      if (!item || typeof item.question !== 'string' || !item.question.trim() ||
+          typeof item.content !== 'string' || !item.content.trim() ||
+          !validRunTrace(item.traceId) || traces.has(item.traceId)) return false;
+      traces.add(item.traceId);
+      const messageId = `msg-${turn + traces.size}`;
+      const timestamp = Date.now();
+      // 历史只提供原文与追踪号。来源、策略和引用由对应运行的回放补齐。
+      restored.push({ id: messageId, role: 'user', content: item.question, timestamp }, {
+        id: `${messageId}-ai`, role: 'ai', content: item.content, timestamp, status: 'complete',
+        traceId: item.traceId, ragEnabled: scope !== undefined,
+      });
+    }
+    reset();
+    turn += turns.length;
+    chatScope = snapshotScope(scope);
+    for (const trace of traces) acceptedTraces.add(trace);
+    currentSessionId.value = id;
+    messages.value = restored;
+    return true;
   };
 
+  // 父组件切换范围时会清空对话。另核对当前值以覆盖原地修改和清空前已到达的帧。
   const isCurrent = (controller: AbortController) => {
     if (active.value?.controller !== controller) return false;
-    if (sameScope(workspace?.getScope?.())) return true;
+    if (sameScope(chatScope, workspace?.getScope?.())) return true;
     reset();
     return false;
   };
@@ -151,7 +197,7 @@ export function useChat(
       }
       if (history.length !== confirmed + 1) return false;
 
-      sessionId = target.sessionId;
+      currentSessionId.value = target.sessionId;
       recovery.value = undefined;
       answer.content = saved.content;
       delete answer.failureHint;
@@ -184,25 +230,27 @@ export function useChat(
     }
   };
 
-  const sendMessage = async (text: string, requestedRetrieval?: boolean) => {
+  const sendMessage = async (text: string, requestedRetrieval?: boolean, requestedPolicy?: SourcePolicy) => {
     if (disposed || !text.trim() || active.value || (workspace && !ownerId?.trim())) return;
     const selected = workspace?.getScope?.();
-    if (messages.value.length && !sameScope(selected)) return reset();
+    if (messages.value.length && !sameScope(chatScope, selected)) return reset();
     const useRetrieval = requestedRetrieval ?? (workspace ? selected !== undefined : localRag.value);
     if (workspace && useRetrieval !== (selected !== undefined)) return;
-    const scope = selected && { ...selected };
-    if (Array.isArray(scope?.document_ids)) scope.document_ids = [...scope.document_ids];
+    const scope = snapshotScope(selected);
     chatScope = scope;
+    if (!workspace) currentSessionId.value ??= newSession();
+    const sessionId = currentSessionId.value;
     // 旧协议下此前中断的同题也可能已经提交，不能仅凭历史中多出一轮认领。
     if (workspace && sessionId && (recovery.value || lastAnswer.value?.status === 'unconfirmed')) {
       const previous = messages.value.at(-2);
       if (previous?.role === 'user') unresolvedQuestions.add(previous.content);
     }
     const needsTrace = unresolvedQuestions.has(text);
+    const policy = scope ? requestedPolicy ?? workspace?.getPolicy?.() ?? 'smart' : 'smart';
     const id = `msg-${++turn}`;
     const answer = reactive<Message>({
       id: `${id}-ai`, role: 'ai', content: '', timestamp: Date.now(),
-      status: 'streaming', ragEnabled: useRetrieval,
+      status: 'streaming', ragEnabled: useRetrieval, policy,
     });
     messages.value.push({ id, role: 'user', content: text, timestamp: Date.now() }, answer);
     const controller = new AbortController();
@@ -250,8 +298,7 @@ export function useChat(
       }
       if (workspace && type === 'connected') {
         const id = data.session_id;
-        if (typeof id !== 'string' || !id.trim() || id.trim() !== id || id === '.' || id === '..' ||
-            (sessionId && sessionId !== id) || (connectedId && connectedId !== id)) {
+        if (!validSessionId(id) || (sessionId && sessionId !== id) || (connectedId && connectedId !== id)) {
           return rejectSession();
         }
         if (data.trace_id && traceConflict(data.trace_id)) return rejectSession();
@@ -303,7 +350,9 @@ export function useChat(
         ? { sessionId: connectedId, question: text, answer, acceptedTrace, receipt: { traceId, source, citations } } : undefined;
     };
     try {
-      await apiService.sendChatStream(text, sessionId, useRetrieval, onEvent, controller.signal, ownerId, onPendingTrace, scope);
+      await apiService.sendChatStream(
+        text, sessionId, useRetrieval, onEvent, controller.signal, ownerId, onPendingTrace, scope, policy,
+      );
     } catch (error) {
       if (!isCurrent(controller)) return;
       if (workspace && error instanceof ChatRequestError) {
@@ -328,7 +377,7 @@ export function useChat(
       handleAccess(failureCode);
       return;
     }
-    if (workspace) sessionId = connectedId;
+    if (workspace) currentSessionId.value = connectedId;
     confirm(answer, receipt);
   };
 
@@ -347,7 +396,7 @@ export function useChat(
     const question = messages.value.at(-2);
     const answer = lastAnswer.value;
     if (question?.role === 'user' && answer && answer.status !== 'complete') {
-      return sendMessage(question.content, answer.ragEnabled);
+      return sendMessage(question.content, answer.ragEnabled, answer.policy);
     }
   };
 
@@ -356,7 +405,7 @@ export function useChat(
   };
 
   return {
-    messages, isThinking, isRagEnabled, currentRelevance, relevanceBasis, lastAnswer,
+    messages, currentSessionId, restoreHistory, isThinking, isRagEnabled, currentRelevance, relevanceBasis, lastAnswer,
     currentStatus, sendMessage, toggleRag, stopReceiving, clearChat, retryLast, canRecover, recoverLast, dispose,
   };
 }

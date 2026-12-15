@@ -8,7 +8,7 @@ import {
 type Scope = { kb_id: string; document_ids?: string[] };
 type Channel = 'catalog' | 'members';
 type Operation = 'refresh' | 'select' | 'create' | 'read' | 'write';
-type PendingRequest = { operation: Operation; controller: AbortController };
+type PendingRequest = { operation: Operation; controller: AbortController; polling: boolean };
 const unavailable = '知识库访问权限已变更，请重新选择知识库或返回个人问答。';
 const unknown = '暂时无法确认资料范围，请刷新后重新选择知识库。';
 const unconfirmed = '写入结果未确认，请先刷新核对。';
@@ -35,12 +35,13 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     documents: [] as LibraryDocument[], selected: undefined as string[] | undefined,
     members: [] as LibraryMember[], error: '', memberError: '', addUnconfirmed: false, blocked: false,
     get busy(): boolean { return !!(pending.catalog || pending.members); },
+    get polling(): boolean { return !!pending.catalog?.polling && !pending.members; },
     get scope(): Scope | undefined {
       if (!this.current || this.blocked) return undefined;
       const kb_id = this.current.kb_id;
       return this.selected === undefined ? { kb_id } : { kb_id, document_ids: [...this.selected] };
     },
-    refresh, select, create, choose, leave, loadMembers, saveMember, removeMember, revoke, dispose,
+    refresh, select, restore, create, choose, leave, loadMembers, saveMember, removeMember, revoke, dispose,
   });
 
   function cancel(channel: Channel) {
@@ -50,13 +51,13 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
 
   // A background permission check must not cancel a member write. Switching libraries cancels both.
   async function run(operation: Operation, work: (signal: AbortSignal) => Promise<boolean>,
-                     fail: (status: number) => void): Promise<boolean> {
+                     fail: (status: number) => void, polling = false): Promise<boolean> {
     if (disposed) return false;
     const channel = operation === 'read' || operation === 'write' ? 'members' : 'catalog';
     cancel(channel);
     const controller = new AbortController();
     const { signal } = controller;
-    pending[channel] = { operation, controller };
+    pending[channel] = { operation, controller, polling };
     try {
       const ok = await work(signal);
       // A publication may have committed after a focus check took its snapshot.
@@ -129,7 +130,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     onReset();
   }
 
-  async function refresh(): Promise<boolean> {
+  async function refresh(polling = false): Promise<boolean> {
     if (pending.catalog && pending.catalog.operation !== 'refresh') return false;
     const previous = state.current;
     let listed = false;
@@ -183,7 +184,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
       if (status === 403 || status === 404) blockLibrary(previous?.kb_id);
       else clearScope(true, unknown);
       if (previous && !roleChanged) onReset();
-    });
+    }, polling === true);
   }
 
   async function open(library: Library, signal: AbortSignal) {
@@ -199,6 +200,33 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     state.documents = documents;
     state.blocked = false;
     return true;
+  }
+
+  // A cancelled history read must leave both the previous library and its selection intact.
+  async function restore(scope: Scope, signal: AbortSignal, versions: Record<string,string>, memberId: string | null) {
+    try {
+      const entries = await api.list(signal);
+      const library = entries.find(item => item.kb_id === scope.kb_id);
+      if (!library || (library.member_id ?? null) !== memberId || signal.aborted) return false;
+      const documents = await api.documents(library, signal);
+      if (!documents || signal.aborted || disposed || state.busy) return false;
+      const current = new Map(documents.map(doc => [doc.document_id, doc.version_id]));
+      const saved = Object.keys(versions);
+      if (saved.some(id => current.get(id) !== versions[id]) || (scope.document_ids &&
+          (scope.document_ids.length !== saved.length || scope.document_ids.some(id => !Object.hasOwn(versions,id))))) return false;
+      const grew = !scope.document_ids && saved.length !== documents.length;
+      clearScope(false);
+      state.libraries = entries;
+      state.current = library;
+      state.documents = documents;
+      state.selected = grew ? saved : scope.document_ids?.slice();
+      onReset();
+      return grew ? 'expanded' as const : true;
+    } catch (error) {
+      if (!signal.aborted && statusOf(error) === 401) invalidate();
+      if (!signal.aborted) throw error;
+      return false;
+    }
   }
 
   async function select(kbId: string): Promise<boolean> {

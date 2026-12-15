@@ -61,6 +61,29 @@ function assertHidden(lib) {
   assert.equal(lib.selected, undefined);
 }
 
+test('restoring a saved scope publishes documents and selection together, never widening empty scope', async t => {
+  const {lib,queue} = await opened(t);
+  const pending = Promise.withResolvers();
+  const controller = new AbortController();
+  queue.push(list(a,b),pending.promise);
+  const read = lib.restore({kb_id:'b',document_ids:[]},controller.signal,{},b.member_id);
+  await tick();
+  assert.equal(lib.current.kb_id,'a');
+  controller.abort();
+  pending.resolve(grantedDocs(b.member_id,other));
+  assert.equal(await read,false);
+  assert.equal(lib.current.kb_id,'a');
+  queue.push(list(a,b),grantedDocs(b.member_id,other));
+  assert.equal(await lib.restore({kb_id:'b',document_ids:[]},new AbortController().signal,{},b.member_id),true);
+  assert.deepEqual(lib.scope,{kb_id:'b',document_ids:[]});
+  queue.push(list(a,b),docs(second));
+  assert.equal(await lib.restore({kb_id:'a',document_ids:['d1']},new AbortController().signal,{d1:'v1'},null),false);
+  assert.deepEqual(lib.scope,{kb_id:'b',document_ids:[]});
+  queue.push(list(a,b),docs(first,second));
+  assert.equal(await lib.restore({kb_id:'a'},new AbortController().signal,{d1:'v1'},null),'expanded');
+  assert.deepEqual(lib.scope,{kb_id:'a',document_ids:['d1']});
+});
+
 test('refresh stays personal until explicit selection, even with one library and zero documents', async t => {
   const { lib, calls, queue, events } = fixture(t);
   assert.ok(isReactive(lib));

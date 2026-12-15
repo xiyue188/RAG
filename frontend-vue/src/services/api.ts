@@ -1,12 +1,18 @@
 import { API_BASE_URL } from '@/constants';
 import type {
-  AnswerSource, BackendChunkInfo, BackendDocumentListResponse, SSEEvent, ThresholdConfig,
+  AnswerSource, BackendChunkInfo, BackendDocumentListResponse, SourcePolicy, SSEEvent, ThresholdConfig,
 } from '@/types';
 import { readSSE } from './sse.ts';
 
 type Replacement = { document_id: string; expected_version: string };
-type ChatHistoryTurn = { question: string; content: string; traceId: string };
+export type ChatHistoryTurn = { question: string; content: string; traceId: string };
 export type ChatScope = { kb_id: string; document_ids?: string[] };
+type ScopedHistory = {
+  turns: ChatHistoryTurn[];
+  scope: ChatScope | undefined;
+  versions: Record<string, string> | null;
+  memberId: string | null;
+};
 
 function workspaceHeaders(ownerId: string) {
   if (!ownerId.trim() || ownerId.trim() !== ownerId) throw new Error('缺少工作区身份');
@@ -52,7 +58,7 @@ async function checkChatResponse(response: Response, operation: 'history' | 'run
   throw new ChatRequestError(access ?? 'http_error');
 }
 
-function validRunTrace(id: unknown): id is string {
+export function validRunTrace(id: unknown): id is string {
   return typeof id === 'string' && id !== '.' && id !== '..' && /^[A-Za-z0-9_.-]{1,36}$/.test(id);
 }
 
@@ -60,13 +66,24 @@ function validAnswerSource(source: unknown): source is AnswerSource {
   return source === 'documents' || source === 'general' || source === 'disabled' || source === 'insufficient';
 }
 
+function validScopeId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 36 && id.trim() === id;
+}
+
 // 省略 document_ids 表示全库，不能把拼错的字段或非法数组过滤成省略。
-function validChatScope(scope: ChatScope) {
-  const validId = (id: string) => typeof id === 'string' && id.length > 0 && id.length <= 36 && id.trim() === id;
-  if (!scope || !validId(scope.kb_id) || scope.kb_id === 'local' ||
+export function validChatScope(scope: ChatScope) {
+  if (!scope || !validScopeId(scope.kb_id) || scope.kb_id === 'local' ||
       Object.keys(scope).some(key => key !== 'kb_id' && key !== 'document_ids')) return false;
   const ids = scope.document_ids;
-  return ids === undefined || (Array.isArray(ids) && ids.length <= 500 && ids.every(validId) && new Set(ids).size === ids.length);
+  return ids === undefined || (Array.isArray(ids) && ids.length <= 500 && ids.every(validScopeId) && new Set(ids).size === ids.length);
+}
+
+function validVersions(scope: ChatScope, versions: unknown): versions is Record<string, string> {
+  if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return false;
+  const entries = Object.entries(versions);
+  const ids = scope.document_ids;
+  return entries.every(([id, version]) => validScopeId(id) && validScopeId(version)) &&
+    (ids === undefined || (entries.length === ids.length && ids.every(id => Object.hasOwn(versions, id))));
 }
 
 function checkUploadReceipt(data: Record<string, unknown>, filename: string, target?: Replacement) {
@@ -215,9 +232,27 @@ class ApiService {
   }
 
   async getChatHistory(sessionId: string, ownerId: string, signal?: AbortSignal): Promise<ChatHistoryTurn[]> {
+    const { turns } = await this.readHistory(sessionId, ownerId, signal);
+    return turns;
+  }
+
+  async getScopedHistory(sessionId: string, ownerId: string, signal: AbortSignal): Promise<ScopedHistory> {
+    const { turns, body } = await this.readHistory(sessionId, ownerId, signal, true);
+    const { scope, scope_versions: versions, scope_member_id: memberId } = body;
+    if (scope === null && versions === null && memberId === null) {
+      return { turns, scope: undefined, versions, memberId };
+    }
+    if (!validChatScope(scope) || !validVersions(scope, versions) || (memberId !== null && !validScopeId(memberId))) {
+      throw new Error('会话资料范围无效');
+    }
+    return { turns, scope, versions, memberId };
+  }
+
+  private async readHistory(sessionId: string, ownerId: string, signal?: AbortSignal, includeScope = false) {
     signal?.throwIfAborted();
     if (!sessionId.trim() || sessionId === '.' || sessionId === '..') throw new Error('会话 ID 无效');
-    const response = await fetch(`${this.baseUrl}/chat/history/${encodeURIComponent(sessionId)}`, {
+    const query = includeScope ? '?include_scope=true' : '';
+    const response = await fetch(`${this.baseUrl}/chat/history/${encodeURIComponent(sessionId)}${query}`, {
       method: 'GET', mode: 'same-origin', cache: 'no-store', headers: workspaceHeaders(ownerId), signal,
     });
     await checkChatResponse(response, 'history');
@@ -238,7 +273,7 @@ class ApiService {
       }
       turns.push({ question: user.content, content: answer.content, traceId });
     }
-    return turns;
+    return { turns, body };
   }
 
   /**
@@ -251,6 +286,7 @@ class ApiService {
    * @param ownerId 私聊工作区预期账号，由服务端与登录身份核对
    * @param onPendingTrace 暂存待核对的追踪号和来源，正常结束前不交付 done
    * @param scope 账号库问答范围。省略是个人问答，空数组仍绑定知识库。
+   * @param policy 仅库问答的严格策略需要显式发送。
    */
   async sendChatStream(
     question: string,
@@ -261,6 +297,7 @@ class ApiService {
     ownerId?: string,
     onPendingTrace?: (traceId: string, source: AnswerSource) => void,
     scope?: ChatScope,
+    policy?: SourcePolicy,
   ): Promise<void> {
     signal?.throwIfAborted();
     const account = ownerId !== undefined;
@@ -276,6 +313,7 @@ class ApiService {
       enable_citation: !account || scoped,
       kb_id: scope?.kb_id,
       document_ids: scope?.document_ids,
+      source_policy: scoped && policy === 'strict' ? policy : undefined,
     };
 
     const response = await fetch(`${this.baseUrl}/chat/stream`, {

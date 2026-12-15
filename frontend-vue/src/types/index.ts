@@ -23,6 +23,27 @@ export interface KnowledgeFile {
 
 export type AnswerSource = 'documents' | 'general' | 'disabled' | 'insufficient';
 export type AnswerStatus = 'streaming' | 'complete' | 'failed' | 'unconfirmed' | 'stopped';
+export type SourcePolicy = 'smart' | 'strict';
+export type Occurrence = {
+  number: number; chunk_id: string; answer_offset: number;
+  sentence_idx?: number; start_utf16?: number; end_utf16?: number;
+};
+export interface Evidence {
+  schema_version: 1;
+  source?: AnswerSource;
+  source_policy?: SourcePolicy;
+  candidate: Array<{
+    chunk_id: string; file: string | null; relevance: number | null;
+    rank: number; retrieved_by: string | null; used_in_answer: boolean;
+  }>;
+  context: { chunk_ids: string[] };
+  cited: { chunk_ids: string[] };
+  citation_occurrences: Occurrence[];
+  support_verification: { status: 'not_performed' | 'not_recorded'; verified: null; verify_score: null };
+  selection_reason: string | null;
+  score_basis: string | null;
+  top_relevance: number | null;
+}
 
 // 聊天消息
 export interface Message {
@@ -37,6 +58,9 @@ export interface Message {
   failureHint?: string;
   traceId?: string;
   source?: AnswerSource;
+  policy?: SourcePolicy;
+  evidence?: Evidence;
+  replayStatus?: 'loading' | 'complete' | 'corrupt' | 'not_recorded' | 'error';
   relevanceBasis?: 'rerank' | 'cosine';
   ragEnabled?: boolean;  // 发送时的 RAG 状态快照
 }
@@ -50,6 +74,10 @@ export interface CitationDetail {
    */
   number?: number;
   chunkId: string;
+  locator?: {
+    document_id: string; version_id: string; chunk_id: string;
+    seq: number; char_start: number; char_end: number;
+  };
   file: string;
   category: string;
   content: string;
