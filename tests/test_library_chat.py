@@ -53,6 +53,97 @@ def pipeline(monkeypatch):
     return seen
 
 
+@pytest.mark.parametrize('selection', ['personal', 'all', 'subset', 'empty'])
+async def test_history_scope_round_trips_into_stream_follow_up(db, pipeline, selection):
+    async with accounts() as (alice, bob):
+        kb = await create(alice)
+        member = await grant(alice, kb, bob)
+        doc, version = await document(db, kb)
+        other, appendix = await document(db, kb, '附录.pdf')
+        scope, versions = {
+            'personal': (None, None),
+            'all': ({'kb_id': kb}, {doc: version, other: appendix}),
+            'subset': ({'kb_id': kb, 'document_ids': [doc]}, {doc: version}),
+            'empty': ({'kb_id': kb, 'document_ids': []}, {}),
+        }[selection]
+        expected_searches = [dict.fromkeys(versions.values(), 1)] if versions else []
+        first = await bob.post(CHAT + 'message', json={
+            'question': '核对资料', 'use_retrieval': scope is not None, **(scope or {}),
+        })
+        assert first.status_code == 200, first.text
+        sid = first.json()['session_id']
+        path = CHAT + 'history/' + sid
+        default = (await bob.get(path)).json()
+        assert set(default) == {'session_id', 'history'}
+        assert (await bob.get(path + '?include_scope=false')).json() == default
+        restored = await bob.get(path + '?include_scope=true')
+        assert restored.status_code == 200, restored.text
+        assert restored.json() == {
+            **default, 'scope': scope, 'scope_versions': versions,
+            'scope_member_id': member if scope is not None else None,
+        }
+        assert pipeline == expected_searches
+
+        saved = restored.json()['scope']
+        follow_up = await bob.post(CHAT + 'stream', json={
+            'session_id': sid, 'question': '继续核对', 'use_retrieval': saved is not None, **(saved or {}),
+        })
+        assert follow_up.status_code == 200, follow_up.text
+        assert events(follow_up)[-1]['type'] == 'done'
+        assert pipeline == expected_searches * 2
+        assert len((await bob.get(path)).json()['history']) == 4
+
+
+@pytest.mark.parametrize('initially_empty', [True, False])
+async def test_history_scope_does_not_expand_all_documents_on_follow_up(db, pipeline, initially_empty):
+    async with accounts() as (owner, _):
+        kb = await create(owner)
+        original = {}
+        if not initially_empty:
+            doc, version = await document(db, kb)
+            original[doc] = version
+        first = await owner.post(CHAT + 'message', json={'question': '资料', 'kb_id': kb})
+        sid = first.json()['session_id']
+        await document(db, kb, '新增.pdf')
+        history = await owner.get(CHAT + 'history/' + sid + '?include_scope=true')
+        assert history.status_code == 200, history.text
+        assert history.json()['scope'] == {'kb_id': kb}
+        assert history.json()['scope_versions'] == original
+        assert history.json()['scope_member_id'] is None
+        reply = await owner.post(CHAT + 'message', json={
+            'session_id': sid, 'question': '继续', **history.json()['scope'],
+        })
+        assert reply.status_code == 409 and reply.json()['detail'] == 'new_conversation_required'
+        assert pipeline == ([] if initially_empty else [{version: 1}])
+
+
+async def test_history_scope_rechecks_versions_after_loading_messages(db, pipeline, monkeypatch):
+    async with accounts() as (owner, _):
+        kb = await create(owner)
+        _, version = await document(db, kb)
+        first = await owner.post(CHAT + 'message', json={'question': '资料', 'kb_id': kb})
+        sid = first.json()['session_id']
+        service = chat.get_chat_service()
+        load = service.get_session_history
+
+        async def retire_after_read(*args, **kwargs):
+            messages = await load(*args, **kwargs)
+            async with db.session_scope() as sql:
+                await sql.execute(update(DocumentVersion).where(DocumentVersion.id == version).values(active=False))
+            return messages
+
+        monkeypatch.setattr(service, 'get_session_history', retire_after_read)
+        denied = await owner.get(CHAT + 'history/' + sid + '?include_scope=true')
+        assert denied.status_code == 404 and denied.json() == {'detail': 'conversation_unavailable'}
+
+
+async def test_history_scope_is_account_only(db, pipeline):
+    async with client(application(None)) as local:
+        response = await local.get(CHAT + 'history/local-session?include_scope=true')
+        assert response.status_code == 200, response.text
+        assert response.json() == {'session_id': 'local-session', 'history': []}
+
+
 async def test_document_selection_and_saved_scope(db, pipeline):
     async with accounts() as (alice, bob):
         first, second = await create(alice), await create(alice, '另一个库')
@@ -85,9 +176,14 @@ async def test_document_selection_and_saved_scope(db, pipeline):
         assert r.json()['metadata']['source'] == 'general' and not r.json()['citations']
         assert len(pipeline) == 2
         assert (await alice.get(CHAT + 'history/' + sid)).status_code == 404
+        path = CHAT + 'history/' + sid + '?include_scope=true'
+        denied = await alice.get(path)
+        assert denied.status_code == 404 and denied.json() == {'detail': 'conversation_unavailable'}
         async with db.session_scope() as sql:
             await sql.execute(update(DocumentVersion).where(DocumentVersion.id == version).values(active=False))
         assert (await bob.get(CHAT + 'history/' + sid)).status_code == 404
+        expired = await bob.get(path)
+        assert expired.status_code == 404 and expired.json() == {'detail': 'conversation_unavailable'}
 
 
 async def test_incomplete_scope_inputs_do_not_expand_to_whole_library(db, pipeline):
@@ -125,6 +221,8 @@ async def test_revocation_remains_effective_after_restart_and_rejoining(db, pipe
             if rejoin:
                 await grant(alice, kb, bob)
             assert (await bob.get(history)).status_code == 404
+            denied = await bob.get(history + '?include_scope=true')
+            assert denied.status_code == 404 and denied.json() == {'detail': 'conversation_unavailable'}
             for path in ('message', 'stream'):
                 r = await bob.post(CHAT + path, json=payload)
                 assert r.status_code == 404 and '已核对' not in r.text

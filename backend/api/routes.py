@@ -106,15 +106,28 @@ async def send_message(request: QueryRequest, http: Request):
     raise HTTPException(502, detail=error, headers=failure_headers)
 
 
+def _history_scope(library: libraries.LibraryScope | None) -> dict:
+    if library is None:
+        return {'scope': None, 'scope_versions': None, 'scope_member_id': None}
+    versions = library.snapshot()['versions']
+    scope = {'kb_id': library.kb_id}
+    if not library.all_documents:
+        scope['document_ids'] = list(versions)
+    return {'scope': scope, 'scope_versions': versions, 'scope_member_id': library.member_id}
+
+
 @router.get("/chat/history/{session_id}", summary="获取会话历史")
-async def get_history(session_id: str, http: Request):
+async def get_history(session_id: str, http: Request, include_scope: bool = False):
     access = await chat_options(http, session_id)
     try:
         chat_service = get_chat_service()
         history = await chat_service.get_session_history(session_id, **access)
+        result = {"session_id": session_id, "history": history}
         if access:
-            await chat_options(http, session_id, recheck=True)
-        return {"session_id": session_id, "history": history}
+            checked = await chat_options(http, session_id, recheck=True)
+            if include_scope:
+                result.update(_history_scope(checked['library_scope']))
+        return result
     except HTTPException:
         raise
     except (OwnershipError, libraries.Unavailable):

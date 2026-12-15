@@ -123,6 +123,8 @@ async def chat_options(
             raise HTTPException(404, 'conversation_unavailable')
         delivery.sending = True
     if retrieval is None and not clear:
+        if recheck:
+            return {'owner_id': actor.id, 'library_scope': library}
         return {'owner_id': actor.id}
     token = request.state.login_token
     pending = request.state.deliveries
