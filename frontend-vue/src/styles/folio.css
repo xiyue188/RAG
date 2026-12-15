@@ -21,7 +21,10 @@ nav svg { color:var(--rail-ink) }
 nav button[aria-current] { background:var(--page); color:var(--blue); font-weight:600 }
 nav h3 { color:var(--muted); font-size:12px; margin:23px 14px 9px; display:flex; align-items:center; gap:12px }
 nav h3:after { content:''; flex:1; height:1px; background:var(--rule) }
-nav button:has(span) { font-size:13px; gap:10px; height:35px; color:var(--text) }
+nav .session { font-size:14px; height:37px; color:var(--text); font-weight:400 }
+nav .session[aria-current] { font-weight:500; background:var(--soft); box-shadow:inset 2px 0 var(--blue) }
+nav .session[aria-busy=true] { color:var(--muted) }
+.history-error { color:var(--amber); display:flex; gap:10px; align-items:center; justify-content:center }
 nav span,.account { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
 footer { padding:17px 19px; gap:11px }
 .user { flex:1; min-width:0; color:var(--ink); gap:11px; padding:0; text-align:left }

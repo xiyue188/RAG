@@ -1,24 +1,29 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
-import { Activity, ArrowUp, ArrowUpRight, ChevronDown, LibraryBig, RotateCcw, Square, Waves, X } from 'lucide-vue-next';
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
+import { Activity, ArrowUp, ArrowUpRight, ChevronDown, LibraryBig, RotateCcw, Square, X } from 'lucide-vue-next';
 import { ANSWER_SOURCE, ANSWER_STATUS } from '../constants';
 import { drawTidePlate } from '../assets/tidePlate';
-import { jacketId, vPrint } from '../assets/libraryArt';
-import { citationNumberFromEvent, renderMarkdown } from '../utils/markdown';
+import AnswerBody from './AnswerBody.vue';
 import type { Libraries } from '../composables/useLibraries';
-import type { LogEntry, Message } from '../types';
-import TideMark from './TideMark.vue';
+import type { Message, SourcePolicy } from '../types';
+import SourceReader from './SourceReader.vue';
+import AnswerAnalysis from './AnswerAnalysis.vue';
 
 type Mode = 'read' | 'pair' | 'dev';
 const props = defineProps<{
   lib: Libraries; illustrated: boolean; look: 'atlas' | 'pine'; messages: Message[];
-  mode: Mode; busy: boolean; enabled: boolean; logs: LogEntry[];
+  mode: Mode; busy: boolean; enabled: boolean; ownerId: string; readOnly: boolean;
 }>();
 const draft = defineModel<string>({required:true});
-const emit = defineEmits<{send: []; retry: []; stop: []; directory: []; mode: [mode: Mode]}>();
+const policy = defineModel<SourcePolicy>('policy',{required:true});
+const emit = defineEmits<{
+  send: []; retry: []; stop: []; directory: []; mode: [mode: Mode]; fresh: []; invalid: []; revoked: [];
+  evidence: [answer: Message, retry?: boolean];
+}>();
 const plate = useTemplateRef<HTMLCanvasElement>('plate');
 const input = useTemplateRef<HTMLTextAreaElement>('input');
 const thread = useTemplateRef<HTMLElement>('thread');
+const panel = useTemplateRef<HTMLElement>('panel');
 const scope = useTemplateRef<HTMLDialogElement>('scope');
 const active = ref('');
 const highlight = ref<number>();
@@ -34,10 +39,29 @@ const suggestions = computed(() => props.lib.current && selected.value
   ? ['这些资料讨论了哪些核心问题？', '哪些结论有直接的原文依据？', '还有哪些问题无法从资料中确认？']
   : ['如何快速读懂一篇研究论文？', '怎样判断一条信息是否可信？', '怎样梳理两种观点的分歧？']);
 watch(plate, canvas => { if (canvas) drawTidePlate(canvas, props.look); }, {flush:'post'});
-watch(() => props.messages.length, () => {
+const observer = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const msg = props.messages.find(item => item.id === entry.target.id);
+    if (msg?.role === 'ai') emit('evidence',msg);
+    observer.unobserve(entry.target);
+  }
+});
+onBeforeUnmount(() => observer.disconnect());
+watch(() => props.messages.at(-1)?.id, () => {
   active.value = '';
   highlight.value = undefined;
-  nextTick(() => { if (thread.value) thread.value.scrollTop = thread.value.scrollHeight; });
+  observer.disconnect();
+  nextTick(() => {
+    const el = thread.value;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    el.querySelectorAll('article.response').forEach(item => observer.observe(item));
+  });
+}, {immediate:true});
+watch([answer, () => props.mode], ([msg,mode]) => {
+  if (mode !== 'read' && msg) emit('evidence',msg);
+  if (panel.value) panel.value.scrollTop = 0;
 });
 watch(() => props.messages.at(-1)?.content, () => {
   const el = thread.value;
@@ -84,11 +108,7 @@ function inspect(msg: Message, number?: number | null) {
   active.value = msg.id;
   highlight.value = number;
   emit('mode','pair');
-  nextTick(() => document.getElementById(`citation-${number}`)?.scrollIntoView({block:'nearest'}));
-}
-function jacket(chunkId: string) {
-  const doc = props.lib.documents.find(d => chunkId.startsWith(d.version_id + '_chunk_'));
-  return doc ? jacketId(doc.document_id) : undefined;
+  nextTick(() => { if (panel.value) panel.value.scrollTop = 0; });
 }
 </script>
 
@@ -98,19 +118,16 @@ function jacket(chunkId: string) {
       <div v-if="empty" class="opening">
         <canvas v-show="illustrated" :key="look" ref="plate" class="frontispiece" width="1080" height="412" aria-hidden="true" />
         <h1>想从资料中了解什么<span>?</span></h1>
-        <div class="imprint"><bdi>{{ imprint }}</bdi></div>
       </div>
       <section v-else ref="thread" class="thread" aria-label="问答内容">
-        <article v-for="msg in messages" :id="msg.id" :key="msg.id">
+        <article v-for="msg in messages" :id="msg.id" :key="msg.id" :class="{response:msg.role === 'ai'}">
           <h2 v-if="msg.role === 'user'">{{ msg.content }}</h2>
           <template v-else>
-            <div class="byline"><TideMark /><strong>DeepBlue</strong><i />
-              <button v-if="msg.citationDetails?.length" @click="inspect(msg,msg.citationDetails[0].number ?? 1)">{{msg.citationDetails.length}} 条引用</button>
-            </div>
-            <div class="answer" v-html="renderMarkdown(msg.content, msg.citationDetails?.map((c,i) => c.number ?? i+1))"
-              @click="inspect(msg,citationNumberFromEvent($event))" />
+            <AnswerBody :message="msg" @inspect="inspect(msg,$event)" />
             <div class="receipt">
-              <span role="status">{{ msg.source ? ANSWER_SOURCE[msg.source] : msg.status && ANSWER_STATUS[msg.status] }}</span>
+              <button v-if="msg.citationDetails?.length && msg.evidence" class="references"
+                @click="inspect(msg,msg.citationDetails[0].number)">{{msg.citationDetails.length}} 条引用</button>
+              <span v-else role="status">{{ msg.source ? ANSWER_SOURCE[msg.source] : msg.status && ANSWER_STATUS[msg.status] }}</span>
               <span v-if="msg.failureHint">{{msg.failureHint}}</span>
               <span v-else-if="msg.content && msg.status !== 'complete' && msg.status !== 'streaming'">仅保留已接收片段</span>
               <button v-if="msg.traceId" title="追踪摘要" aria-label="追踪摘要" :aria-expanded="mode === 'dev' && answer === msg"
@@ -120,14 +137,19 @@ function jacket(chunkId: string) {
           </template>
         </article>
       </section>
-      <div class="composer">
+      <div v-if="readOnly" class="changed-scope" role="status">知识库已有新增资料<button @click="emit('fresh')">用当前全库新建对话</button></div>
+      <div v-else class="composer">
         <textarea ref="input" v-model="draft" aria-label="问题" maxlength="500" rows="2" @keydown="keydown"
           :placeholder="!empty ? '继续提问…' : lib.current ? `向${lib.current.name}知识库提问…` : '输入你的问题…'" />
         <div class="tools">
           <button aria-label="资料范围" :title="imprint" :disabled="!enabled" @click="pickScope">
             <LibraryBig /><bdi>{{lib.current ? `${lib.current.name} · ${selected}` : '选择知识库'}}</bdi><ChevronDown />
           </button>
-          <span><Waves />智能回答</span>
+          <label v-if="lib.current" class="strategy">
+            <select v-model="policy" aria-label="回答策略" title="下一问的回答策略" :disabled="!enabled">
+              <option value="smart">智能回答</option><option value="strict">严格回答</option>
+            </select><ChevronDown />
+          </label>
           <button v-if="busy" class="send" title="停止接收" aria-label="停止接收" @click="emit('stop')"><Square /></button>
           <button v-else class="send" title="发送问题" aria-label="发送问题" :disabled="!draft.trim() || !enabled" @click="send"><ArrowUp /></button>
         </div>
@@ -136,28 +158,20 @@ function jacket(chunkId: string) {
         <button v-for="(text,i) in suggestions" :key="text" @click="draft = text; focus()"><i>{{['I','II','III'][i]}}</i>{{text}}<ArrowUpRight /></button>
       </div>
     </section>
-    <aside v-if="mode !== 'read'" aria-label="核对面板">
-      <header><h2>{{mode === 'dev' ? '追踪摘要' : '引用来源'}}</h2>
+    <aside v-if="mode !== 'read'" ref="panel" aria-label="核对面板">
+      <header><h2>{{mode === 'dev' ? '回答分析' : '引用原文'}}</h2>
         <button aria-label="返回阅读" title="返回阅读" @click="emit('mode','read')"><X /></button>
       </header>
       <template v-if="answer">
-        <p>{{messages.find(m => m.id+'-ai' === answer?.id)?.content}}</p>
-        <dl v-if="mode === 'dev'">
-          <dt>回答状态</dt><dd>{{answer.status && ANSWER_STATUS[answer.status]}}</dd>
-          <dt>资料范围</dt><dd>{{imprint}}</dd>
-          <dt>来源</dt><dd>{{answer.source ? ANSWER_SOURCE[answer.source] : '未确认'}}</dd>
-          <dt>追踪 ID</dt><dd>{{answer.traceId || '未确认'}}</dd>
-          <dt>引用数</dt><dd>{{answer.source ? answer.citationDetails?.length ?? 0 : '未确认'}}</dd>
-        </dl>
-        <div v-for="(c,i) in answer.citationDetails" :id="`citation-${c.number ?? i+1}`" :key="c.chunkId" class="source" :class="{marked:highlight === (c.number ?? i+1)}">
-          <canvas v-if="illustrated && jacket(c.chunkId) !== undefined" v-print="jacket(c.chunkId)!" width="900" height="380" aria-hidden="true" />
-          <b>[{{c.number ?? i+1}}] {{c.file}}</b><blockquote>{{c.content}}</blockquote>
-          <small v-if="mode === 'dev'">{{c.chunkId}}</small>
-        </div>
-        <p v-if="mode === 'pair' && !answer.citationDetails?.length">{{answer.source ? '这次回答没有引用片段。' : '尚未确认引用。'}}</p>
-        <template v-if="mode === 'dev' && logs.length"><h3>本次对话日志</h3>
-          <p v-for="log in logs" :key="log.id">{{log.stage}} · {{log.message}}</p>
-        </template>
+        <AnswerAnalysis v-if="mode === 'dev'" :key="answer.id" :answer="answer" :imprint="imprint" />
+        <SourceReader v-else-if="answer.evidence && answer.citationDetails?.length" :key="answer.id"
+          :owner-id="ownerId" :lib="lib" :citations="answer.citationDetails" :illustrated="illustrated" :selected="highlight"
+          @select="highlight = $event" @invalid="emit('invalid')" @revoked="emit('revoked')" />
+        <p v-else-if="answer.replayStatus === 'loading'" role="status">正在读取引用…</p>
+        <p v-else-if="answer.replayStatus === 'corrupt'">证据记录损坏</p>
+        <p v-else-if="answer.replayStatus === 'not_recorded'">未保存证据</p>
+        <p v-else-if="answer.replayStatus !== 'error'">{{answer.source ? '本次回答没有引用' : '引用尚未确认'}}</p>
+        <button v-if="answer.replayStatus === 'error'" @click="emit('evidence',answer,true)"><RotateCcw />重新读取证据</button>
       </template>
       <p v-else>还没有提问</p>
     </aside>

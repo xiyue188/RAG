@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { AlignLeft, ChevronRight, CodeXml, Columns2, LibraryBig, LogOut, MessagesSquare, Palette, PanelLeftClose,
-  PanelLeftOpen, Plus, Search, MessageSquare, X } from 'lucide-vue-next';
+  PanelLeftOpen, Plus, Search, X } from 'lucide-vue-next';
 import TideMark from './components/TideMark.vue';
 import AccountProfile from './components/AccountProfile.vue';
 import LibraryDirectory from './components/LibraryDirectory.vue';
 import ReadingDesk from './components/ReadingDesk.vue';
 import { useChat } from './composables/useChat';
+import { useChatHistory } from './composables/useChatHistory';
 import { useLibraries } from './composables/useLibraries';
-import type { LogEntry } from './types';
+import type { LogEntry, SourcePolicy } from './types';
 
 const props = defineProps<{
   ownerId: string; username: string; visible: boolean; look: 'atlas' | 'pine'; illustrated: boolean;
@@ -23,15 +24,19 @@ const modes = [
 const mode = ref<typeof modes[number]['id']>('read');
 const logs = ref<LogEntry[]>([]);
 const draft = ref('');
+const policy = ref<SourcePolicy>('smart');
 let generation = 0;
 const invalid = () => emit('invalid');
 const lib = useLibraries(props.ownerId, invalid, reset);
 const chat = useChat(logs, undefined, {
   ownerId: props.ownerId, getScope: () => lib.scope, onInvalid: invalid,
+  getPolicy: () => policy.value,
   recheckScope: () => verifyScope(),
   onRevoked: () => lib.revoke(), onUnavailable: () => { generation++; emit('unavailable'); },
 });
-const { messages, lastAnswer, isThinking } = chat;
+const { messages, lastAnswer, isThinking, currentSessionId } = chat;
+const history = useChatHistory(props.ownerId,chat,lib,invalid,reset);
+const { sessions, next, listing, listError, opening, error:historyError, readOnly } = history;
 const questions = computed(() => messages.value.filter(m => m.role === 'user'));
 const search = useTemplateRef<HTMLDialogElement>('search');
 const term = ref('');
@@ -46,10 +51,12 @@ type ScopeCheck = 'navigation' | 'protected';
 const scopeCheck = ref<ScopeCheck>();
 const rechecking = computed(() => !!scopeCheck.value);
 const maskScope = computed(() => scopeCheck.value === 'protected');
-const canAsk = computed(() => props.visible && !lib.blocked && !lib.busy && !rechecking.value);
+const canAsk = computed(() => props.visible && !lib.blocked && !lib.busy && !rechecking.value && !opening.value && !readOnly.value);
 
 function reset() {
   generation++;
+  history.clearEvidence();
+  policy.value = 'smart';
   chat.clearChat();
   draft.value = term.value = '';
   search.value?.close();
@@ -105,8 +112,12 @@ async function checkScope() {
 }
 
 async function navigate(toDirectory: boolean, fresh = false) {
+  history.cancelOpen();
   if (mobile.value) expanded.value = false;
-  if (fresh) reset();
+  if (fresh) {
+    if (readOnly.value) lib.choose();
+    reset();
+  }
   if (toDirectory || lib.blocked) {
     directory.value = true;
     if (!lib.busy) await lib.refresh();
@@ -116,6 +127,16 @@ async function navigate(toDirectory: boolean, fresh = false) {
     directory.value = false;
     nextTick(() => desk.value?.focus());
   }
+}
+
+async function openSession(id: string) {
+  if (rechecking.value || !props.visible || lib.busy) return;
+  search.value?.close();
+  if (mobile.value) expanded.value = false;
+  if (currentSessionId.value === id) return navigate(false);
+  if (!await history.open(id)) return;
+  directory.value = false;
+  mode.value = window.matchMedia('(max-width:980px)').matches || !lib.current ? 'read' : 'pair';
 }
 
 async function jump(id: string) {
@@ -154,23 +175,37 @@ async function send(retry = false) {
   }
 }
 
-watch(() => lib.blocked, blocked => { if (blocked) directory.value = true; });
+watch(() => lib.blocked, blocked => {
+  if (!blocked) return;
+  directory.value = true;
+  history.hide();
+  if (props.visible) void history.refresh();
+});
 watch(() => props.visible, visible => {
   if (!visible) {
+    history.hide();
     profile.value = false;
     search.value?.close();
     rail.value?.closest('#workspace')?.querySelectorAll('dialog[open]').forEach(d => (d as HTMLDialogElement).close());
-  } else if (lib.current || directory.value) void verifyScope();
+  } else {
+    void history.refresh();
+    if (lib.current || directory.value) void verifyScope();
+  }
 }, {flush:'sync'});
 let poll: number;
 onMounted(() => {
+  if (props.visible) void history.refresh();
   media.addEventListener('change', resize);
   poll = window.setInterval(() => {
-    if (props.visible && !document.hidden && lib.current && !lib.blocked && !lib.busy) void lib.refresh();
+    if (!props.visible || document.hidden || opening.value) return;
+    if (lib.current && !lib.blocked && !lib.busy) void lib.refresh(true);
+    if (!listing.value) void history.refresh();
   }, 30000);
 });
 onBeforeUnmount(() => {
   disposed.value = true;
+  history.hide();
+  history.clearEvidence();
   generation++;
   window.clearInterval(poll);
   media.removeEventListener('change', resize);
@@ -194,13 +229,13 @@ onBeforeUnmount(() => {
       <nav>
         <button :aria-current="directory ? 'page' : undefined" @click="navigate(true)"><LibraryBig />知识库管理</button>
         <button :aria-current="!directory ? 'page' : undefined" @click="navigate(false)"><MessagesSquare />智能问答</button>
-        <template v-if="!maskScope && questions.length">
-          <h3>本次对话</h3>
-          <button v-for="q in questions" :key="q.id" @click="jump(q.id)"><MessageSquare /><span>{{ q.content }}</span></button>
-        </template>
-        <template v-if="!maskScope && lib.current">
-          <h3>当前知识库</h3>
-          <button @click="navigate(true)"><LibraryBig /><span>{{ lib.current.name }}</span></button>
+        <template v-if="!maskScope && (sessions.length || next || listError)">
+          <h3>最近对话</h3>
+          <button v-for="row in sessions" :key="row.session_id" class="session" :title="row.title ?? '未命名对话'"
+            :aria-current="!directory && currentSessionId === row.session_id ? 'true' : undefined"
+            :disabled="isThinking || lib.busy" :aria-busy="opening === row.session_id" @click="openSession(row.session_id)"><span>{{row.title || '未命名对话'}}</span></button>
+          <button v-if="listError" @click="history.refresh()">重试加载会话</button>
+          <button v-else-if="next" :disabled="listing" @click="history.refresh(true)">更多对话</button>
         </template>
       </nav>
       <footer>
@@ -221,13 +256,17 @@ onBeforeUnmount(() => {
         </div>
         <button id="palette" title="工作区外观" aria-label="工作区外观" @click="emit('palette')"><Palette /></button>
       </header>
-      <div class="surface" :class="{masked: maskScope}" :inert="rechecking" :aria-busy="rechecking">
+      <div v-if="historyError" class="history-error" role="alert">{{historyError}}<button aria-label="关闭" @click="historyError = ''"><X /></button></div>
+      <div class="surface" :class="{masked: maskScope || opening}" :inert="rechecking || !!opening" :aria-busy="rechecking || !!opening">
         <LibraryDirectory v-if="directory" :lib="lib" :illustrated="illustrated" @ask="navigate(false)" />
         <ReadingDesk v-else ref="desk" v-model="draft" :lib="lib" :look="look" :illustrated="illustrated"
-          :messages="messages" :mode="mode" :busy="isThinking" :enabled="canAsk" :logs="logs"
+          v-model:policy="policy" :owner-id="ownerId" :read-only="readOnly"
+          :messages="messages" :mode="mode" :busy="isThinking" :enabled="canAsk"
+          @evidence="history.evidence" @invalid="invalid" @revoked="lib.revoke()" @fresh="navigate(false,true)"
           @send="send()" @stop="stop" @retry="send(true)" @directory="navigate(true)" @mode="mode = $event" />
       </div>
       <p v-if="maskScope" role="status">正在核对资料范围…</p>
+      <p v-else-if="opening" role="status">正在打开会话…</p>
     </main>
     <AccountProfile v-if="profile && visible" :username="username" :account-id="ownerId" @close="profile=false" />
     <dialog ref="search" aria-label="搜索当前问答和资料">
