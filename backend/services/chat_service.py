@@ -478,11 +478,13 @@ class ChatService:
         attempt = _Attempt(owner_id)
         registered = False
         settled = False
+        settlement_requested = False
 
         async def failure(event):
-            nonlocal settled
+            nonlocal settled, settlement_requested
             data = event['data']
-            if not settled:
+            if not settlement_requested:
+                settlement_requested = True
                 settled = await attempt.interrupt(stage, data['code'], _t0, _first_token_time)
             if registered or settled:
                 data['trace_id'] = attempt.trace_id
@@ -755,6 +757,7 @@ class ChatService:
                 **scope,
             )
             settled = True
+            settlement_requested = True
             await check_access()
             conversation.add_user_message(question)
             conversation.add_assistant_message(full_answer)
@@ -781,7 +784,8 @@ class ChatService:
             if worker_check is not None:
                 worker_check.closed.set()
             try:
-                if not settled and attempt.run_id is not None:
+                if not settlement_requested and attempt.run_id is not None:
+                    settlement_requested = True
                     await attempt.interrupt(stage, 'interrupted', _t0, _first_token_time)
             finally:
                 if acquired:
