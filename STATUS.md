@@ -2,13 +2,13 @@
 
 ## 当前位置 · 2026-12-15
 
-[第二版路线](docs/ROADMAP.md)生效。M3A-06、07 已在隔离环境验收。开发分支 `codex/m2.5-trust-baseline` 已纳入主线 PR #1，07 功能修复已推送至 `9a0e8a4`。未迁移在用库，未部署公网。
+[第二版路线](docs/ROADMAP.md)生效。M3A-06 至 08 已在隔离环境验收。原 43 笔提交已快进至 GitHub `main` 的 `ee5cb82`。未迁移在用库，未部署公网。
 
-正式账号页已保留 V5 灯塔新建对话，接通知识库目录、成员、文档选择、引用对照和分析。后端 810 项与前端 Node 254 项通过。两账号、进程重启、权限变更和断流恢复已在浏览器复验。参见[联合审查](docs/reviews/2026-12-14-M3A-07-ui.md)、[服务端复核](docs/reviews/2026-12-14-M3A-07.md)、[登录验收](docs/reviews/2026-12-13-M3A-06-ui.md)。[本机启动](README.md)使用合成资料及固定模型，不能验证回答质量。
+正式账号页保留 V5 灯塔，接通建库、成员、上传、替换、重试、预览、选择、引用对照与分析。后端 839 项、前端 Node 271 项、类型与构建通过。参见[三账号实测与复审](docs/reviews/2026-12-15-M3A-08.md)、[上轮联合审查](docs/reviews/2026-12-14-M3A-07-ui.md)、[本机启动](README.md)。固定模型不能验证回答质量。
 
 ## 下一步：唯一当前队列
 
-**M3A-08.2 至 08.5 已授权实施**。[文档 V1](docs/prototypes/DeepBlue-Brain-documents-v1.html) 与[详规](docs/plans/M3A-08-documents.md)范围内接入账号上传、替换、预览、处理与重试。已验收的 43 笔提交已快进至 GitHub `main` 的 `ee5cb82`。真实资料归属迁移需另行批准。
+**M3B-09 待方案确认与实施授权**。[可信问答运行详规](docs/plans/M3B-09-run-lifecycle.md) 从已有成功路径扩展到失败、取消和未知的可回查记录。独立的[成员核验 V1](docs/prototypes/DeepBlue-Brain-member-confirmation-v1.html)待看稿，[三案与验证](docs/plans/M3A-07-member-confirmation.md)记录正式接口尚未切换。真实资料归属迁移需另行批准。
 
 所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 
