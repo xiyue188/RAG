@@ -1,6 +1,6 @@
 # STATUS
 
-## 当前位置 · 2026-12-14
+## 当前位置 · 2026-12-15
 
 [第二版路线](docs/ROADMAP.md)生效。M3A-06、07 已在隔离环境验收。开发分支 `codex/m2.5-trust-baseline` 已纳入主线 PR #1，07 功能修复已推送至 `9a0e8a4`。未迁移在用库，未部署公网。
 
@@ -8,7 +8,7 @@
 
 ## 下一步：唯一当前队列
 
-**M3A-08.1 待看稿**。[文档 V1](docs/prototypes/DeepBlue-Brain-documents-v1.html) 与[详规和复验](docs/plans/M3A-08-documents.md)已交付。按[界面确认关卡](docs/plans/PROTOCOL.md#界面确认关卡)确认上传、同名替换、原文节选、处理记录、失败重试与窄屏状态后，进入 08.2 账号任务反例。账号库可建库、授权及使用已发布资料，尚未开放上传。真实资料归属迁移需另行批准。
+**M3A-08.2 至 08.5 已授权实施**。[文档 V1](docs/prototypes/DeepBlue-Brain-documents-v1.html) 与[详规](docs/plans/M3A-08-documents.md)范围内接入账号上传、替换、预览、处理与重试。已验收的 43 笔提交已快进至 GitHub `main` 的 `ee5cb82`。真实资料归属迁移需另行批准。
 
 所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 
