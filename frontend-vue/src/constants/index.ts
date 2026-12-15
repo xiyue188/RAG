@@ -4,6 +4,7 @@ export const ANSWER_SOURCE: Record<AnswerSource, string> = {
   documents: '已提供文档上下文，结论待核对',
   general: '通用知识，未找到可用文档依据',
   disabled: '通用知识，未启用检索',
+  insufficient: '资料证据不足，严格模式未作答',
 };
 
 export const ANSWER_STATUS: Record<AnswerStatus, string> = {

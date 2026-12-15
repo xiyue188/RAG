@@ -21,7 +21,7 @@ export interface KnowledgeFile {
   uploadTime?: string;
 }
 
-export type AnswerSource = 'documents' | 'general' | 'disabled';
+export type AnswerSource = 'documents' | 'general' | 'disabled' | 'insufficient';
 export type AnswerStatus = 'streaming' | 'complete' | 'failed' | 'unconfirmed' | 'stopped';
 
 // 聊天消息

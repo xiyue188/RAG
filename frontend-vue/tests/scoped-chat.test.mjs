@@ -262,6 +262,37 @@ const history = (trace = 't1', content = '甲[1]乙[2]') => Response.json({ sess
 const accepted = { type: 'connected', data: { session_id: 's1', trace_id: 't1' } };
 const run = () => Response.json({ trace_id: 't1', status: 'ok', stage: 'complete', session_id: 's1' });
 
+test('a strict insufficient receipt is a completed account answer', async t => {
+  const c = setup(t, stream(accepted, chunk('本轮资料没有找到足够依据。'), done('insufficient')));
+  await c.sendMessage('Q');
+  assert.equal(c.answer().status, 'complete');
+  assert.equal(c.answer().source, 'insufficient');
+  assert.equal(c.answer().traceId, 't1');
+  assert.equal(c.answer().content, '本轮资料没有找到足够依据。');
+  assert.equal(c.canRecover.value, false);
+});
+
+test('an unknown done source preserves the accepted run for read-only recovery', async t => {
+  const calls = setup(t, stream(accepted, chunk('Saved answer'), done('unexpected')),
+    run(), history('t1', 'Saved answer complete'));
+  await calls.sendMessage('Q');
+  assert.equal(calls.answer().status, 'unconfirmed');
+  assert.equal(calls.answer().content, 'Saved answer');
+  assert.equal(calls.answer().traceId, undefined);
+  assert.match(calls.answer().failureHint, /来源无效/);
+  assert.equal(calls.canRecover.value, true);
+  await calls.retryLast();
+  assert.equal(calls.calls.length, 1);
+  assert.equal(await calls.recoverLast(), true);
+  assert.equal(calls.answer().status, 'complete');
+  assert.equal(calls.answer().content, 'Saved answer complete');
+  assert.equal(calls.answer().traceId, 't1');
+  assert.equal(calls.answer().source, undefined);
+  assert.deepEqual(calls.calls.map(request => request.url), [
+    '/api/v1/chat/stream', '/api/v1/runs/t1', '/api/v1/chat/history/s1',
+  ]);
+});
+
 test('a scoped run without done recovers only text after a fresh status and history check', async t => {
   const check = t.mock.fn(async () => true);
   const c = setupWithRecheck(t, check, stream(accepted, hits, chunk('甲'), citations),

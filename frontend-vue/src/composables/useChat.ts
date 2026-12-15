@@ -219,6 +219,7 @@ export function useChat(
     let citations: CitationDetail[] = [];
     let failed = false;
     let failureCode: string | undefined;
+    let invalidDoneSource = false;
     let connectedId: string | undefined;
     let acceptedTrace: string | undefined;
     const traceConflict = (id: string) => acceptedTrace ? id !== acceptedTrace :
@@ -261,12 +262,12 @@ export function useChat(
         return;
       }
       if (type === 'done') {
-        recovery.value = undefined;
         const { success, trace_id, source } = data;
         if (workspace && (!connectedId || traceConflict(trace_id))) return;
         if (success === true && typeof trace_id === 'string' && trace_id.trim() &&
-            (source === 'documents' || source === 'general' || source === 'disabled')) {
+            (source === 'documents' || source === 'general' || source === 'disabled' || source === 'insufficient')) {
           receipt = { source, traceId: trace_id, citations };
+          recovery.value = undefined;
         }
         return;
       }
@@ -306,17 +307,23 @@ export function useChat(
     } catch (error) {
       if (!isCurrent(controller)) return;
       if (workspace && error instanceof ChatRequestError) {
-        if (error.code === 'session_mismatch' || (acceptedTrace && error.code === 'invalid_stream')) rejectSession();
+        invalidDoneSource = error.invalidDoneSource && !!acceptedTrace &&
+          recovery.value?.acceptedTrace === acceptedTrace;
+        if (error.code === 'session_mismatch' || (acceptedTrace && error.code === 'invalid_stream' && !invalidDoneSource)) rejectSession();
         failed = error.code !== 'invalid_stream';
         failureCode = error.code;
-        recovery.value = undefined;
+        if (invalidDoneSource) {
+          answer.failureHint = '完成回执来源无效，已保留追踪号，可核对会话历史';
+        } else {
+          recovery.value = undefined;
+        }
       }
       // 断流或协议错误不能推断是否已提交。
       receipt = undefined;
     }
     if (!isCurrent(controller)) return;
     if (failed || !receipt || !answer.content.trim()) {
-      const uncertain = workspace && (failureCode === 'chat_unconfirmed' || failureCode === 'persistence');
+      const uncertain = workspace && (failureCode === 'chat_unconfirmed' || failureCode === 'persistence' || invalidDoneSource);
       finish(answer, failed && !uncertain ? 'failed' : 'unconfirmed');
       handleAccess(failureCode);
       return;

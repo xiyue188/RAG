@@ -15,10 +15,12 @@ function workspaceHeaders(ownerId: string) {
 
 export class ChatRequestError extends Error {
   readonly code: string;
+  readonly invalidDoneSource: boolean;
 
-  constructor(code: string) {
+  constructor(code: string, invalidDoneSource = false) {
     super('问答请求未能完成');
     this.code = code;
+    this.invalidDoneSource = invalidDoneSource;
   }
 }
 
@@ -52,6 +54,10 @@ async function checkChatResponse(response: Response, operation: 'history' | 'run
 
 function validRunTrace(id: unknown): id is string {
   return typeof id === 'string' && id !== '.' && id !== '..' && /^[A-Za-z0-9_.-]{1,36}$/.test(id);
+}
+
+function validAnswerSource(source: unknown): source is AnswerSource {
+  return source === 'documents' || source === 'general' || source === 'disabled' || source === 'insufficient';
 }
 
 // 省略 document_ids 表示全库，不能把拼错的字段或非法数组过滤成省略。
@@ -321,22 +327,25 @@ class ApiService {
       }
       if (type === 'done') {
         const { success, trace_id, source } = data;
-        if (success !== true || typeof trace_id !== 'string' || !trace_id.trim() ||
-            (source !== 'documents' && source !== 'general' && source !== 'disabled')) {
+        if (success !== true || !validRunTrace(trace_id)) {
           if (account) throw new ChatRequestError('invalid_stream');
           throw new Error('回答完成回执无效');
         }
         if (account) {
-          if (scoped && (source === 'disabled' || (emptySelection && source === 'documents'))) {
-            throw new ChatRequestError('unexpected_library_scope');
-          }
           if (data.session_id !== undefined && data.session_id !== connectedId) {
             throw new ChatRequestError(scoped ? 'session_mismatch' : 'invalid_stream');
           }
-          if (!connectedId || (!scoped && source !== 'disabled') || trace_id.trim() !== trace_id) {
+          if (!connectedId || trace_id.trim() !== trace_id) {
             throw new ChatRequestError('invalid_stream');
           }
+          if (!validAnswerSource(source)) throw new ChatRequestError('invalid_stream', true);
+          if (scoped && (source === 'disabled' || (emptySelection && source === 'documents'))) {
+            throw new ChatRequestError('unexpected_library_scope');
+          }
+          if (!scoped && source !== 'disabled') throw new ChatRequestError('invalid_stream');
           onPendingTrace?.(trace_id, source);
+        } else if (!validAnswerSource(source)) {
+          throw new Error('回答完成回执无效');
         }
         receipt = { type, data: { success, trace_id, source } };
         continue;
