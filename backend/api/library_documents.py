@@ -98,11 +98,14 @@ async def get_task(request: Request, kb_id: str, task_id: str):
 
 
 @router.get('/documents/{document_id}/versions/{version_id}/preview')
-async def preview(request: Request, kb_id: str, document_id: str, version_id: str):
+async def preview(request: Request, kb_id: str, document_id: str, version_id: str,
+                  char_start: int | None = None, char_end: int | None = None):
     async with _access(request, kb_id, write=False, sending=False) as (sql, _, grant):
         source = await library_preview.current(sql, grant, document_id, version_id)
     try:
-        result = await asyncio.to_thread(library_preview.read, source)
+        result = await asyncio.to_thread(library_preview.read, source, char_start=char_start, char_end=char_end)
+    except library_preview.InvalidRange:
+        raise HTTPException(422, 'invalid_preview_range') from None
     except Exception as exc:
         logger.warning('Preview unavailable: %s', type(exc).__name__)
         raise HTTPException(503, 'preview_unavailable') from None

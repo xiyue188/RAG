@@ -11,6 +11,12 @@ from backend.db.models import Document, DocumentVersion
 from backend.services import libraries
 from rag.ingestion import extract_document, pdf_pages
 
+_MAX_PREVIEW_CHARS = 12000
+
+
+class InvalidRange(ValueError):
+    """The requested interval is invalid or outside the extracted text."""
+
 
 @dataclass(frozen=True)
 class Source:
@@ -32,7 +38,11 @@ async def current(sql, grant, document_id, version_id):
     return Source(name, version.document_id, version.id, version.source_sha256)
 
 
-def read(source):
+def read(source, *, char_start: int | None = None, char_end: int | None = None):
+    if char_start is not None or char_end is not None:
+        if (char_start is None or char_end is None or char_start < 0
+                or not 0 < char_end - char_start <= _MAX_PREVIEW_CHARS):
+            raise InvalidRange
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,36}', source.version_id):
         raise ValueError('Invalid original identifier')
     path = config.ORIGINALS_DIR / source.version_id
@@ -41,6 +51,14 @@ def read(source):
     if len(data) > 10 * 1024 * 1024 or sha256(data).hexdigest() != source.digest:
         raise ValueError('Original checksum mismatch')
     suffix = Path(source.filename).suffix.lower()
+    if char_start is not None and char_end is not None:
+        # Chunk coordinates refer to the extracted text before preview formatting.
+        text = extract_document(data, suffix)
+        if char_end > len(text):
+            raise InvalidRange
+        section = {'location': f'字符 [{char_start}, {char_end})', 'text': text[char_start:char_end]}
+        return dict(filename=source.filename, document_id=source.document_id, version_id=source.version_id,
+                    sections=[section], char_start=char_start, char_end=char_end, truncated=False)
     if suffix == '.pdf':
         blocks = pdf_pages(data)
         unit = '页'
@@ -48,7 +66,7 @@ def read(source):
         text = extract_document(data, suffix)
         blocks = (m.group().strip() for m in re.finditer(r'[^\n]+(?:\n(?!\n)[^\n]+)*', text))
         unit = '段'
-    remaining, sections, truncated = 12000, [], False
+    remaining, sections, truncated = _MAX_PREVIEW_CHARS, [], False
     for number, block in enumerate(blocks, 1):
         if not block:
             continue
