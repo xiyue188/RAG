@@ -116,6 +116,29 @@ test('refresh compares versions by ID and preserves a newer choice during the re
   assert.deepEqual(events, ['reset']);
 });
 
+test('only a change to the selected versions resets a scoped conversation', async t => {
+  const { lib, events, queue } = await opened(t);
+  lib.choose(['d1']);
+  events.length = 0;
+  queue.push(list(a), docs(first, second, other), list(a), docs(first, { ...second, version_id:'new' }),
+    list(a), docs(second), list(a), docs(first, second));
+  for (let i = 0; i < 2; i++) {
+    assert.ok(await lib.refresh());
+    assert.deepEqual(lib.selected, ['d1']);
+    assert.deepEqual(events, []);
+  }
+  assert.ok(await lib.refresh());
+  assert.deepEqual(lib.selected, []);
+  assert.deepEqual(events.splice(0), ['reset']);
+  assert.ok(await lib.refresh());
+  assert.deepEqual(events, []);
+  lib.choose();
+  events.length = 0;
+  queue.push(list(a), docs(first, second, other));
+  assert.ok(await lib.refresh());
+  assert.deepEqual(events, ['reset']);
+});
+
 test('role change resets chat but a new grant even with the same role requires explicit reselection', async t => {
   const { lib, events, queue, calls } = await opened(t, b);
   const editor = { ...b, role: 'editor' };

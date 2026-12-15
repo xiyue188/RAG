@@ -4,13 +4,29 @@ export type MemberRole = 'viewer' | 'editor';
 export type Library = { kb_id: string; name: string; role: 'owner' | MemberRole; member_id?: string };
 export type LibraryDocument = { document_id: string; filename: string; version_id: string; chunk_count: number };
 export type LibraryMember = { member_id: string | null; username: string; role: 'owner' | MemberRole };
+export type LibraryPreview = Pick<LibraryDocument, 'document_id' | 'version_id' | 'filename'> & {
+  sections: { location: string; text: string }[]; truncated: boolean;
+};
+export type LibraryTask = {
+  task_id: string; operation_id: string; filename: string; size_bytes: number;
+  status: 'pending' | 'running' | 'done' | 'error'; created_at: string;
+  stage?: 'parsing' | 'chunking' | 'embedding' | 'storing' | null;
+  document_id: string | null; expected_version: string | null; version_id: string | null;
+  retry_of: string | null; error: string | null; chunk_count: number | null;
+};
+export type Upload = { file: File; target?: LibraryDocument };
 
 export class LibraryError extends Error {
   readonly status: number;
+  readonly retryAfterMs?: number;
 
-  constructor(status = 0) {
+  constructor(status = 0, retryAfter?: string | null) {
     super('知识库请求未确认');
     this.status = status;
+    // The request gate sends whole seconds. Keep the delay within the browser timer range.
+    if (status === 429 && retryAfter && /^\d+$/.test(retryAfter)) {
+      this.retryAfterMs = Math.min(Number(retryAfter) * 1000, 2_147_483_647);
+    }
   }
 }
 
@@ -54,6 +70,25 @@ function documentRow(row: unknown): LibraryDocument {
   return { document_id, filename, version_id, chunk_count };
 }
 
+function taskRow(row: unknown): LibraryTask {
+  const { task_id, operation_id, filename, status, stage, size_bytes, document_id, expected_version,
+    version_id, retry_of, error, created_at, chunk_count } = record(row);
+  check(id(task_id) && id(operation_id) && typeof filename === 'string' && filename.trim());
+  check(status === 'pending' || status === 'running' || status === 'done' || status === 'error');
+  check(typeof size_bytes === 'number' && Number.isSafeInteger(size_bytes) && size_bytes >= 0);
+  check(typeof created_at === 'string' && created_at && (error === null || typeof error === 'string'));
+  check((document_id === null || id(document_id)) && (retry_of === null || id(retry_of)));
+  check(expected_version === null || (id(expected_version) && document_id));
+  check(version_id === null || id(version_id));
+  check(chunk_count === null || (typeof chunk_count === 'number' && Number.isSafeInteger(chunk_count) && chunk_count > 0));
+  if (status === 'done') check(document_id && version_id && chunk_count && error === null);
+  else check(version_id === null);
+  const runningStage = status === 'running' && (stage === 'parsing' || stage === 'chunking' ||
+    stage === 'embedding' || stage === 'storing') ? stage : null;
+  return { task_id, operation_id, filename, status, stage:runningStage, size_bytes, document_id, expected_version,
+    version_id, retry_of, error, created_at, chunk_count };
+}
+
 function member(row: unknown): LibraryMember {
   const { member_id, username, role } = record(row);
   check(validUsername(username) && username === username.toLowerCase());
@@ -74,19 +109,23 @@ function rows<T>(body: unknown, key: string, parse: (row: unknown) => T, ...uniq
 }
 
 export function libraryApi(ownerId: string) {
-  async function request(path: string, parent: AbortSignal, method = 'GET', body?: object): Promise<unknown> {
+  async function request(path: string, parent: AbortSignal, method = 'GET', body?: object, kb?: Library): Promise<unknown> {
     check(id(ownerId));
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(15000)]);
+    const member = kb && kb.role !== 'owner' ? kb.member_id : undefined;
+    if (kb && kb.role !== 'owner') check(id(member));
+    const multipart = body instanceof FormData;
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(multipart ? 60000 : 15000)]);
     const response = await fetch(`${API_BASE_URL}/libraries${path}`, {
       method, signal, cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
-      headers: { 'X-Workspace-User': ownerId, ...(body && { 'Content-Type': 'application/json' }) },
-      body: body && JSON.stringify(body),
+      headers: { 'X-Workspace-User': ownerId, ...(member && { 'X-Library-Member': member }),
+        ...(body && !multipart && { 'Content-Type': 'application/json' }) },
+      body: multipart ? body : body && JSON.stringify(body),
     });
     signal.throwIfAborted();
-    if (!response.ok) throw new LibraryError(response.status);
+    if (!response.ok) throw new LibraryError(response.status, response.headers.get('Retry-After'));
     const identity = response.headers.get('X-Workspace-User');
     check(identity === null || identity === ownerId);
-    check(response.status === (method === 'POST' ? 201 : method === 'DELETE' ? 204 : 200));
+    check(response.status === (multipart ? 202 : method === 'POST' ? 201 : method === 'DELETE' ? 204 : 200));
     if (response.status === 204) return undefined;
     const data: unknown = await response.json();
     signal.throwIfAborted();
@@ -107,6 +146,40 @@ export function libraryApi(ownerId: string) {
       // The list and the directory are separate authorization snapshots. Only an owner omits the grant.
       if (data.member_id !== member_id) return null;
       return rows(data, 'documents', documentRow, 'document_id', 'version_id');
+    },
+    async preview(kb: Library, doc: LibraryDocument, signal: AbortSignal): Promise<LibraryPreview> {
+      const path = `/${kb.kb_id}/documents/${doc.document_id}/versions/${doc.version_id}/preview`;
+      const { document_id, version_id, filename, sections, truncated } = record(await request(path, signal, 'GET', undefined, kb));
+      check(document_id === doc.document_id && version_id === doc.version_id && filename === doc.filename);
+      check(typeof truncated === 'boolean' && Array.isArray(sections));
+      return { document_id, version_id, filename, truncated, sections: sections.map(section => {
+        const { location, text } = record(section);
+        check(typeof location === 'string' && location.trim() && typeof text === 'string' && text.trim());
+        return { location, text };
+      }) };
+    },
+    async upload(kb: Library, item: Upload, operation: string, retryOf: string | null, signal: AbortSignal) {
+      const form = new FormData();
+      form.set('file', item.file);
+      form.set('operation_id', operation);
+      if (item.target) {
+        form.set('document_id', item.target.document_id);
+        form.set('expected_version', item.target.version_id);
+      }
+      if (retryOf) form.set('retry_of', retryOf);
+      return taskRow(await request(`/${kb.kb_id}/uploads`, signal, 'POST', form, kb));
+    },
+    async tasks(kb: Library, signal: AbortSignal, operation?: string) {
+      const query = operation ? `?operation_id=${encodeURIComponent(operation)}` : '';
+      const data = await request(`/${kb.kb_id}/tasks${query}`, signal, 'GET', undefined, kb);
+      const tasks = rows(data, 'tasks', taskRow, 'task_id', 'operation_id');
+      if (operation) check(tasks.every(task => task.operation_id === operation));
+      return tasks;
+    },
+    async task(kb: Library, taskId: string, signal: AbortSignal) {
+      const task = taskRow(await request(`/${kb.kb_id}/tasks/${encodeURIComponent(taskId)}`, signal, 'GET', undefined, kb));
+      check(task.task_id === taskId);
+      return task;
     },
     async members(kbId: string, signal: AbortSignal) {
       const data = await request(`/${encodeURIComponent(kbId)}/members`, signal);

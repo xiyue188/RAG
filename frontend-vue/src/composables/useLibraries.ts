@@ -1,4 +1,5 @@
 import { reactive, shallowReactive } from 'vue';
+import { useLibraryDocuments } from './useLibraryDocuments.ts';
 import {
   libraryApi, LibraryError, validLibraryName, validUsername,
   type Library, type LibraryDocument, type LibraryMember, type MemberRole,
@@ -21,8 +22,15 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
   const pending = shallowReactive<Partial<Record<Channel, PendingRequest>>>({});
   let disposed = false;
   let creationNotice = '';
+  let recheckPending = false;
+  const files = useLibraryDocuments(api, {
+    current: (): Library | null => state.blocked ? null : state.current,
+    documents: (): LibraryDocument[] => state.documents,
+    revoke, invalidate, recheck,
+  });
 
   const state = reactive({
+    files,
     libraries: [] as Library[], current: null as Library | null,
     documents: [] as LibraryDocument[], selected: undefined as string[] | undefined,
     members: [] as LibraryMember[], error: '', memberError: '', blocked: false,
@@ -51,22 +59,39 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     pending[channel] = { operation, controller };
     try {
       const ok = await work(signal);
+      // A publication may have committed after a focus check took its snapshot.
+      if (channel === 'catalog' && ok && !signal.aborted && recheckPending) {
+        recheckPending = false;
+        delete pending.catalog;
+        return refresh();
+      }
       return ok && !signal.aborted;
     } catch (error) {
       if (signal.aborted) return false;
       const status = statusOf(error);
-      if (status === 401) {
-        dispose();
-        onInvalid();
-      } else fail(status);
+      if (status === 401) invalidate();
+      else fail(status);
       return false;
     } finally {
       if (pending[channel]?.controller === controller) delete pending[channel];
     }
   }
 
+  function invalidate() {
+    dispose();
+    onInvalid();
+  }
+
+  function recheck() {
+    if (disposed || !state.current || state.blocked) return;
+    if (pending.catalog) recheckPending = true;
+    else void refresh();
+  }
+
   function clearScope(blocked: boolean, message = '') {
     cancel('members');
+    recheckPending = false;
+    files.reset();
     state.blocked = blocked;
     state.current = null;
     state.documents = [];
@@ -129,7 +154,10 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
       }
       roleChanged = current.role !== previous.role;
       state.current = current;
-      if (roleChanged) onReset();
+      if (roleChanged) {
+        files.reset();
+        onReset();
+      }
       const documents = await api.documents(current, signal);
       signal.throwIfAborted();
       if (documents === null) {
@@ -138,9 +166,12 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
         return false;
       }
       const versions = new Map(documents.map(doc => [doc.document_id, doc.version_id]));
-      const changed = state.documents.length !== documents.length ||
-        state.documents.some(doc => versions.get(doc.document_id) !== doc.version_id);
+      const selection = state.selected && new Set(state.selected);
+      const changed = (!selection && state.documents.length !== documents.length) ||
+        state.documents.some(doc => (!selection || selection.has(doc.document_id)) &&
+          versions.get(doc.document_id) !== doc.version_id);
       state.documents = documents;
+      files.reconcile();
       if (changed) {
         state.selected = state.selected?.filter(id => versions.has(id));
         if (!roleChanged) onReset();
@@ -217,6 +248,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     const next = Array.isArray(ids) && ids.length <= 500 ? new Set(ids) : undefined;
     if (ids !== undefined && (!next || next.size !== ids.length ||
         state.documents.filter(doc => next.has(doc.document_id)).length !== next.size)) {
+      files.reset();
       state.blocked = true;
       state.error = '资料选择无效，请重新选择本库内最多 500 份资料。';
       onReset();
