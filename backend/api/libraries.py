@@ -116,9 +116,13 @@ router.add_api_route('/{kb_id}/members', set_member, methods=['PUT'], route_clas
 
 @router.delete('/{kb_id}/members/{member_id}', status_code=204)
 async def remove_member(request: Request, kb_id: str, member_id: str):
-    async with _operation(request) as (sql, actor):
-        await service.remove_member(sql, actor, kb_id, member_id)
-        interrupt_member(request, member_id, removed_from=kb_id)
+    removal = track_delivery(request)
+    try:
+        async with _operation(request) as (sql, actor):
+            await service.remove_member(sql, actor, kb_id, member_id)
+            interrupt_member(request, member_id, removed_from=kb_id)
+    finally:
+        removal.removing_path = None
     return Response(status_code=204)
 
 

@@ -30,6 +30,7 @@ class _Delivery:
     revoked: bool = False
     sending: bool = False
     pending_add_path: str | None = None
+    removing_path: str | None = None
 
     def check_add(self) -> None:
         if self.membership_changed:
@@ -64,6 +65,7 @@ def interrupt_member(request: Request, member_id: str, *, removed_from: str | No
         # A PUT may still be authenticating or reading its body. Invalidate all
         # pending additions to this library without retaining account IDs.
         path = f'{_PREFIX}/libraries/{removed_from}/members'
+        track_delivery(request).removing_path = path
         for delivery in request.state.deliveries:
             if delivery.pending_add_path == path:
                 delivery.membership_changed = True
@@ -198,6 +200,8 @@ class IdentityGate:
         # this application instance can be ordered against a removal.
         if self.origin and scope['method'] == 'PUT' and scope['path'].endswith('/members'):
             delivery = _Delivery(None, '', None, pending_add_path=scope['path'])
+            # The removal may already have scanned pending requests and be committing.
+            delivery.membership_changed = any(d.removing_path == scope['path'] for d in self.deliveries)
             request.state.delivery = delivery
             self.deliveries.add(delivery)
         try:
