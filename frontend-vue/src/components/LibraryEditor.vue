@@ -88,7 +88,6 @@ async function save() {
       <template v-if="edit.kind === 'create'">
         <label for="library-name">知识库名称</label>
         <input id="library-name" v-model="value" class="field" autofocus autocomplete="off" placeholder="例如，海岸调查笔记" :disabled="busy || checkFirst" />
-        <p class="note">1 至 80 个字符。创建后你将成为所有者。</p>
       </template>
       <template v-else-if="edit.kind === 'add'">
         <label for="library-username">用户名</label>

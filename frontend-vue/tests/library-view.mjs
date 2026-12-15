@@ -10,7 +10,7 @@ import { build, normalizePath } from 'vite';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const root = resolve(import.meta.dirname, '..');
-const reference = pathToFileURL(resolve(root, '../docs/prototypes/DeepBlue-Brain-library-v1.html')).href;
+const reference = pathToFileURL(resolve(root, '../docs/prototypes/DeepBlue-Brain-documents-v1.html')).href;
 const url = 'http://127.0.0.1/library-view';
 const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const shots = process.env.LIBRARY_SHOTS;
@@ -35,6 +35,8 @@ async function bundle() {
         const lib = location.hash === '#service' ? useLibraries('alice', () => events.push(['invalid']), () => events.push(['reset'])) : reactive({
           libraries: [{ kb_id:'ocean', name:'海洋科学', role:'owner' }, { kb_id:'coast', name:'海岸观测', role:'viewer' }],
           current:null, documents:[], selected:undefined, members:[], busy:false, error:'', memberError:'', blocked:false,
+          files:{ tasks:[], preview:null, loadTasks(){}, closePreview(){ this.preview=null; },
+            read(doc) { this.preview={...doc,truncated:true,sections:[{location:'第 3 段',text:'按实测值复核。'}]}; } },
           async refresh() { events.push(['refresh']); return true; },
           async select(id) { events.push(['select', id]); return true; },
           async create(name) { events.push(['create', name]); return true; },
@@ -108,6 +110,7 @@ async function directory(page, sample, width, look) {
   const picks = page.locator('.catalogue input[type=checkbox]');
   const detail = page.getByLabel('文档详情', {exact:true});
   const read = page.locator('.read-doc').nth(1);
+  assert.equal(await button(page,'上传文档').count(), 1, 'Document V1 requires an owner upload action');
   assert.equal(await page.locator('.catalogue :checked').count(), 4);
   assert.equal(await detail.isVisible(), width > 980);
   const jacket = await page.locator('.catalogue .jacket-action').first().boundingBox();
@@ -118,7 +121,10 @@ async function directory(page, sample, width, look) {
   await snapshot(page, `${width}-${look}`);
   const cover = page.locator('.catalogue .jacket-action').first();
   await cover.press('Enter');
-  assert.match(await page.getByRole('dialog').innerText(), /装饰封皮，不属于原文/);
+  const proof = page.getByRole('dialog', { name:'封皮预览' });
+  assert.equal(await proof.getByRole('heading').innerText(), '封皮预览');
+  assert.match(await proof.innerText(), /海洋碳循环原理\.pdf/);
+  assert.doesNotMatch(await proof.innerText(), /装饰封皮|不属于原文/);
   await page.keyboard.press('Escape');
   await focused(cover);
   await button(page, '清空').click();
@@ -129,6 +135,13 @@ async function directory(page, sample, width, look) {
   assert.ok(await all.evaluate(el => el.indeterminate));
   if (width <= 520) await read.tap(); else await read.press('Enter');
   assert.match(await detail.innerText(), /ver-1/);
+  assert.match(await detail.innerText(), /第 3 段/);
+  await button(page,'查看原文').click();
+  const preview = page.getByRole('dialog',{name:'原文预览'});
+  assert.match(await preview.innerText(), /按实测值复核/);
+  assert.match(await preview.innerText(), /节选/);
+  await page.keyboard.press('Escape');
+  await focused(button(page,'查看原文'));
   assert.doesNotMatch(await detail.innerText(), /原文摘录|第 56 页/);
   assert.equal(await page.locator('.catalogue').isVisible(), width > 980);
   await fit(page);
@@ -149,6 +162,9 @@ async function directory(page, sample, width, look) {
   await picks.first().uncheck();
   assert.deepEqual(await page.evaluate(() => window.fixture.lib.selected), ['doc-1']);
   await fit(page);
+  await read.click();
+  await update(page, {documents:[docs[0]]});
+  assert.equal(await detail.count(),0,'A removed document must not silently open a same-name document');
 }
 
 async function forceClose(page) {
@@ -159,11 +175,54 @@ async function forceClose(page) {
   assert.equal(await page.locator('#frame dialog').count(), 0, 'External close must clear the corresponding Vue state');
 }
 
+async function taskReturn(page) {
+  await page.goto(url);
+  await page.locator('#frame > *').first().waitFor({state:'attached'});
+  const entries = Array.from({length:32}, (_,i) => ({document_id:`doc-${i}`,filename:`记录${i}.txt`,version_id:`r${i}`,chunk_count:1}));
+  const target = {...entries.at(-1),version_id:'v2'};
+  await page.evaluate(({entries,target}) => {
+    const { lib,view } = window.fixture;
+    view.illustrated = false;
+    lib.current = lib.libraries[0];
+    lib.documents = entries;
+    lib.files.tasks = ['v2','v1'].map(v => ({...target,version_id:v,status:'done',task_id:`t-${v}`,
+      operation_id:`op-${v}`,size_bytes:42,expected_version:v === 'v2' ? 'v1' : null}));
+  },{entries,target});
+  await button(page,'处理记录').click();
+  await update(page,{busy:true,documents:[...entries.slice(0,-1),{...target,version_id:'v1'}]});
+  const old = page.locator('.job').last();
+  const stale = await old.innerText();
+  const oldActions = await button(old,'查看文档').count();
+  await update(page,{busy:false,documents:[...entries.slice(0,-1),target]});
+  assert.match(await old.innerText(),/已被替换/);
+  await button(page.locator('.job').first(),'查看文档').tap();
+  await button(page,'返回目录').tap();
+  const last = page.locator('.read-doc').last();
+  await focused(last);
+  const visible = await last.evaluate(el => {
+    const row = el.getBoundingClientRect(), viewport = el.closest('.page').getBoundingClientRect();
+    return row.top >= viewport.top && row.bottom <= viewport.bottom;
+  });
+  assert.deepEqual({oldMarkedCurrent:stale.includes('当前版本'),oldActions,visible},
+    {oldMarkedCurrent:false,oldActions:0,visible:true});
+}
+
 async function boundaries(page, width) {
   const click = name => button(page,name).click();
   const modal = page.getByRole('dialog');
   const frame = page.locator('#frame');
   await events(page);
+  await page.evaluate(() => {
+    window.fixture.lib.files.tasks = ['parsing','chunking','embedding','storing',undefined,null].map((stage,i) => ({
+      filename:`记录${i}.txt`, task_id:`task-${i}`, operation_id:`op-${i}`, status:'running', stage, size_bytes:42,
+    }));
+  });
+  await click('处理记录');
+  const expected = ['解析中','分块中','向量化中','写入中','处理中','处理中'];
+  assert.deepEqual(await page.locator('.job .state').allTextContents(),expected);
+  assert.deepEqual(await page.locator('.job progress').evaluateAll(nodes => nodes.map(el => el.getAttribute('aria-label'))),expected);
+  await fit(page);
+  await page.evaluate(() => { window.fixture.lib.files.tasks = []; });
   await update(page, {members});
   await click('成员');
   assert.deepEqual(await events(page), [['loadMembers']]);
@@ -205,6 +264,8 @@ async function boundaries(page, width) {
   await modal.getByRole('button', {name:/海岸观测/}).click();
   assert.deepEqual(await events(page), [['select','coast']]);
   await update(page, {current:{kb_id:'coast',name:'海岸观测',role:'viewer'},documents:[]});
+  assert.equal(await button(page, '上传文档').count(), 0);
+  assert.equal(await button(page, '处理记录').count(), 0);
   assert.equal(await button(page, '成员').count(), 0);
   assert.match(await frame.innerText(), /暂无已发布文档/);
   await click('我的权限');
@@ -299,6 +360,8 @@ async function service(page) {
   ];
   await page.route('**/api/v1/libraries**', route => {
     const req = route.request();
+    if (req.url().endsWith('/tasks')) return route.fulfill({json:{tasks:[]}});
+    if (req.url().endsWith('/preview')) return route.fulfill({json:{...docs[0],sections:[],truncated:false}});
     const expected = responses[requests.length];
     requests.push([req.method(), new URL(req.url()).pathname, req.postDataJSON()]);
     if (!expected) return route.abort();
@@ -334,6 +397,102 @@ async function service(page) {
   assert.deepEqual(requests, responses.map(([method,path]) => [method, '/api/v1/libraries'+path, method==='POST' ? {name:'新库'} : null]));
 }
 
+async function documents(page,width) {
+  const kb = {kb_id:'library', name:'观测资料', role:'editor', member_id:grant};
+  const tasks = [], writes = [], wrong = [];
+  let version = docs[0];
+  await page.route('**/api/v1/libraries**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.slice('/api/v1/libraries'.length);
+    const headers = request.headers();
+    if (headers['x-workspace-user'] !== 'alice') wrong.push(path);
+    if (!path) return route.fulfill({json:{libraries:[kb]}});
+    if (path === '/library/documents') return route.fulfill({json:{member_id:grant,documents:[version]}});
+    if (headers['x-library-member'] !== grant) wrong.push(path);
+    if (path === '/library/tasks') return route.fulfill({json:{tasks}});
+    if (path === `/library/documents/doc-0/versions/${version.version_id}/preview`) {
+      return route.fulfill({json:{...version,truncated:true,sections:[{location:'第 9 页',text:'<img src="/never">原文'},
+        {location:'第 12 页',text:'最后一节'}]}});
+    }
+    if (path === '/library/uploads') {
+      const form = await new Response(request.postDataBuffer(),{headers:{'Content-Type':headers['content-type']}}).formData();
+      const upload = form.get('file');
+      writes.push(Object.fromEntries(form));
+      const retry = form.get('retry_of');
+      if (retry) version = {...version, version_id:'ver-5'};
+      const row = {task_id:`task-${writes.length}`, operation_id:form.get('operation_id'), filename:upload.name,
+        expected_version:form.get('expected_version'), document_id:form.get('document_id'), size_bytes:upload.size,
+        status:retry ? 'done' : 'error', version_id:retry ? version.version_id : null, retry_of:retry,
+        error:retry ? null : '扫描页缺少文字层', chunk_count:retry ? 1 : null, created_at:'2026-12-15T03:00:00Z'};
+      tasks.unshift(row);
+      return route.fulfill({status:202,json:row});
+    }
+    wrong.push(path);
+    await route.abort();
+  });
+  await page.goto('about:blank');
+  await page.goto(url+'#service');
+  await page.evaluate(() => window.fixture.lib.refresh());
+  await page.getByRole('button',{name:/观测资料/}).click();
+  const modal = page.getByRole('dialog');
+  const click = name => button(page,name).click();
+  const pick = (...names) => modal.locator('input[type=file]').setInputFiles(names.map(name => ({name, mimeType:'text/plain',buffer:Buffer.from('text')})));
+  await click('清空');
+  await click('上传文档');
+  await pick('笔记.md',version.filename,version.filename,'bad.zip','A'.repeat(130)+'.txt');
+  await modal.getByText(/本批已有同名文件/).waitFor();
+  assert.match(await modal.innerText(),/不支持此格式/);
+  assert.ok(await button(page,'开始处理').isDisabled());
+  await fit(page);
+  await snapshot(page, `mixed-${width}`);
+  await forceClose(page);
+  await click('上传文档');
+  assert.equal(await modal.locator('.incoming').count(),0);
+  // AccountWorkspace closes native dialogs on return from a system chooser, before scope verification.
+  const chooser = page.waitForEvent('filechooser');
+  await modal.locator('.drop').click();
+  const picker = await chooser;
+  await modal.evaluate(el => new Promise(resolve => {
+    el.addEventListener('close', () => resolve(), {once:true});
+    el.close();
+  }));
+  await picker.setFiles({name:version.filename,mimeType:'text/plain',buffer:Buffer.from('text')});
+  assert.equal(await modal.count(),0,'Pending scope review must not show the intake');
+  await page.evaluate(() => window.fixture.lib.refresh());
+  await modal.getByText(version.filename,{exact:true}).waitFor();
+  assert.ok(await button(page,'开始处理').isDisabled());
+  await modal.getByRole('checkbox').check();
+  await click('开始处理');
+  await page.getByText(/扫描页缺少文字层/).waitFor();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].expected_version,'ver-0');
+  assert.equal(writes[0].document_id,'doc-0');
+  await fit(page);
+  await snapshot(page, `tasks-${width}`);
+  await click('重试');
+  await pick('错名.pdf');
+  assert.ok(await button(page,'确认重试').isDisabled());
+  await pick(version.filename);
+  await modal.getByRole('checkbox').check();
+  await click('确认重试');
+  await click('查看文档');
+  assert.equal(writes.length,2);
+  assert.equal(writes[1].retry_of,'task-1');
+  assert.notEqual(writes[1].operation_id,writes[0].operation_id);
+  await page.locator('.inspector').getByText(/ver-5/).first().waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.lib.selected),[]);
+  await click('查看原文');
+  await modal.getByText('最后一节').waitFor();
+  assert.match(await modal.innerText(),/第 12 页/);
+  assert.equal(await modal.locator('img').count(),0);
+  await fit(page);
+  await snapshot(page, `preview-${width}`);
+  await page.evaluate(() => window.fixture.lib.revoke());
+  assert.equal(await modal.count(),0);
+  assert.doesNotMatch(await page.locator('#frame').textContent(), /海洋碳循环|观测资料|最后一节/);
+  assert.deepEqual(wrong,[]);
+}
+
 async function main() {
   const { html, js } = await bundle();
   const browser = await chromium.launch({executablePath:process.env.CHROME_PATH || (existsSync(chrome) ? chrome : undefined),
@@ -341,7 +500,7 @@ async function main() {
   const issues = [];
   try {
     console.log('Chromium', browser.version());
-    for (const [width, height] of [[1440,900],[390,844],[320,568],[820,1040],[981,720],[1280,640],[1920,1080]]) {
+    for (const [width, height] of [[390,844],[1440,900],[320,568],[820,1040],[981,720],[1280,640],[1920,1080]]) {
       const viewport = {width,height};
       const sample = await browser.newPage({viewport, reducedMotion:'reduce'});
       await sample.goto(reference);
@@ -359,6 +518,10 @@ async function main() {
         issues.push('Unexpected request');
         return route.abort();
       });
+      if (width <= 390) {
+        await taskReturn(page);
+        console.log('PASS pending version recheck and last-row focus/visibility',width);
+      }
       for (const look of ['atlas','pine']) {
         await sample.locator('[data-a="palette"]').click();
         await sample.locator(`[data-a="theme:${look}"]`).click();
@@ -376,6 +539,11 @@ async function main() {
         await service(page);
         assert.deepEqual(issues, []);
         console.log('PASS useLibraries HTTP contract, conflict and revocation');
+      }
+      if ([320,390,1440].includes(width)) {
+        await documents(page,width);
+        assert.deepEqual(issues, []);
+        console.log('PASS document intake, retry, preview, revocation',width);
       }
       await page.close();
       await sample.close();

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
-import { ArrowLeft, ChevronDown, ChevronRight, CircleAlert, CircleCheck, FileText, FolderOpen,
-  MessagesSquare, Plus, RotateCcw, ShieldAlert, ShieldCheck, X } from 'lucide-vue-next';
+import { ArrowLeft, BookOpenText, ChevronDown, ChevronRight, CircleAlert, CircleCheck, FileText, FolderOpen,
+  MessagesSquare, Plus, RotateCcw, ShieldAlert, ShieldCheck, Upload, X } from 'lucide-vue-next';
 import type { Libraries } from '../composables/useLibraries';
-import { jacketId, prints, vPrint } from '../assets/libraryArt';
+import type { LibraryTask } from '../services/libraries';
+import { jacketId, vPrint } from '../assets/libraryArt';
+import DocumentIntake from './DocumentIntake.vue';
+import DocumentTasks from './DocumentTasks.vue';
+import DocumentExcerpt from './DocumentExcerpt.vue';
 import LibraryDialog from './LibraryDialog.vue';
 import LibraryEditor, { type Edit } from './LibraryEditor.vue';
 import LibraryPermissions from './LibraryPermissions.vue';
@@ -16,7 +20,12 @@ const narrow = ref(media.matches);
 const showDetail = ref(!media.matches);
 const activeId = ref('');
 const proofId = ref('');
-const people = ref(false);
+const tab = ref<'documents' | 'tasks' | 'members'>('documents');
+const people = computed(() => tab.value === 'members');
+const intake = ref<{ previous?: LibraryTask }>();
+const previewOpen = ref(false);
+const taskTab = useTemplateRef<HTMLButtonElement>('taskTab');
+let directoryScroll = 0;
 const switching = ref(false);
 const choosing = ref(false);
 const rights = ref(false);
@@ -32,9 +41,10 @@ const canvasAvailable = !!document.createElement('canvas').getContext('2d');
 const art = computed(() => illustrated && canvasAvailable);
 const current = computed(() => lib.blocked ? null : lib.current);
 const owner = computed(() => current.value?.role === 'owner');
+const writer = computed(() => owner.value || current.value?.role === 'editor');
 const docs = computed(() => current.value ? lib.documents : []);
-const active = computed(() => docs.value.find(d => d.document_id === activeId.value) ?? docs.value[0]);
-const detail = computed(() => showDetail.value && !people.value ? active.value : undefined);
+const active = computed(() => activeId.value ? docs.value.find(d => d.document_id === activeId.value) : docs.value[0]);
+const detail = computed(() => showDetail.value && tab.value === 'documents' ? active.value : undefined);
 const proof = computed(() => art.value && docs.value.find(d => d.document_id === proofId.value));
 const selected = computed(() => new Set(lib.selected ?? docs.value.map(d => d.document_id)));
 const waiting = computed(() => !current.value && lib.busy);
@@ -52,25 +62,64 @@ function resize() {
 }
 media.addEventListener('change', resize);
 onBeforeUnmount(() => {
+  lib.files.closePreview();
   media.removeEventListener('change', resize);
   window.clearTimeout(noticeTimer);
 });
 
-watch([() => current.value?.kb_id, () => current.value?.role, () => lib.blocked], ([id], [previous]) => {
+watch([() => current.value?.kb_id, () => current.value?.member_id, () => current.value?.role, () => lib.blocked], ([id], [previous]) => {
   activeId.value = proofId.value = notice.value = '';
-  people.value = switching.value = rights.value = choosing.value = false;
+  switching.value = rights.value = choosing.value = false;
+  tab.value = 'documents';
+  intake.value = undefined;
+  directoryScroll = 0;
   edit.value = undefined;
   showDetail.value = !narrow.value;
   if (page.value) page.value.scrollTop = 0;
   if (id && id !== previous) nextTick(() => switcher.value?.focus({ preventScroll:true }));
-});
+  if (writer.value) void lib.files.loadTasks();
+}, { immediate:true });
+watch([() => detail.value?.document_id, () => detail.value?.version_id, () => current.value?.kb_id,
+  () => current.value?.member_id, () => current.value?.role], () => {
+  previewOpen.value = false;
+  if (detail.value) {
+    activeId.value = detail.value.document_id;
+    void lib.files.read(detail.value);
+  }
+  else lib.files.closePreview();
+}, { immediate:true });
 watch(proof, value => { if (!value) proofId.value = ''; });
 
 function select(id: string) {
   choosing.value = false;
   switching.value = false;
-  people.value = false;
+  tab.value = 'documents';
   if (id !== current.value?.kb_id) void lib.select(id);
+}
+
+function changeTab(next: typeof tab.value) {
+  if (tab.value === 'documents') directoryScroll = page.value?.scrollTop ?? 0;
+  tab.value = next;
+  if (next === 'members') void lib.loadMembers();
+  if (next === 'tasks') void lib.files.loadTasks();
+  nextTick(() => {
+    if (page.value) page.value.scrollTop = next === 'documents' ? directoryScroll : 0;
+  });
+}
+
+function submitted() {
+  intake.value = undefined;
+  changeTab('tasks');
+  nextTick(() => taskTab.value?.focus({ preventScroll:true }));
+}
+
+function inspect(task: LibraryTask) {
+  if (lib.busy) return;
+  const doc = docs.value.find(d => d.document_id === task.document_id && d.version_id === task.version_id);
+  if (!doc) return;
+  changeTab('documents');
+  read(doc.document_id, true);
+  if (!narrow.value) focusRow(doc.document_id, true);
 }
 
 function create() {
@@ -107,18 +156,28 @@ function toggle(id: string) {
   lib.choose([...next]);
 }
 
-function read(id: string) {
+let revealOnReturn = false;
+function read(id: string, fromTask = false) {
+  revealOnReturn = fromTask && narrow.value;
   activeId.value = id;
   showDetail.value = true;
   if (narrow.value) nextTick(() => back.value?.focus());
+}
+
+function focusRow(id: string, reveal: boolean) {
+  nextTick(() => {
+    const row = page.value?.querySelector<HTMLButtonElement>(`.read-doc[data-id="${CSS.escape(id)}"]`);
+    row?.focus({ preventScroll:true });
+    if (reveal) row?.scrollIntoView({ block:'nearest' });
+  });
 }
 
 function closeDetail() {
   if (!detail.value) return;
   const id = detail.value.document_id;
   showDetail.value = false;
-  nextTick(() => page.value?.querySelector<HTMLButtonElement>(`.read-doc[data-id="${CSS.escape(id)}"]`)
-    ?.focus({ preventScroll:true }));
+  focusRow(id, revealOnReturn);
+  revealOnReturn = false;
 }
 </script>
 
@@ -126,7 +185,7 @@ function closeDetail() {
   <div class="library-directory" @keydown.esc="closeDetail">
     <section v-if="!current" class="page">
       <div v-if="waiting" class="message" role="status" aria-busy="true">
-        <div class="progress"></div><h2>正在加载知识库</h2><p class="body">正在核对成员权限与已发布版本。</p>
+        <div class="progress"></div><h2>正在加载知识库</h2>
       </div>
       <div v-else-if="failed" class="message" role="alert">
         <component :is="lib.blocked ? ShieldAlert : CircleAlert" :size="30" />
@@ -142,7 +201,7 @@ function closeDetail() {
           <canvas v-print="'atlas'" width="1080" height="412" />
           <canvas v-print="'pine'" width="1080" height="412" />
         </div>
-        <h2>还没有知识库</h2><p class="body">你可以创建自己的知识库，也可以请库主用你的账号添加你。</p>
+        <h2>还没有知识库</h2>
         <button class="primary" @click="create"><Plus :size="17" />新建知识库</button>
       </div>
       <div v-else class="container library-picker">
@@ -172,13 +231,16 @@ function closeDetail() {
               <p>{{ roles[current.role] }} · {{ docs.length }} 份文档<template v-if="owner && lib.members.length"> · {{ lib.members.length }} 位成员</template></p>
             </div>
             <button v-if="people" ref="add" class="primary" :disabled="lib.busy || !lib.members.length" @click="edit={kind:'add'}"><Plus :size="17" />添加成员</button>
-            <button v-else class="primary" :disabled="lib.busy" @click="emit('ask')"><MessagesSquare :size="17" />进入问答</button>
+            <div v-else class="actions">
+              <button :class="writer ? 'btn' : 'primary'" :disabled="lib.busy" @click="emit('ask')"><MessagesSquare :size="17" />进入问答</button>
+              <button v-if="writer" class="primary" :disabled="lib.busy || lib.files.sending" @click="intake={}"><Upload :size="17" />上传文档</button>
+            </div>
           </div>
           <div class="tabs" role="group" aria-label="知识库内容">
-            <button :aria-pressed="!people" @click="people=false">文档</button>
-            <button v-if="owner" :aria-pressed="people" @click="people=true; lib.loadMembers()">成员</button>
+            <button :aria-pressed="tab==='documents'" @click="changeTab('documents')">文档</button>
+            <button v-if="writer" ref="taskTab" :aria-pressed="tab==='tasks'" @click="changeTab('tasks')">处理记录<span v-if="lib.files.tasks.length" class="count" aria-hidden="true">{{ lib.files.tasks.length }}</span></button>
+            <button v-if="owner" :aria-pressed="people" @click="changeTab('members')">成员</button>
             <button v-else @click="rights=true">我的权限<ShieldCheck :size="15" /></button>
-            <button class="link create" :disabled="lib.busy" @click="create"><Plus :size="15" />新建知识库</button>
           </div>
           <section v-if="people && owner" aria-label="本库成员">
             <div v-if="lib.memberError" role="alert">{{ lib.memberError }}
@@ -199,8 +261,9 @@ function closeDetail() {
               </template>
             </div>
           </section>
+          <DocumentTasks v-else-if="tab==='tasks' && writer" :lib="lib" @inspect="inspect" @retry="intake={previous:$event}" @directory="changeTab('documents')" />
           <div v-else-if="!docs.length" class="message" role="status">
-            <FolderOpen :size="30" /><h2>暂无已发布文档</h2><p class="body">发布后，文档将出现在这里。当前问答没有库内依据。</p>
+            <FolderOpen :size="30" /><h2>暂无已发布文档</h2><p class="body">当前问答没有库内依据。</p>
           </div>
           <template v-else>
             <div class="selection">
@@ -233,7 +296,7 @@ function closeDetail() {
           <LibraryPermissions :role="current.role" />
         </div>
       </aside>
-      <aside v-else-if="detail" :key="detail.document_id" class="inspector" aria-label="文档详情">
+      <aside v-else-if="detail" :key="detail.version_id" class="inspector" aria-label="文档详情">
         <div class="detail">
           <div class="row spread">
             <h2>文档详情</h2>
@@ -244,18 +307,23 @@ function closeDetail() {
             <button v-if="art" class="jacket-action" title="预览封皮" :aria-label="`预览装饰封皮，${detail.filename}`" @click="proofId=detail.document_id">
               <span class="book" aria-hidden="true"><canvas v-print="jacketId(detail.document_id)" width="900" height="380" /></span>
             </button>
-            <article class="paper">
-              <h3>{{ detail.filename }}</h3>
-              <div class="meta">{{ detail.chunk_count }} 个片段<span class="good">已发布</span></div>
-              <div class="section">文档版本</div><p>{{ detail.version_id }}</p>
-            </article>
+            <DocumentExcerpt :doc="detail" :files="lib.files" compact />
+          </div>
+          <div class="preview-line">
+            <button class="link" @click="previewOpen=true; lib.files.read(detail)"><BookOpenText :size="16" />查看原文</button>
+            <small :title="detail.version_id"><CircleCheck :size="14" />当前版本 · {{ detail.version_id.slice(0,8) }}</small>
           </div>
           <label class="include row"><input type="checkbox" :value="detail.document_id" :checked="selected.has(detail.document_id)" @change="toggle(detail.document_id)" />用于本次问答</label>
         </div>
       </aside>
     </div>
 
-    <LibraryDialog v-if="switching && current" title="切换知识库" @close="switching=false">
+    <DocumentIntake v-if="intake && writer" :lib="lib" :previous="intake.previous" :illustrated="art" @close="intake=undefined" @submitted="submitted" />
+    <LibraryDialog v-else-if="previewOpen && detail" title="原文预览" wide @close="previewOpen=false">
+      <DocumentExcerpt :doc="detail" :files="lib.files" />
+      <div class="actions"><button class="btn" @click="previewOpen=false">返回详情</button></div>
+    </LibraryDialog>
+    <LibraryDialog v-else-if="switching && current" title="切换知识库" @close="switching=false">
       <div class="library-picker">
         <button v-for="kb in lib.libraries" :key="kb.kb_id" class="kb" :aria-current="current.kb_id===kb.kb_id" :disabled="lib.busy" @click="select(kb.kb_id)">
           <FolderOpen :size="17" /><span class="grow">{{ kb.name }}</span><small>{{ roles[kb.role] }}</small>
@@ -270,7 +338,7 @@ function closeDetail() {
     <LibraryDialog v-else-if="proof" title="封皮预览" wide @close="proofId=''">
       <div class="proof">
         <span class="book" aria-hidden="true"><canvas v-print="jacketId(proof.document_id)" width="900" height="380" /></span>
-        <p class="body">{{ proof.filename }}</p><p class="meta">{{ prints[jacketId(proof.document_id)] }} · 装饰封皮，不属于原文</p>
+        <p class="body">{{ proof.filename }}</p>
       </div>
     </LibraryDialog>
     <LibraryEditor v-else-if="edit && (edit.kind==='create' || owner)" :lib="lib" :edit="edit" @close="edit=undefined" @saved="saved" />
@@ -279,3 +347,18 @@ function closeDetail() {
 </template>
 
 <style scoped src="../styles/library.css"></style>
+<style scoped>
+.title .btn { min-height:37px; color:var(--blue); }
+.tabs .count { font:italic 14px Georgia,serif; color:var(--brass); }
+.preview-line,.preview-line small { display:flex; align-items:center; gap:6px; }
+.preview-line { justify-content:space-between; flex-wrap:wrap; margin-top:6px; font-size:13px; }
+button:focus-visible,input:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+@media(max-width:700px), (min-width:981px) and (max-width:1220px) {
+  .workspace .title { align-items:start; flex-direction:column; gap:15px; }
+}
+@media(max-width:520px) {
+  .title .btn { padding-inline:10px; font-size:13px; }
+  .container>.tabs { gap:14px; }
+  .container>.tabs button { font-size:13px; gap:4px; }
+}
+</style>

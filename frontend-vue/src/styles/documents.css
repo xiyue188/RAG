@@ -1,0 +1,13 @@
+.intake,.registry { color:var(--ink); overflow-wrap:anywhere; }
+button { display:inline-flex; align-items:center; justify-content:center; gap:7px; font:inherit; line-height:1.4; border-radius:6px; cursor:pointer; }
+button:disabled { cursor:default; opacity:.5; }
+button:focus-visible,input:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+button:hover:not(:disabled) { color:var(--blue); background:var(--soft); }
+svg { flex:none; }
+small { font-size:12px; color:var(--muted); }
+.btn,.primary { min-height:34px; padding:6px 12px; font-weight:500; }
+.btn { border:1px solid var(--rule); background:var(--page); }
+.link { color:var(--blue); padding:4px 0; }
+.primary { background:var(--blue); color:var(--on-primary,white); }
+.primary:hover:not(:disabled) { color:white; background:var(--spine); }
+.issue,[role=alert] { margin-top:6px; color:var(--amber); font-size:13px; }
