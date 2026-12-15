@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="zh-CN" data-look="atlas">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DeepBlue Brain · 问答选区与文档移除 V1（离线合成示例）</title>
+<style>
+/* Tide V5 */
+:root {
+ --sheet: #fafaf7; --page: #fffefa; --rail: #eef2f2; --light: #f3f5f3; --soft: #eaf0f0;
+ --ink: #192f40; --text: #283f4d; --muted: #52636d; --line: #dce2df; --rule: #c9d3d4;
+ --brass: #90632e; --hairline: #d4c6aa; --rail-ink: #2c5268;
+ --blue: #195493; --spine: #12385b; --fold: #148a92; --sun: #eb733e; --wash: #dcecf6;
+ --teal: #08674f; --amber: #904717; --highlight: #ffedaa; --nav: 248px; --pane: clamp(359px,34%,514px);
+ --gutter: clamp(30px,3.8vw,82px); --ui: 14px; --copy: 15px;
+ --title-face: 'Noto Serif SC','Source Han Serif SC','Songti SC','STSong','SimSun',serif;
+ --display: Georgia,'Times New Roman',serif;
+}
+:root[data-look=pine] {
+ --sheet: #f9faf5; --page: #fffef9; --rail: #eff2ea; --light: #f2f5ee; --soft: #e8efe5;
+ --ink: #1c342a; --text: #314438; --muted: #50665b; --line: #dbe1d6; --rule: #c9d3c6;
+ --blue: #145441; --fold: #428672; --sun: #bb7931; --spine: #0a3e34; --wash: #dcedde;
+ --rail-ink: #234d3c; --highlight: #daedc8;
+}
+* { box-sizing:border-box; letter-spacing:0; scrollbar-width:thin }
+body { margin:0; background:var(--sheet); color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums }
+h1,h2,h3,p { margin:0 }
+h1,h2,h3,.read-doc b { color:var(--spine); font:600 18px/1.5 var(--title-face) }
+h1 { font-size:28px; font-weight:520 }
+h3 { font-size:17px }
+small,.meta { font-size:12px; color:var(--muted) }
+button,input,select { color:inherit; font:inherit; cursor:pointer }
+button { padding:0; background:none; border:0; border-radius:6px; justify-content:center; min-height:34px; line-height:1.45; transition:background .15s,color .15s }
+button,.row,label,.bar,.selection,.entry,.actions,.meta,.user { display:flex; align-items:center; gap:8px; min-width:0 }
+label { cursor:pointer; min-height:36px }
+svg,input { flex:none }
+input { accent-color:var(--blue); width:16px; height:16px; margin:0 }
+button:hover { background:var(--soft); color:var(--blue) }
+button:disabled { opacity:.54; pointer-events:none }
+:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+.grow { flex:1; min-width:0 }
+.spread,.bar { justify-content:space-between }
+.tool { width:34px; flex:none; color:var(--rail-ink) }
+.link { color:var(--blue); font-size:13px }
+.link:hover,.read-doc:hover b { color:var(--blue); background:none; text-decoration:underline; text-underline-offset:4px }
+.btn,.primary,.danger,select { padding:7px 12px; border:1px solid var(--rule); border-radius:6px; background:var(--page) }
+.primary,.danger { background:var(--blue); color:white; border-color:transparent }
+.primary:hover,.danger:hover { color:white; background:var(--spine) }
+.danger,.danger:hover { background:var(--amber) }
+.danger:hover { box-shadow:inset 0 0 0 2px var(--hairline) }
+#app { display:grid; height:100vh; height:100dvh; grid-template-columns:var(--nav) minmax(0,1fr) }
+.rail,main { display:flex; flex-direction:column; min-height:0 }
+.rail { background:var(--rail); border-right:1px solid var(--line); padding:0 14px; color:var(--rail-ink) }
+.identity { min-height:68px; padding-left:3px; flex:none }
+.brand { width:36px; height:36px }
+.wordmark { font:bold 20px/1.2 var(--display); color:var(--spine); white-space:nowrap }
+.wordmark span { font-weight:400 }
+nav { flex:1; overflow:auto; padding:16px 3px }
+nav button,.user { width:100%; min-height:40px; justify-content:start; text-align:left; padding-inline:12px; gap:12px }
+nav button[aria-current] { background:var(--page); color:var(--blue); font-weight:600 }
+.caption { margin:28px 12px 10px }
+.caption:after { content:''; flex:1; height:1px; background:var(--rule) }
+.library { background:color-mix(in srgb,var(--blue) 8%,transparent); color:var(--blue); min-height:46px }
+.user { height:74px; padding:0 6px; color:var(--ink); flex:none }
+.avatar { width:35px; height:35px; display:grid; place-items:center; border-radius:50%; color:white; background:var(--spine) }
+.user small,.user b { display:block }
+.rail>canvas { width:calc(100% + 28px); margin-inline:-14px; height:auto }
+.bar { height:65px; padding:0 23px 0 30px; border-bottom:1px solid var(--line); flex:none }
+.demo { color:var(--muted); font-size:13px; padding:5px }
+.rule { height:16px; width:1px; background:var(--line) }
+.workspace { display:grid; grid-template-columns:minmax(0,1fr) var(--pane); flex:1; min-height:0 }
+.solo { grid-template-columns:minmax(0,1fr) }
+.page,.inspector { overflow:auto; scroll-padding:12px; overflow-wrap:anywhere; overscroll-behavior:contain }
+.container { padding:36px min(6%,var(--gutter)) 48px; max-width:1060px; margin:auto }
+.title { flex-wrap:wrap; margin-bottom:24px }
+.title p { color:var(--muted); font-size:13px; margin-top:6px }
+.title p:before { content:''; width:22px; height:1px; background:var(--brass) }
+.tabs,.entry,.selection { border-bottom:1px solid var(--line) }
+.tabs b { display:inline-block; padding:10px 1px; color:var(--blue); border-bottom:2px solid var(--blue) }
+.selection { padding:8px 4px; gap:12px; font-size:13px }
+#count { color:var(--muted); margin-right:auto }
+.entry { gap:16px; padding:18px 4px; position:relative }
+.entry:has([aria-current=true]) { background:color-mix(in srgb,var(--blue) 5%,transparent) }
+.entry:has([aria-current=true]):before { content:''; position:absolute; left:-9px; height:62%; width:3px; background:var(--blue) }
+.pick { padding:9px; margin:0 -9px }
+.read-doc { flex:1; gap:12px; text-align:left; padding:3px 1px; align-self:stretch; color:var(--muted) }
+.read-doc:hover { background:none }
+.read-doc b { font-weight:570 }
+.meta { margin-top:5px; flex-wrap:wrap }
+.good { color:var(--teal) }
+.jacket-action { display:block; min-height:0; overflow:hidden; width:25%; max-width:152px; position:relative; border-radius:2px 4px 4px 2px }
+.jacket-action:before { content:''; position:absolute; inset:0 auto 0 0; width:2.3%; background:#1c31592b; border-right:1px solid #ffffff4f }
+.jacket-action:hover { outline:1px solid var(--blue); outline-offset:2px }
+canvas { width:100%; height:auto; display:block }
+.inspector { background:var(--light); border-left:1px solid var(--line) }
+.detail { max-width:610px; margin:auto; padding:23px 24px 36px }
+.folio { margin-top:16px; border-radius:5px; background:var(--page); box-shadow:0 3px 11px #15252f0e }
+.folio .jacket-action { width:100%; max-width:none; border-radius:5px 5px 0 0 }
+.paper { color:var(--text); padding:20px 22px 24px; line-height:1.93 }
+.paper .meta { border-bottom:1px solid var(--hairline); padding-bottom:12px; margin-bottom:16px }
+.paper p { margin-top:7px }
+[data-look=pine] .paper p { font-family:'Songti SC',SimSun,serif; line-height:2 }
+.include { padding:11px 3px 15px; color:var(--rail-ink) }
+.manage { padding-top:10px; border-top:1px solid var(--line) }
+.warn,.warn:hover { color:var(--amber) }
+.notice { margin-top:10px; padding:10px 0; font-size:14px; line-height:1.7 }
+.message { text-align:center; margin:auto; padding:24px; overflow:auto; max-height:100% }
+.message>svg { display:block; margin:0 auto 12px; color:var(--rail-ink) }
+.message p { margin-top:8px; color:var(--muted); font-size:15px }
+.message button { margin:20px auto 0 }
+dialog { padding:0; width:min(440px,100% - 24px); max-width:none; max-height:90dvh; border:1px solid var(--line); border-radius:8px; color:var(--text); background:var(--page); box-shadow:0 14px 46px #0002; overflow-wrap:anywhere }
+dialog::backdrop { background:#15252f55 }
+dialog header { padding:14px 16px 14px 24px; border-bottom:1px solid var(--line) }
+.inside { padding:20px 24px 24px; font-size:15px; line-height:1.87 }
+dialog .paper { padding:0; font-size:15px }
+dialog p+p { margin-top:8px }
+.target { padding-bottom:14px; border-bottom:1px solid var(--hairline); margin-bottom:12px }
+.target canvas { width:26%; border-radius:3px }
+.target small { display:block }
+.actions { margin-top:20px; justify-content:flex-end; font-size:14px; flex-wrap:wrap }
+.actions .link { margin-right:auto }
+.options { display:grid; gap:16px; font-size:14px }
+.options select { width:62%; min-width:0 }
+.looks { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+.looks button { display:block; padding:6px 0; background:var(--rail); color:var(--spine) }
+.looks [aria-pressed=true] { outline:2px solid var(--blue); outline-offset:2px }
+.scope ul { padding-left:22px; margin:8px 0 }
+.history { margin-top:16px; border-top:1px solid var(--line); padding-top:12px; font-size:14px; color:var(--muted) }
+@media(min-width:1600px){ :root { --nav:252px; --pane:clamp(420px,34%,552px) } }
+@media(max-width:1280px){ :root { --nav:218px; --pane:345px } .brand { width:29px; height:29px } .wordmark { font-size:17px } .read-doc b { font-size:16px } .entry { gap:12px } .detail { padding-inline:18px } }
+@media(max-width:1100px){ :root { --nav:204px; --pane:304px } .wordmark { font-size:16px } .paper { padding:16px } .read-doc { gap:6px } .detail { padding-inline:14px } }
+@media(max-width:980px){ .bar { height:56px; padding-inline:18px } .inspector { border:0 } .container,.detail { padding-top:20px } }
+@media(max-width:780px){
+ #app { grid-template-columns:minmax(0,1fr) }
+ .rail { position:fixed; inset:0 auto 0 0; z-index:2; width:244px }
+ .rail[inert] { visibility:hidden }
+ .shade { position:fixed; inset:0; background:#15252f55; z-index:1 }
+ .bar { padding:0 10px; gap:4px }
+ .container,.detail { padding-inline:18px }
+ .wordmark { font-size:18px }
+}
+@media(max-width:540px){
+ .demo small { display:none }
+ .title { margin-bottom:14px }
+ h1 { font-size:24px }
+ .entry { gap:10px; padding:13px 3px }
+ .read-doc { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px }
+ .read-doc b { font-size:15px }
+ .read-doc .meta { margin-top:2px }
+ .read-doc small { grid-row:2 }
+ .read-doc>svg { grid-column:2; grid-row:1/3 }
+ .selection { gap:8px; padding-inline:3px }
+ .inside { padding:16px 18px 20px }
+ dialog header { padding:10px 12px 10px 18px }
+}
+@media(max-width:360px){ .container,.detail { padding-inline:14px } .read-doc b { font-size:14px } .selection { gap:6px } .selection label { gap:5px } .title .primary { padding-inline:9px } }
+@media(max-height:695px){ .rail>canvas { display:none } }
+@media(prefers-reduced-motion:reduce){ button { transition:none } }
+</style>
+<script>
+'use strict';
+// V5 artwork and Lucide subset
+/* Lucide icons, from lucide-vue-next
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+const icons = {
+ "Palette": "<circle cx=\"13.5\" cy=\"6.5\" r=\".5\" fill=\"currentColor\"></circle><circle cx=\"17.5\" cy=\"10.5\" r=\".5\" fill=\"currentColor\"></circle><circle cx=\"8.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"></circle><circle cx=\"6.5\" cy=\"12.5\" r=\".5\" fill=\"currentColor\"></circle><path d=\"M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z\"></path>",
+ "LibraryBig": "<rect width=\"8\" height=\"18\" x=\"3\" y=\"3\" rx=\"1\"></rect><path d=\"M7 3v18\"></path><path d=\"M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z\"></path>",
+ "MessagesSquare": "<path d=\"M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z\"></path><path d=\"M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1\"></path>",
+ "ChevronDown": "<path d=\"m6 9 6 6 6-6\"></path>",
+ "ChevronRight": "<path d=\"m9 18 6-6-6-6\"></path>",
+ "X": "<path d=\"M18 6 6 18\"></path><path d=\"m6 6 12 12\"></path>",
+ "CircleCheck": "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle><path d=\"m9 12 2 2 4-4\"></path>",
+ "FileText": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><path d=\"M10 9H8\"></path><path d=\"M16 13H8\"></path><path d=\"M16 17H8\"></path>",
+ "BookOpenText": "<path d=\"M12 7v14\"></path><path d=\"M16 12h2\"></path><path d=\"M16 8h2\"></path><path d=\"M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z\"></path><path d=\"M6 12h2\"></path><path d=\"M6 8h2\"></path>",
+ "Settings": "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"></path><circle cx=\"12\" cy=\"12\" r=\"3\"></circle>",
+ "ArrowLeft": "<path d=\"m12 19-7-7 7-7\"></path><path d=\"M19 12H5\"></path>",
+ "FolderOpen": "<path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\"></path>",
+ "Menu": "<line x1=\"4\" x2=\"20\" y1=\"12\" y2=\"12\"></line><line x1=\"4\" x2=\"20\" y1=\"6\" y2=\"6\"></line><line x1=\"4\" x2=\"20\" y1=\"18\" y2=\"18\"></line>",
+ "Waves": "<path d=\"M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path><path d=\"M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path><path d=\"M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1\"></path>",
+ "ShieldAlert": "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"></path><path d=\"M12 8v4\"></path><path d=\"M12 16h.01\"></path>",
+ "FileMinus": "<path d='M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4M14 2v4a2 2 0 0 0 2 2h4M3 15h6'/>",
+};
+const $ = sel => document.querySelector(sel);
+const $$ = sel => Array.from(document.querySelectorAll(sel));
+const icon = (name,size=17) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+const logotype=()=>'<svg aria-hidden="true" class="brand" viewBox="0 0 48 48"><path fill="var(--sun)" d="M16 15a9 9 0 1 1 17-4q-5 1-10 7z"/><path fill="var(--blue)" d="M2 11c9 0 14 3 21 10C29 14 35 8 46 8v14c-9 0-17 4-23 11C17 26 10 22 2 22z"/><path fill="var(--fold)" d="M24 22Q34 10 46 8v6q-13 1-22 13z"/><path fill="var(--spine)" d="M2 25c8 0 16 5 21 11 7-8 15-11 23-11v8c-10 0-17 4-23 11C17 37 10 33 2 33Z"/></svg>';
+const wordmark='<span class="wordmark">DeepBlue<span> Brain</span></span>';
+function block(canvas,seed){
+ const g=canvas.getContext('2d');
+ const rnd=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+ const fill=(p,c)=>{g.fillStyle=c;g.fill(new Path2D(p))};
+ const line=(p,c,w=1)=>{g.lineWidth=w;g.strokeStyle=c;g.stroke(new Path2D(p))};
+ const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
+ const disc=(x,y,r,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,2*Math.PI);g.fill()};
+ const grain=()=>{
+  const img=g.getImageData(0,0,canvas.width,canvas.height),buf=img.data;
+  for(let i=0;i<buf.length;i+=4){if(!buf[i+3])continue;const d=(rnd()-.5)*30;for(let k=0;k<3;k++)buf[i+k]+=d}
+  g.putImageData(img,0,0);
+ };
+ return {g,rnd,fill,line,rect,disc,grain};
+}
+function frontispiece(canvas,theme){
+ const {g,rnd,fill,line,rect,disc,grain}=block(canvas,74);
+ const [mist,shore,sea,rock,ink,accent]=({
+  atlas:['#b3d4de','#77a9c1','#4096a6','#2b6081','#193d60','#e76537'],
+  pine:['#bacfbe','#7ca68d','#669e91','#33695d','#133f3d','#c27930'],
+ })[theme];
+ const paper='#fffbea',forest=theme==='pine';
+ const mountain=(points,color,jitter=4)=>{
+  let path='M0 360',off=0;
+  for(let j=1;j<points.length;j++){
+   const [a,b]=points[j-1],[u,v]=points[j];
+   for(let x=a;x<u;x+=1.5){off=.77*off+jitter*(rnd()-.5);path+='L'+x+' '+(b+(v-b)*(x-a)/(u-a)+off)}
+  }
+  fill(path+'L722 370Z',color);
+ };
+ function pine(x,y,h,c){
+  rect(x-.012*h,y-h,.024*h,h,c);
+  for(let n=0;n<17;n++){
+   const r=(n+1)/18,base=y-h+r*h*.89;
+   for(let sign of [-1,1]){
+    const w=sign*h*r*(.115+rnd()*.095);
+    fill('M'+x+' '+(base-.07*h)+'l'+w+' '+(.18*h)+'l'+(-w*.46)+' '+(-.05*h)+'l'+(w*.12)+' '+(.04*h)+'L'+x+' '+base+'Z',c);
+   }
+  }
+ }
+ function landmark(edge){
+  if(forest){
+   for(let x=0;x<241;x+=17)pine(x,edge(x)+12,Math.min(edge(x)-8,42+rnd()*144),rnd()>.45?ink:rock);
+   fill('M152 225V187L189 160L264 167L292 194V239Z',paper);
+   fill('M218 190H292V243L219 235Z',rock);
+   fill('M140 191L187 151H264L302 193H219L186 164L153 191Z',accent);
+   rect(245,139,12,22,ink);rect(185,197,15,31,ink);
+   for(let i=0;i<3;i++)rect(231+19*i,201,10,15,paper);
+   for(let x=302;x<405;x+=19)pine(x,edge(x)+33,43+rnd()*76,ink);
+  }else{
+   fill('M111 225V172H188L219 190V230Z',paper);
+   fill('M94 176L121 151H175L194 176Z',accent);
+   rect(136,186,12,22,ink);rect(119,183,8,12,rock);
+   fill('M164 226L182 92H218L239 242L206 232Z',paper);
+   fill('M205 95H218L239 242L211 232Z',mist);
+   fill('M178 122H223L228 155H173Z',accent);
+   fill('M171 179H230L236 209H166Z',accent);
+   for(let y of [108,162,213])rect(191,y,7,11,ink);
+   fill('M169 86H231L220 98H180Z',ink);rect(182,55,36,30,ink);rect(188,59,23,18,'#ffca63');rect(196,56,4,24,ink);
+   fill('M174 55L200 35L226 55Z',accent);rect(199,22,3,16,ink);disc(200,21,4,ink);
+   for(let x=169;x<=234;x+=10)rect(x,74,2,12,ink);rect(169,73,63,2,ink);
+   for(let k=0;k<56;k++)rect(203+rnd()*14,100+rnd()*115,6+rnd()*10,1,rock+'55');
+  }
+  if(!forest){
+   for(let [x,y,k] of [[334,68,1],[376,51,.72],[404,78,.5]]){
+    g.save();g.translate(x,y);g.scale(k,k);fill('M0 3Q9 -1 19 5Q25 -5 43 -6Q26 -1 20 10Q10 4 0 3Z',ink);g.restore();
+   }
+  }
+ }
+ // The unprinted part of the sky blends into the navigation paper.
+ for(let n=0;n<74;n++){
+  const x=rnd()*720,y=114+Math.cos(x/79)*19-rnd()*48;
+  rect(x,y,12+rnd()**2*102,rnd()*5+1,paper+'a5');
+ }
+ mountain([[0,125],[51,162],[114,155],[210,192],[280,154],[315,165],[404,113],[495,167],[563,109],[599,132],[687,84],[723,107]],mist,6);
+ mountain([[0,145],[63,163],[120,151],[174,179],[272,192],[328,170],[384,192],[481,152],[529,167],[583,129],[650,149],[721,115]],shore,5);
+ mountain([[0,177],[105,193],[219,221],[289,213],[373,226],[505,206],[601,192],[721,150]],rock,3);
+ if(forest)for(let x=0;x<727;x+=3)pine(x,226-58*(x/720)**3,12+rnd()*54,rock);
+ rect(0,221,720,149,sea);
+ for(let n=0;n<875;n++){
+  const x=rnd()*720,y=221+rnd()**1.4*150;
+  rect(x,y,2+65*rnd()**3,rnd()*2.6+.5,[ink+'8a',paper+'d0',mist+'bd',rock+'b9'][n%4]);
+ }
+ for(let z=0;z<3;z++){
+  const wave=x=>295+z*41+Math.sin(x*.023+z*3)*10+Math.cos(x*.01+1)*13-.0013*Math.max(0,x-489)**2;
+  let path='M0 '+wave(0);
+  for(let x=0;x<724;x+=2)path+='L'+x+' '+(wave(x)+rnd()*4);
+  fill(path+'L724 372H0Z',[shore,rock,ink][z]);line(path,paper,2.5);
+  for(let n=0;n<375;n++){
+   const x=rnd()*720,w=rnd()**2*37,y=wave(x)+38*rnd()**2;
+   line('M'+x+' '+y+'l'+w+' '+(wave(x+w)-wave(x)),n%3?ink+'84':paper+'cd',1+rnd());
+  }
+ }
+ // Foreground shale, dry strokes and white cut marks.
+ const edge=x=>196+x*.245+Math.sin(x*.035)*13+Math.cos(x*.077)*6+(x>262?57:0);
+ let crag='M0 373';
+ for(let x=0;x<500;x+=2)crag+='L'+x+' '+(edge(x)+rnd()*9);
+ fill(crag+'L531 373Z',ink);
+ for(let n=0;n<1050;n++){
+  const x=rnd()*460,y=edge(x)+rnd()**1.6*120,w=2+rnd()**3*49;
+  line('M'+x+' '+y+'l-'+w+' '+(w*(.23+Math.sin(x/100))),n%12?rock:paper+'bf',rnd()*3.5+.5);
+ }
+ landmark(edge);
+ grain();
+}
+function landscape(canvas,id){
+ const g=canvas.getContext('2d');let seed=37+id*59;
+ const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+ const stamp=(p,c)=>{g.fillStyle=c;g.fill(new Path2D(p))};
+ const stroke=(p,c,w=1)=>{g.lineWidth=w;g.strokeStyle=c;g.stroke(new Path2D(p))};
+ const rect=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
+ const ink=[['#c7e6f0','#7aafc6','#4587a5','#265587','#143664','#2b9da7','#fb642b'],['#f9dbad','#da9262','#b75f46','#854846','#422f4a','#b76042','#fc6423'],['#bce8d5','#74ba9d','#368576','#225760','#073942','#479878','#f28832']];
+ const [sky,far,rock,coast,deep,sea,rust]=ink[id%3];
+ const cream='#fff8de';
+ let skyInk=g.createLinearGradient(0,0,0,230);skyInk.addColorStop(0,sky);skyInk.addColorStop(1,cream);rect(0,0,900,380,skyInk);
+ // Small bands of cloud, sketched ridgelines and reflected light.
+ for(let n=0;n<85;n++){
+  const x=random()*880,y=120+Math.sin(x*.008)*31-37*random();
+  rect(x,y,10+random()*122,1+random()**4*8,'#fffdf1a1');
+ }
+ function ridge(x1,x2,fn,col,wobble){
+  g.beginPath();g.moveTo(x1,250);let offset=0;
+  for(let x=x1;x<=x2;x+=2){offset=offset*.85+(random()-.5)*wobble;g.lineTo(x,fn(x)+offset)}
+  g.lineTo(x2,255);g.closePath();g.fillStyle=col;g.fill();
+ }
+ ridge(0,900,x=>193-41*Math.cos(x/91+id)-18*Math.sin(x/41+2)-9*Math.sin(x/18),far,5);
+ ridge(405,900,x=>196-.13*(x-530)+26*Math.sin(x*.019+id)+10*Math.sin(x*.04),rock,6);
+ ridge(600,900,x=>239-(x-610)*.44+17*Math.cos(x*.039),coast,4);
+ ridge(0,335,x=>156+x*.26+14*Math.sin(x/30),coast,5);
+ for(let i=0;i<290;i++){
+  let x=790+random()*110,y=146+random()*82;
+  if(y>246-(x-610)*.44+17*Math.cos(x*.039))stroke('M'+x+' '+y+'l-9 13',deep+'88',1.3);
+ }
+ rect(0,228,900,152,sea);
+ for(let n=0;n<690;n++){
+  const x=random()*900,y=228+random()**1.7*152;
+  rect(x,y,2+random()**3*77,random()*3+.35,[cream+'bb',deep+'80','#fff7e655',sky+'95'][n%4]);
+ }
+ function boat(x,y,scale){
+  g.save();g.translate(x,y);g.scale(scale,scale);
+  stamp('M-124 -16L-40 -13L-16 -31H118L91 1H-106Z',deep);
+  stamp('M-123 -17L-34 -17L-11 -34H119L110 -19L61 -10H-109Z',rust);
+  stamp('M-61 -18V-44H-33V-64H20L30 -46H55V-34H-11L-32 -18Z',cream);
+  rect(-39,-67,62,4,deep);rect(-10,-89,3,23,deep);rect(-21,-81,25,3,deep);rect(-1,-51,10,5,rock);
+  rect(-54,-61,11,17,rust);rect(-54,-64,11,4,deep);
+  for(let i=0;i<5;i++)rect(-29+i*10,-60,7,7,deep);
+  for(let i=0;i<6;i++)rect(-52+i*10,-40,6,6,coast);
+  stroke('M-106 -17L-104 -59H-96L-74 -19M-102 -58L-117 -26M-103 -48L-79 -31M15 -65L75 -34M84 -35L84 -48',deep,2);
+  stamp('M-9 -89l25 4 -25 4Z',rust);rect(25,-20,57,2,cream);
+  for(let i=0;i<50;i++)rect(90-random()*310,random()*12,random()*54,2,cream+'de');
+  g.restore();
+ }
+ if(id===1){
+  stamp('M603 256L731 255L708 271H619Z',deep);
+  rect(677,128,3,128,deep);
+  stamp('M671 134L607 242L671 248Z',cream);stamp('M686 161Q726 193 726 245H685Z',rust);
+  stroke('M615 239L666 156V243Z',far,2);
+  for(let n=0;n<43;n++)rect(594+random()*125,272+random()*12,2+random()*61,1.6,cream+'c8');
+ }else if(id===2){
+  for(let i=0;i<34;i++){
+   const x=690+random()*220,y=250-(x-675)*.18,h=50+random()*85;
+   for(let z=1;z<10;z++){
+    const r=z/10,w=h*r*.23;
+    stamp('M'+x+' '+(y-h*(1-r)-35)+'l'+w+' 38l-'+(w*2)+' 2Z',i%3?deep:coast);
+   }
+  }
+  boat(532,270,.7);
+ }else boat(625,269,1);
+ for(let layer=0;layer<4;layer++){
+  const y0=287+layer*31,phase=layer*3.7;
+  const wave=x=>y0+16*Math.cos(phase+x*.011)+8*Math.cos(x*.019+phase)+2*Math.sin(x*.042)-.0013*Math.max(0,266-x)**2;
+  let p='M0 '+wave(0);for(let x=0;x<=902;x+=2)p+='L'+x+' '+(wave(x)+random()*3);
+  stamp(p+'L904 381H0Z',[rock,sea,coast,deep][layer]);stroke(p,layer%2?sky:cream,2.1);
+  for(let k=0;k<420;k++){
+   const x=random()*900,y=wave(x)+random()**1.8*32,w=random()**2*30;
+   stroke('M'+x+' '+y+'l'+w+' '+(wave(x+w)-wave(x)),k%2?deep+'7a':cream+'98',1.3);
+  }
+ }
+ const pixels=g.getImageData(0,0,900,380),data=pixels.data;
+ for(let k=0;k<data.length;k+=4){const noise=(random()-.5)*22;for(let n=0;n<3;n++)data[k+n]+=noise}
+ g.putImageData(pixels,0,0);
+}
+document.addEventListener('DOMContentLoaded', () => {
+const narrow = matchMedia('(max-width:980px)'), drawer = matchMedia('(max-width:780px)');
+const modal = $('dialog'), app = $('#app');
+const roles = {owner:'库主',editor:'编辑者',viewer:'阅读者'};
+const names = {owner:'林知远',editor:'陈澄',viewer:'沈云岚'};
+const outcomes = {ok:'正常移除',conflict:'版本冲突',unknown:'回执不明',failed:'写入失败',revoked:'编辑者失权'};
+const seed = [
+ {id:'carbon', name:'海洋碳循环原理.pdf', art:0, v:3, loc:'第 24 页', date:'12 月 10 日',
+  section:'2.1 海洋碳汇的形成', text:'当海洋吸收的碳多于释放的碳时，就形成了海洋碳汇。溶解度泵和生物泵是向深海输送碳的两条主要路径。'},
+ {id:'physics', name:'物理海洋学讲义.pdf', art:1, v:2, loc:'第 56 页', date:'12 月 8 日',
+  section:'4.3 温度与气体溶解度', text:'相同条件下，低温海水能溶解更多二氧化碳。在高纬度海区，表层海水冷却后密度增加，下沉时将溶解的无机碳带入深海。'},
+ {id:'biology', name:'海洋生态学笔记（秋季近岸观测与采样记录）.docx', art:2, v:1, loc:'第 3 段', date:'12 月 6 日',
+  section:'3.2 生物泵与颗粒沉降', text:'浮游植物通过光合作用把无机碳转化为有机物。部分有机颗粒沉降到深层，在分解过程中重新释放无机碳。'}
+];
+const prints = new Map();
+const canvasOK = !!document.createElement('canvas').getContext('2d');
+let art = canvasOK, theme = 'atlas', docs, role, outcome, selected, detail, menu, savedTop;
+let phase, notice, pending, proposal, sequence = 0;
+const receipts = new Map();
+const active = () => docs.filter(d => d.active);
+const find = id => active().find(d => d.id === id);
+const writer = () => role === 'owner' || role === 'editor';
+// An omitted field follows the active catalogue. An empty array never does.
+const scope = () => selected === null ? {kb_id:'ocean'} : {kb_id:'ocean',document_ids:[...selected]};
+const picks = () => active().filter(d => selected === null || selected.has(d.id));
+const btn = (key,label,cls='',attrs='') => `<button data-a="${key}" class="${cls}" ${attrs}>${label}</button>`;
+const tool = (key,glyph,label) => btn(key,icon(glyph),'tool',`title="${label}" aria-label="${label}"`);
+const focus = key => $(`[data-a="${key}"]`)?.focus();
+const scene = id => `<canvas aria-hidden="true" width="720" height="370" data-scene="${id}"></canvas>`;
+const cover = d => art ? `<canvas aria-hidden="true" width="900" height="380" data-print="${d.art}"></canvas>` : '';
+const jacket = d => art ? btn('proof:'+d.id,cover(d),'jacket-action',`aria-label="预览封皮，${d.name}" title="预览封皮"`) : '';
+function paint(root){
+ if (!canvasOK) return;
+ for (const canvas of root.querySelectorAll('canvas')) {
+  const key = canvas.dataset.scene || canvas.dataset.print;
+  if (!prints.has(key)) {
+   const source = canvas.cloneNode();
+   if (canvas.dataset.scene) frontispiece(source,key);
+   else landscape(source,Number(key));
+   prints.set(key,source);
+  }
+  canvas.getContext('2d').drawImage(prints.get(key),0,0);
+ }
+}
+function reset(){
+ docs = seed.map(d => ({...d,active:true}));
+ receipts.clear();
+ pending = proposal = selected = null;
+ phase = 'ready'; role = 'owner'; outcome = 'ok'; notice = '';
+ menu = false; savedTop = 0;
+ detail = narrow.matches ? null : docs[0].id;
+ render();
+}
+function rail(){
+ const blocked = phase !== 'ready';
+ return `<aside class="rail" aria-label="主导航" ${drawer.matches && !menu?'inert':''}>
+  <div class="identity row">${logotype()}${wordmark}${drawer.matches?tool('menu','X','收起侧栏'):''}</div>
+  <nav>${blocked?'':btn('home',icon('LibraryBig')+'知识库管理','','aria-current="page"')+
+   btn('ask',icon('MessagesSquare')+'智能问答')+'<small class="caption row">我的知识库</small>'+
+   btn('home',icon('Waves')+`<b class="grow">海洋科学</b><small>${roles[role]}</small>`,'library')}</nav>
+  ${art?scene(theme):''}
+  ${btn('account',`<span class="avatar">${names[role][0]}</span><span class="grow"><b>${names[role]}</b><small>离线样稿 · 合成数据</small></span>${icon('Settings')}`,'user',`aria-label="看稿设置" ${pending?'disabled':''}`)}
+ </aside>${menu?'<div data-a="menu" class="shade"></div>':''}`;
+}
+function bar(){
+ return `<header class="bar"><div class="row">${drawer.matches?tool('menu','Menu','打开侧栏'):''}<strong>知识库管理</strong></div>
+  <div class="row">${btn('demo','<small>移除 V1 ·</small> 看稿'+icon('ChevronDown',14),'demo',pending?'disabled':'')}
+  <span class="rule"></span>${tool('palette','Palette','切换工作区外观')}</div></header>`;
+}
+function entry(d){
+ const title = `<span class="grow"><b>${d.name}</b><span class="meta">v${d.v} · ${d.date}</span></span>`;
+ return `<div class="entry"><label class="pick"><input type="checkbox" value="${d.id}" aria-label="选择 ${d.name}"></label>
+  ${jacket(d)||icon('FileText',20)}${btn('read:'+d.id,title+`<small class="row good">${icon('CircleCheck',14)}已发布</small>`+icon('ChevronRight',16),
+   'read-doc',`aria-current="${d.id===detail}"`)}</div>`;
+}
+function catalogue(){
+ const files = active();
+ return `<section class="page"><div class="container">
+  <div class="title row spread"><div><h1>海洋科学</h1><p class="row">${roles[role]} · ${files.length} 份文档</p></div>
+   ${btn('ask',icon('MessagesSquare')+'进入问答','primary')}</div>
+  <div class="tabs"><b>文档</b></div>${notice}
+  ${files.length?`<div class="selection" role="group" aria-label="问答范围"><label><input type="checkbox" id="all">全选</label>
+    <span class="rule"></span><span id="count" role="status"></span>${btn('clear','清除选择','link')}</div>
+    <section class="catalogue" aria-label="已发布文档">${files.map(entry).join('')}</section>`:
+   `<div class="message" tabindex="-1">${icon('FolderOpen',30)}<h2>暂无已发布文档</h2><p>当前问答没有库内依据。</p></div>`}
+ </div></section>`;
+}
+function paper(d){
+ return `<article class="paper"><h3>${d.name}</h3><div class="meta spread">v${d.v} · ${d.loc}<span>提取文本 · 节选</span></div>
+  <b>${d.section}</b><p>${d.text}</p></article>`;
+}
+function inspector(d){
+ const back = narrow.matches ? btn('backDocs',icon('ArrowLeft')+'返回目录','link') : tool('backDocs','X','关闭文档详情');
+ return `<aside class="inspector" aria-label="文档详情"><div class="detail"><div class="row spread"><h2>文档详情</h2>${back}</div>
+  ${narrow.matches?notice:''}<div class="folio">${jacket(d)}${paper(d)}</div>
+  <div class="row spread">${btn('preview',icon('BookOpenText',16)+'查看原文','link')}<small class="row">${icon('CircleCheck',14)}当前版本 · v${d.v}</small></div>
+  <label class="include"><input type="checkbox" id="include" value="${d.id}">用于本次问答</label>
+  ${writer()?`<div class="manage">${btn('remove',icon('FileMinus')+'从知识库移除','link warn')}</div>`:''}
+ </div></aside>`;
+}
+function updatePicks(){
+ const chosen = picks(), total = active().length;
+ for (const box of $$('.pick input,#include')) box.checked = chosen.some(d => d.id === box.value);
+ if (!$('#all')) return;
+ $('#all').checked = chosen.length === total;
+ $('#all').indeterminate = chosen.length > 0 && chosen.length < total;
+ $('#count').textContent = chosen.length ? `问答已选 ${chosen.length} / ${total} 份` : '本次问答不检索文档';
+ $('[data-a=clear]').disabled = !chosen.length;
+}
+function status(){
+ const states = {
+  sending:['正在移除文档','正在核对权限和当前版本。'], checking:['正在核对结果','正在读取这次操作的回执。'],
+  unknown:['移除结果未确认','未收到回执，请先核对结果。'], revoked:['访问权限已撤销','此知识库的资料和相关会话已隐藏。']
+ };
+ const [title,text] = states[phase];
+ return `<section class="message" role="status" tabindex="-1" aria-busy="${['sending','checking'].includes(phase)}" data-operation="${pending?.number??''}">
+  ${phase==='revoked'?icon('ShieldAlert',30):''}
+  <h2>${title}</h2><p>${text}</p>${phase==='unknown'?btn('check','核对结果','primary'):''}</section>`;
+}
+function render(key){
+ const d = find(detail), single = narrow.matches || !d;
+ const body = phase !== 'ready' ? status() : `<div class="workspace ${single?'solo':''}">
+  ${narrow.matches&&d?'':catalogue()}${d?inspector(d):''}</div>`;
+ app.innerHTML = rail()+`<main ${menu?'inert':''}>${bar()}${body}</main>`;
+ if ($('.page')) $('.page').scrollTop = savedTop;
+ if (phase === 'ready') updatePicks();
+ paint(app);
+ if (key) focus(key);
+}
+function open(title,html){
+ modal.innerHTML = `<header class="row spread"><h2 id="dialogTitle">${title}</h2>${tool('close','X','关闭')}</header><div class="inside">${html}</div>`;
+ paint(modal);
+ modal.showModal();
+}
+function close(){
+ const appearance = !!modal.querySelector('#illustrated');
+ modal.close();
+ modal.replaceChildren();
+ proposal = null;
+ if (appearance) focus('palette');
+}
+function palette(){
+ const sample = (id,name) => btn('theme:'+id,(canvasOK?scene(id):'')+name,'',`aria-pressed="${id===theme}"`);
+ open('工作区外观',`<div class="options"><div class="looks">${sample('atlas','海图蓝')}${sample('pine','松墨绿')}</div>
+  <label class="spread">手绘插图<input id="illustrated" type="checkbox" role="switch" ${art?'checked':''} ${canvasOK?'':'disabled'}></label></div>`);
+}
+function demo(){
+ if (phase === 'revoked') return open('离线看稿 · V1',`<p>示例编辑者的访问权限已撤销。</p>
+  <div class="actions">${btn('close','返回','btn')}${btn('reset','重置示例','primary')}</div>`);
+ const options = (items,value) => Object.entries(items).map(([key,label])=>`<option value="${key}" ${key===value?'selected':''}>${label}</option>`).join('');
+ open('离线看稿 · V1',`<div class="options">
+  <label class="spread">示例身份<select id="role">${options(roles,role)}</select></label>
+  <label class="spread">下次移除<select id="outcome">${options(outcomes,outcome)}</select></label>
+  <small>合成数据，刷新页面即可复原。</small></div>
+  <div class="actions">${btn('reset','重置示例','link')}${btn('close','取消','btn')}${btn('apply','应用','primary')}</div>`);
+ $('#outcome').disabled = !writer();
+}
+function ask(){
+ const request = scope();
+ const sources = active().filter(d => !request.document_ids || request.document_ids.includes(d.id));
+ const items = sources.map(d => `<li>${d.name} · v${d.v}</li>`).join('');
+ const history = find('carbon')?.v === 3 ? '海洋碳汇的形成 · v3' : '来源版本已失效，相关会话暂不可访问。';
+ open('本次问答',`<div class="scope">${items?`<h3>问答范围 · ${sources.length} 份</h3><ul>${items}</ul>`:
+  '<h3>通用知识</h3><p>本次不检索文档，回答不含库内依据。</p>'}</div>
+  <div class="history"><small>历史会话</small><p>${history}</p></div>
+  <div class="actions">${btn('close','返回目录','btn')}</div>`);
+ modal.querySelector('.scope').dataset.request = JSON.stringify(request);
+}
+function propose(d){
+ if (!d || !writer()) return;
+ proposal = {id:d.id, expected:d.v, actor:role};
+ open('从知识库移除这份文档？',`<div class="target row">${cover(d)}<div class="grow"><b>${d.name}</b><small>海洋科学 · 当前版本 v${d.v}</small></div></div>
+  <p>移除后，所有成员都无法再从本库检索这份文档。依赖此版本的旧会话将暂不可访问。</p>
+  <p>底层文件和审计数据仍会保留。</p>
+  <div class="actions">${btn('close','取消','btn','autofocus')}${btn('confirm','确认移除','danger')}</div>`);
+}
+
+// The synthetic write and the read-only receipt lookup are separate operations.
+function commit(op){
+ const d = find(op.id);
+ if (op.outcome === 'revoked' || role !== op.actor || !writer()) return 'revoked';
+ if (op.outcome === 'failed') return 'failed';
+ if (op.outcome === 'conflict' && d) {
+  d.v++;
+  d.date = '12 月 15 日';
+  d.text = '修订记录已补充近岸观测的时间范围。本节仅比较同一季节、同一站位的样本。';
+ }
+ if (!d || d.v !== op.expected) return 'conflict';
+ d.active = false;
+ receipts.set(op.number,{id:d.id,v:d.v,actor:op.actor});
+ return op.outcome === 'unknown' ? 'unknown' : 'removed';
+}
+function settle(op,result){
+ if (pending !== op) return;
+ if (result === 'unknown') {
+  phase = result;
+  render('check');
+  return;
+ }
+ pending = null;
+ if (result === 'revoked') {
+  phase = result; detail = selected = null; notice = '';
+  prints.clear();
+  render();
+  $('.message').focus();
+  return;
+ }
+ phase = 'ready';
+ if (result === 'removed') {
+  selected?.delete(op.id);
+  const next = active()[Math.min(op.index,active().length-1)];
+  detail = narrow.matches ? null : next?.id;
+  notice = `<p role="status" class="notice good" data-operation="${op.number}">已移除 v${op.expected}，后续问答不再检索此版本。</p>`;
+  render(next?'read:'+next.id:null);
+  if (!next) $('.message').focus();
+ } else {
+  const current = find(op.id);
+  const msg = !current ? '原版本已不可用，请核对目录。' : result === 'conflict' ?
+   `版本已变化，未执行移除。请核对当前版本 v${current.v} 后重新确认。` : '移除失败，原版本仍可用。请稍后重试。';
+  notice = `<p role="alert" class="notice warn" tabindex="-1">${msg}</p>`;
+  render();
+  $('.notice').focus();
+ }
+}
+function submit(){
+ if (!proposal || pending || !writer()) return;
+ const op = {...proposal,number:++sequence,outcome,index:active().findIndex(d=>d.id===proposal.id)};
+ close();
+ pending = op; phase = 'sending'; outcome = 'ok'; notice = '';
+ render();
+ $('.message').focus();
+ setTimeout(() => { if (pending === op) settle(op,commit(op)); },520);
+}
+function check(){
+ const op = pending;
+ phase = 'checking';
+ render();
+ setTimeout(() => {
+  const r = receipts.get(op.number);
+  const match = r && r.id === op.id && r.v === op.expected && r.actor === role;
+  settle(op,match?'removed':'unknown');
+ },360);
+}
+function go(key){
+ const [action,id] = key.split(':');
+ if (action === 'close') return close();
+ if (action === 'check' && phase === 'unknown') return check();
+ if (action === 'menu') {
+  menu = !menu;
+  render();
+  $(menu?'.rail button':'.bar button').focus();
+  return;
+ }
+ if (action === 'palette') return palette();
+ if (action === 'theme') {
+  document.documentElement.dataset.look = theme = id;
+  close(); render('palette'); return;
+ }
+ if (pending) return;
+ if (menu) { menu = false; render('menu'); }
+ if (action === 'demo' || action === 'account') return demo();
+ if (action === 'reset') { close(); reset(); focus('demo'); return; }
+ if (phase !== 'ready') return;
+ if (action === 'apply') {
+  const nextRole = $('#role').value;
+  if (nextRole !== role) selected = null;
+  role = nextRole; outcome = writer()?$('#outcome').value:'ok';
+  notice = '';
+  detail = narrow.matches ? null : (find(detail)||active()[0])?.id;
+  close(); render('demo'); return;
+ }
+ const d = find(detail);
+ switch(action){
+  case 'clear': selected = new Set(); updatePicks(); $('#all').focus({preventScroll:true}); break;
+  case 'read': detail = id; notice = ''; render(narrow.matches?'backDocs':key); break;
+  case 'backDocs': detail = null; render('read:'+d.id); break;
+  case 'home': detail = null; savedTop = 0; render(); $('#all')?.focus(); break;
+  case 'ask': ask(); break;
+  case 'preview': open('原文预览',paper(d)); break;
+  case 'proof': open(find(id).name,cover(find(id))+`<small>装饰封皮 · v${find(id).v}</small>`); break;
+  case 'remove': propose(d); break;
+  case 'confirm': submit(); break;
+ }
+}
+document.addEventListener('click',e => {
+ const control = e.target.closest('[data-a]');
+ if (!control || control.disabled) return;
+ if ($('.page')) savedTop = $('.page').scrollTop;
+ go(control.dataset.a);
+});
+document.addEventListener('change',({target:t}) => {
+ if (t.id === 'role') {
+  $('#outcome').disabled = t.value === 'viewer';
+  $('#outcome').value = 'ok';
+ } else if (t.id === 'outcome') {
+  if (t.value === 'revoked') $('#role').value = 'editor';
+ } else if (t.id === 'illustrated') {
+  art = t.checked; render();
+ } else if (t.type === 'checkbox' && phase === 'ready') {
+  if (t.id === 'all') selected = t.checked ? null : new Set();
+  else {
+   selected = new Set(picks().map(d => d.id));
+   if (t.checked) selected.add(t.value); else selected.delete(t.value);
+  }
+  updatePicks();
+ }
+});
+modal.addEventListener('cancel',e => { e.preventDefault(); close(); });
+document.addEventListener('keydown',e => {
+ if (e.key !== 'Escape' || modal.open) return;
+ if (menu) go('menu');
+ else if (phase === 'ready' && detail) go('backDocs');
+});
+for (const media of [narrow,drawer]) media.addEventListener('change',()=>{ menu=false; render(); });
+reset();
+});
+</script>
+</head>
+<body>
+<div id="app"></div>
+<dialog aria-labelledby="dialogTitle"></dialog>
+</body>
+</html>
