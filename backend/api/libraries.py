@@ -31,6 +31,8 @@ async def _operation(request):
     try:
         async with service.operation(request.state.login_token, actor) as sql:
             yield sql, actor
+    except HTTPException:
+        raise
     except service.NotSignedIn:
         raise HTTPException(401, 'authentication_required') from None
     except service.Unavailable:
@@ -67,7 +69,10 @@ async def members(request: Request, kb_id: str):
 @router.put('/{kb_id}/members')
 async def set_member(request: Request, kb_id: str, body: Member):
     async with _operation(request) as (sql, actor):
-        return await service.set_member(sql, actor, kb_id, **body.model_dump())
+        saved = await service.set_member(sql, actor, kb_id, **body.model_dump())
+        if body.member_id and body.role == 'viewer':
+            interrupt_member(request, body.member_id)
+        return saved
 
 
 @router.delete('/{kb_id}/members/{member_id}', status_code=204)

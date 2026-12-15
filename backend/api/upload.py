@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
+from hashlib import sha256
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,7 @@ class _StagedFile:
     path: str | None = None
     error: str | None = None
     skipped: bool = False
+    digest: str | None = None
 
     async def cleanup(self):
         if self.path is None:
@@ -56,7 +58,7 @@ class _StagedFile:
                 logger.warning("上传暂存文件清理失败: %s", type(exc).__name__)
 
 
-async def _stage(file: UploadFile) -> _StagedFile:
+async def _stage(file: UploadFile, *, checksum=False) -> _StagedFile:
     item = _StagedFile(file.filename or "")
     ext = Path(item.filename).suffix.lower()
     if ext not in SUPPORTED_UPLOAD_TYPES:
@@ -72,6 +74,8 @@ async def _stage(file: UploadFile) -> _StagedFile:
             item.error = "文件过大，上限 10MB"
             return item
 
+        if checksum:
+            item.digest = await asyncio.to_thread(lambda: sha256(content).hexdigest())
         # 取消等待不会中止写盘线程。保留任务，取回迟到的路径再传播取消。
         writer = asyncio.create_task(asyncio.to_thread(write_temp_file, content, ext))
         try:

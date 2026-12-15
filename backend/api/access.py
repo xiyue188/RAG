@@ -237,7 +237,9 @@ def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = Fa
 
     if origin is not None:
         from backend.api.libraries import router as library_router
+        from backend.api.library_documents import router as documents_router
         app.include_router(library_router, prefix=_PREFIX)
+        app.include_router(documents_router, prefix=_PREFIX)
         app.include_router(auth_router(origin, allow_local_http=allow_local_http), prefix=_PREFIX)
     app.include_router(routes.router, prefix=_PREFIX, tags=['REST API'])
     app.include_router(sse.post_router if origin else sse.router, prefix=_PREFIX, tags=['SSE Stream'])
