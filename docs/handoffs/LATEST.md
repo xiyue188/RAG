@@ -1,8 +1,8 @@
-# 交接 · 2026-12-15 · M3A-08 本地验收通过
+# 交接 · 2026-12-15 · 成员核验 V1 本地验收通过
 
 [当前队列](../../STATUS.md) · [文档详规](../plans/M3A-08-documents.md) · [联合审查](../reviews/2026-12-15-M3A-08.md) · [版本发布](../decisions/ADR-007-document-publication.md) · [库授权](../decisions/ADR-009-library-scope.md)。
 
-下一项为 [M3B-09 直接问答运行记录](../plans/M3B-09-run-lifecycle.md)，方案待确认。独立的[成员核验 V1](../prototypes/DeepBlue-Brain-member-confirmation-v1.html) 仅为离线样稿。正式成员仍用唯一登录名定位，按账号 ID 持有授权。新增核验交互按[项目约定](../../AGENTS.md)等所有者确认后同步实施前后端。已验收单元按授权由助手快进并推送 GitHub 主线。
+下一项为已批准的 [M3B-09 直接问答运行记录](../plans/M3B-09-run-lifecycle.md)。[成员核验 V1](../reviews/2026-12-15-MC1.md)已同步实施。本人在账号入口复制编号，库主凭登录名和编号新增。移除重加更换授权代次。旧版客户端需更新。
 
 ## 复现与边界
 

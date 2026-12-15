@@ -1,6 +1,6 @@
 # M3A-07-MC1 · 成员核验 V1
 
-2026-12-15 · **待看稿** · 基线 `ee5cb82`。[离线小样](../prototypes/DeepBlue-Brain-member-confirmation-v1.html) 只用合成资料。按[确认关卡](PROTOCOL.md#界面确认关卡)，请审本人账号、库主添加、失败恢复及窄屏。正式实施未授权，08 队列不变。
+2026-12-15 · **正式接入，隔离验收通过** · 所有者已确认[成员核验 V1](../prototypes/DeepBlue-Brain-member-confirmation-v1.html)，授权从 `f1bd09b` 接入本人账号、库主添加、失败恢复与窄屏。原样稿基线 `ee5cb82`。复用 `/auth/me`，无需另建账号目录或迁移。接口和客户端同批发布。[复审与验证](../reviews/2026-12-15-MC1.md)覆盖账号并发、失权与丢回执。下文保留原设计与样稿阶段记录。
 
 ## 要防的误加
 

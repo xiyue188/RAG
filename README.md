@@ -286,12 +286,14 @@ if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 -
 
 正式 Vue 已接入知识库。登录后选择「知识库管理」，新建或打开库。所有者和编辑者可上传文件，在「处理记录」查看自己的结果。发布后打开原文预览，选定文档再进入问答。阅读、对照和分析使用同一次回答。新库初始为空，单机资料保持原归属。每份上限 10 MiB，支持文本 PDF、DOCX 正文与表格、UTF-8 的 MD/TXT。PDF 每页都需要文字层，未集成 OCR。
 
-同名替换要确认当前版本。失败时旧版仍可问答，重新选择同名修正稿会生成关联的新任务。回执中断时先核对结果。个人任务不会随退出登录取消，失去写权限将终止未发布任务。当前只支持单进程，重启后未完成的账号任务需要重新选文件。预览最多返回 100 个片段或 12,000 个字符，封皮独立于原件。迁移头为 `f30913dfad3e`，仅在隔离库按前文升级。
+同名替换要确认当前版本。失败时旧版仍可问答，重新选择同名修正稿会生成关联的新任务。「清空」只取消本次问答的文档勾选，预览和文件继续保留，点「全选」可恢复全库范围。账号版尚未提供文档移除或物理删除。回执中断时先核对结果。个人任务不会随退出登录取消，失去写权限将终止未发布任务。当前只支持单进程，重启后未完成的账号任务需要重新选文件。预览最多返回 100 个片段或 12,000 个字符，封皮独立于原件。迁移头为 `f30913dfad3e`，仅在隔离库按前文升级。
+
+添加成员前，请对方点侧栏底部账号，在「我的账号」中复制当前登录名和完整账号编号，经双方确认的渠道提供给库主。库主从「成员」进入「添加成员」，默认授予阅读权限。编号用于防止单项误填，两项信息同时指向错误账号时仍可能误加。确认对方身份和分享意愿后再授权。不要发送口令或登录凭据。
 
 | 任务 | `/api/v1` 下的接口与约束 |
 |---|---|
 | 列库、建库 | `GET /libraries`，`POST /libraries` 收 `name`。建库人是固定 Owner。 |
-| 维护成员 | Owner 用 `GET /libraries/{kb_id}/members` 查成员。`PUT` 同路径传已有 `username` 和 `role`，取 `editor` 或 `viewer`。调整角色另带原 `member_id`。`DELETE /libraries/{kb_id}/members/{member_id}` 移除一次授权。409 先刷新再决定是否重试。 |
+| 维护成员 | Owner 用 `GET /libraries/{kb_id}/members` 查成员。`PUT` 同路径传 `username`、`role`（`editor` 或 `viewer`）与一个标识。新增只带对方 `account_id`，改角色只带原 `member_id`。两项标识同时传、缺失或为空都拒绝。`DELETE /libraries/{kb_id}/members/{member_id}` 移除一次授权。409 或回执中断时先读名单核对。 |
 | 上传与核对 | `POST /libraries/{kb_id}/uploads` 接收 multipart `file` 和 UUID `operation_id`，替换另带 `document_id` 与 `expected_version`，重试带 `retry_of`。202 表示已受理。`GET /libraries/{kb_id}/tasks` 可按 `operation_id` 查询，`/tasks/{task_id}` 查单次任务。 |
 | 文件预览 | `GET /libraries/{kb_id}/documents/{document_id}/versions/{version_id}/preview` 仅返回当前版提取文字。以上上传、任务及预览接口的非库主请求均须带 `X-Library-Member`，值为当前 `member_id`。 |
 | 查目录与提问 | `GET /libraries/{kb_id}/documents` 只列已发布版本。`POST /chat/message` 和 `/chat/stream` 携带 `question`、`kb_id`。省略 `document_ids` 取全库已发布版本，数组只选指定文档，`[]` 表示无文档依据。变更范围需新建问答。 |

@@ -8,7 +8,7 @@
 
 ## 下一步：唯一当前队列
 
-**M3B-09 待方案确认与实施授权**。[可信问答运行详规](docs/plans/M3B-09-run-lifecycle.md) 从已有成功路径扩展到失败、取消和未知的可回查记录。独立的[成员核验 V1](docs/prototypes/DeepBlue-Brain-member-confirmation-v1.html)待看稿，[三案与验证](docs/plans/M3A-07-member-confirmation.md)记录正式接口尚未切换。真实资料归属迁移需另行批准。
+**M3B-09 方案 B 已获授权**。[当前详规](docs/plans/M3B-09-run-lifecycle.md)先登记运行再确认终态和受限读回。[成员核验 V1 已验收](docs/reviews/2026-12-15-MC1.md)。真实资料归属迁移需另行批准。
 
 所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 
