@@ -59,8 +59,8 @@ async def test_document_selection_and_saved_scope(db, pipeline):
         doc, version = await document(db, first)
         _, appendix = await document(db, first, '附录.pdf')
         other, _ = await document(db, second)
-        await grant(alice, first)
-        await grant(alice, second)
+        await grant(alice, first, bob)
+        await grant(alice, second, bob)
         payload = {'kb_id': first, 'question':'核对资料'}
         for values, expected in (([doc, other],404), ([other],404), ([doc,doc],422), (None,422)):
             r = await bob.post(CHAT + 'message', json={**payload, 'document_ids':values})
@@ -103,13 +103,13 @@ async def test_incomplete_scope_inputs_do_not_expand_to_whole_library(db, pipeli
 async def test_revocation_remains_effective_after_restart_and_rejoining(db, pipeline, monkeypatch):
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         payload = {'kb_id':kb, 'question':'问答'}
         r = await bob.post(CHAT + 'message', json=payload)
         assert r.status_code == 200, r.text
         sid = r.json()['session_id']
-        await grant(alice, kb, 'editor', member_id=member)
+        await grant(alice, kb, bob, 'editor', member_id=member)
         payload['session_id'] = sid
         assert (await bob.post(CHAT + 'message', json=payload)).status_code == 200
         await db.dispose_engine()
@@ -123,7 +123,7 @@ async def test_revocation_remains_effective_after_restart_and_rejoining(db, pipe
             await chat.get_chat_service().get_session_history(sid, owner_id=owner_id)
         for rejoin in (False, True):
             if rejoin:
-                await grant(alice, kb)
+                await grant(alice, kb, bob)
             assert (await bob.get(history)).status_code == 404
             for path in ('message', 'stream'):
                 r = await bob.post(CHAT + path, json=payload)
@@ -135,7 +135,7 @@ async def test_revocation_remains_effective_after_restart_and_rejoining(db, pipe
 async def test_grant_lost_before_final_delivery(db, pipeline, monkeypatch, path):
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         service = chat.get_chat_service()
         original = service.answer_stream
@@ -160,7 +160,7 @@ async def test_grant_lost_before_final_delivery(db, pipeline, monkeypatch, path)
 async def test_revoke_while_generating(db, pipeline, monkeypatch, point):
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         method = 'retrieval_snapshot' if point == 'retrieval' else '_persist_run_async'
         original = getattr(chat, method)
@@ -185,7 +185,7 @@ async def test_removal_at_last_lookup_suppresses_delivery(db, pipeline, monkeypa
     from backend.api import access
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         payload = {'kb_id': kb, 'question': '旧记录'}
         sid = (await bob.post(CHAT + 'message', json=payload)).json()['session_id']
@@ -230,7 +230,7 @@ async def test_removal_during_send_can_retry_after_disconnect(db, pipeline, path
         await sign_in(alice, 'alice')
         await sign_in(bob, 'bob')
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         payload = {'kb_id': kb, 'question': '旧记录'}
         sid = (await bob.post(CHAT + 'message', json=payload)).json()['session_id']
@@ -263,7 +263,7 @@ async def test_removal_during_send_can_retry_after_disconnect(db, pipeline, path
 async def test_stop_before_next_progress_event(db, pipeline, monkeypatch, point):
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         data = {'kb_id': kb, 'question': '海岸笔记', 'enable_hybrid': False, 'enable_rerank': True}
         sid = (await bob.post(CHAT + 'message', json=data)).json()['session_id']
@@ -289,7 +289,7 @@ async def test_model_retry_requires_current_grant(db, pipeline):
     loop = asyncio.get_running_loop()
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         calls = []
 
@@ -335,7 +335,7 @@ async def test_direct_follow_up_requires_the_original_selection(db, pipeline):
 async def test_remove_before_clear_transaction_preserves_chat(db, pipeline, monkeypatch):
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         reply = await bob.post(CHAT + 'message', json={'kb_id': kb, 'question': '记录'})
         sid = reply.json()['session_id']
         instance = chat.get_chat_service()
@@ -356,7 +356,7 @@ async def test_failed_removal_rechecks_authoritative_grant(db, pipeline, monkeyp
     from backend.services import libraries
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         await document(db, kb)
         instance = chat.get_chat_service()
         original = instance.answer_stream

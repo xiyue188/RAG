@@ -22,7 +22,7 @@ async def test_preview_is_bound_to_current_version_and_grant(db, queue):
         path = f"{base}/{doc['document_id']}/versions/{doc['version_id']}/preview"
         assert (await owner.get(path.replace(kb, other))).status_code == 404
         assert (await reader.get(path)).status_code == 404
-        member = await grant(owner, kb)
+        member = await grant(owner, kb, reader)
         headers = {'X-Library-Member': member}
         preview = await reader.get(path, headers=headers)
         assert preview.headers['cache-control'] == 'no-store'
@@ -63,7 +63,7 @@ async def test_pdf_positions_and_scanned_replacement(db, queue, tmp_path):
 async def test_revocation_during_preview_discards_extracted_content(db, queue, monkeypatch):
     async with accounts() as (owner, reader):
         kb = await create(owner)
-        member = await grant(owner, kb)
+        member = await grant(owner, kb, reader)
         base = f'{LIBS}/{kb}'
         await submit(owner, kb, b'never delivered')
         await finish(queue)

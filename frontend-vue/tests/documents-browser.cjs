@@ -117,8 +117,9 @@ async function createLibrary(owner) {
   return (await response.json()).kb_id;
 }
 
-async function grant(owner, base, username, role) {
-  const response = await owner.request.put(base + '/members', { headers:{Origin:origin}, data:{username, role} });
+async function grant(owner, base, target, role) {
+  const {username, id:account_id} = await get(target, origin + '/api/v1/auth/me');
+  const response = await owner.request.put(base + '/members', { headers:{Origin:origin}, data:{username, account_id, role} });
   assert.equal(response.status(), 200);
   const member = await response.json();
   assert.equal(member.role, role);
@@ -300,10 +301,10 @@ async function exercise(browser, releaseEmbedding) {
   const owner = await account(browser, 'alice', 1440, 900);
   const kb = await createLibrary(owner);
   const base = origin + '/api/v1/libraries/' + kb;
-  const writer = await grant(owner, base, 'bob', 'editor');
-  const reader = await grant(owner, base, 'carol', 'viewer');
   const editor = await account(browser, 'bob', 390, 844);
   const viewer = await account(browser, 'carol', 320, 568);
+  const writer = await grant(owner, base, editor, 'editor');
+  const reader = await grant(owner, base, viewer, 'viewer');
   await openLibrary(editor);
   await openLibrary(viewer);
   assert.equal(await button(viewer, '上传文档').count(), 0);

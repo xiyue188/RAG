@@ -21,14 +21,19 @@ _AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout', 'mo
 @dataclass(eq=False, repr=False)
 class _Delivery:
     """Request-local guard for a single application event loop, removed even on disconnect."""
-    owner: str
+    owner: str | None
     chat: str
-    token: str
+    token: str | None
     grants: frozenset[str] = frozenset()
     membership_changed: bool = False
     cleared: bool = False
     revoked: bool = False
     sending: bool = False
+    pending_add_path: str | None = None
+
+    def check_add(self) -> None:
+        if self.membership_changed:
+            raise libraries.Conflict
 
     async def confirm_membership(self, library: libraries.LibraryScope) -> None:
         # A delete may still roll back. A fresh read acquires the same library lock
@@ -48,13 +53,20 @@ def track_delivery(request: Request, chat='', grants=frozenset()) -> _Delivery:
     return delivery
 
 
-def interrupt_member(request: Request, member_id: str) -> None:
+def interrupt_member(request: Request, member_id: str, *, removed_from: str | None = None) -> None:
     # Called under the library and member write locks. Never wait on a network send.
     active = [d for d in request.state.deliveries if member_id in d.grants]
     if any(d.sending for d in active):
         raise libraries.Conflict
     for delivery in active:
         delivery.membership_changed = True
+    if removed_from is not None:
+        # A PUT may still be authenticating or reading its body. Invalidate all
+        # pending additions to this library without retaining account IDs.
+        path = f'{_PREFIX}/libraries/{removed_from}/members'
+        for delivery in request.state.deliveries:
+            if delivery.pending_add_path == path:
+                delivery.membership_changed = True
 
 
 async def chat_options(
@@ -182,6 +194,19 @@ class IdentityGate:
         if scope['type'] != 'http' or scope['path'] in _PUBLIC or scope['method'] == 'OPTIONS':
             return await self.app(scope, receive, send)
         request = Request(scope)
+        # Register before the first login await. Only requests already inside
+        # this application instance can be ordered against a removal.
+        if self.origin and scope['method'] == 'PUT' and scope['path'].endswith('/members'):
+            delivery = _Delivery(None, '', None, pending_add_path=scope['path'])
+            request.state.delivery = delivery
+            self.deliveries.add(delivery)
+        try:
+            await self._dispatch(request, receive, send)
+        finally:
+            self.deliveries.discard(getattr(request.state, 'delivery', None))
+
+    async def _dispatch(self, request, receive, send):
+        scope = request.scope
         try:
             denied = await self._reject(request)
         except Exception as exc:
@@ -221,10 +246,7 @@ class IdentityGate:
             else:
                 await send(message)
 
-        try:
-            await self.app(scope, receive, private_send)
-        finally:
-            self.deliveries.discard(getattr(request.state, 'delivery', None))
+        await self.app(scope, receive, private_send)
 
 
 def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = False) -> None:

@@ -202,7 +202,10 @@ def test_real_library_selection_membership_and_restart(folder, tmp_path):
             preview = alice.get(preview_path(path, doc)).raise_for_status().json()
             assert [row['text'] for row in preview['sections']] == [c['content']]
 
-        member = alice.put(path + '/members', json={'username': 'bob', 'role': 'viewer'}).json()
+        account = bob.get('auth/me').raise_for_status().json()
+        body = {'username': account['username'], 'account_id': account['id'], 'role': 'viewer'}
+        member = alice.put(path + '/members', json=body).raise_for_status().json()
+        assert member == {'username': 'bob', 'member_id': member['member_id'], 'role': 'viewer'}
         assert bob.get(path + '/documents').json()['documents'] == docs
         payload = {**question, 'document_ids': [carbon['document_id']]}
         result = bob.post('chat/message', json=payload).raise_for_status().json()

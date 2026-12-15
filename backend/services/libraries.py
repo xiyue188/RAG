@@ -5,6 +5,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import DBAPIError
 
 import config
 from backend.db.models import Document, DocumentVersion, IngestTask, Library, LibraryMember, Session, User, utcnow
@@ -101,26 +104,61 @@ async def _end_pending_writes(sql, member):
     ).values(status='error', error='写入权限已变更', finished_at=utcnow()))
 
 
-async def set_member(sql, actor_id, kb_id, username, role, member_id=None):
-    await authorize(sql, actor_id, kb_id, manage=True)
-    account = await sql.scalar(select(User).where(
-        User.username == username.lower(), User.active.is_(True)).with_for_update(read=True))
-    if account is None:
+async def _confirmed_account(sql, username, account_id):
+    # Writers may already hold the target user while waiting for this library.
+    # Never wait in reverse order. SQLite already serializes with BEGIN IMMEDIATE.
+    if len(account_id) != 36 or '\x00' in account_id or not username.isascii():
         raise Unavailable
-    if account.id == actor_id or role not in ('editor', 'viewer'):
+    name = username.lower()
+    query = select(User.id, User.username).where(
+        User.id == account_id, User.username == name, User.active.is_(True))
+    try:
+        row = (await sql.execute(query.with_for_update(read=True, nowait=True))).one_or_none()
+    except DBAPIError as exc:
+        if getattr(exc.orig, 'sqlstate', None) == '55P03':  # PostgreSQL lock_not_available
+            raise Conflict from None
+        raise
+    if row is None or row.id != account_id or row.username != name:
+        raise Unavailable
+    return row
+
+
+async def set_member(sql, actor_id, kb_id, username, role, *, check_add=None, **target):
+    await authorize(sql, actor_id, kb_id, manage=True)
+    if target.keys() not in ({'account_id'}, {'member_id'}):
+        raise Unavailable
+    identifier, = target.values()
+    if not isinstance(identifier, str) or not identifier.strip() or not isinstance(username, str):
+        raise Unavailable
+    identifier = identifier.strip()
+    if role not in ('editor', 'viewer'):
         raise Conflict
-    member = await sql.scalar(select(LibraryMember).where(
-        LibraryMember.kb_id == kb_id, LibraryMember.user_id == account.id))
-    if (member.id if member else None) != member_id:
-        raise Conflict
-    if member is None:
-        member = LibraryMember(kb_id=kb_id, user_id=account.id)
-        sql.add(member)
-    elif member.role == 'editor' and role == 'viewer':
-        await _end_pending_writes(sql, member)
-    member.role = role
-    await sql.flush()
-    return {'member_id': member.id, 'username': account.username, 'role': member.role}
+    if 'account_id' in target:
+        # A removal can overtake this request until authorize takes the library write lock.
+        if check_add is not None:
+            check_add()
+        account = await _confirmed_account(sql, username.strip(), identifier)
+        if account.id == actor_id:
+            raise Conflict
+        insert = sqlite_insert if sql.get_bind().dialect.name == 'sqlite' else pg_insert
+        stmt = (insert(LibraryMember).values(kb_id=kb_id, user_id=account.id, role=role)
+                .on_conflict_do_nothing(index_elements=[LibraryMember.kb_id, LibraryMember.user_id])
+                .returning(LibraryMember.id))
+        member_id = await sql.scalar(stmt)
+        if member_id is None:
+            raise Conflict
+    else:
+        member = await sql.scalar(select(LibraryMember).where(
+            LibraryMember.kb_id == kb_id, LibraryMember.id == identifier).with_for_update())
+        if member is None:
+            raise Conflict
+        account = await _confirmed_account(sql, username.strip(), member.user_id)
+        if member.role == 'editor' and role == 'viewer':
+            await _end_pending_writes(sql, member)
+        member.role = role
+        await sql.flush()
+        member_id = member.id
+    return {'member_id': member_id, 'username': account.username, 'role': role}
 
 
 async def remove_member(sql, actor_id, kb_id, member_id):

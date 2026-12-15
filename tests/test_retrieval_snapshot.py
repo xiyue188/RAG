@@ -88,7 +88,7 @@ async def test_two_accounts_same_filename_real_chroma_and_saved_evidence(db, ret
     monkeypatch.setattr(chat, '_chat_service_instance', instance)
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         for library, name, text in ((kb,'手记.pdf','selected coast'), (kb,'附录.pdf','unselected coast'),
                                     (await create(alice),'手记.pdf','unshared coast'), ('local','手记.pdf','local coast')):
             doc, vid = await document(db, library, name)
@@ -142,7 +142,7 @@ async def test_revoked_during_expansion_stops_before_vector_search(db, retriever
     monkeypatch.setattr(config, 'PUBLISHED_COLLECTION', retriever.vectordb.collection_name)
     async with accounts() as (alice, bob):
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         doc, vid = await document(db, kb)
         retriever.vectordb.add(ids=[f'{vid}_chunk_0'], embeddings=[[1.0, 0.0]], documents=['coast'],
                                metadatas=[dict(document_id=doc, version_id=vid, doc_key=vid, seq=0)])
@@ -188,7 +188,7 @@ async def _start_hybrid_chat(db, retriever, monkeypatch, alice, bob):
     sent = []
     _install_hybrid_chat(retriever, monkeypatch, sent)
     kb = await create(alice)
-    member = await grant(alice, kb)
+    member = await grant(alice, kb, bob)
     doc, vid = await document(db, kb)
     retriever.vectordb.add(
         ids=[f'{vid}_chunk_0'], embeddings=[[1.0, 0.0]], documents=['private coast paragraph'],

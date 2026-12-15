@@ -161,7 +161,7 @@ async def test_grants_survive_real_lifespan_but_revocation_stops_old_chat(migrat
         await _sign_in(alice, 'alice')
         await _sign_in(bob, 'bob')
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         payload = {'kb_id': kb, 'question': 'empty selection', 'document_ids': []}
         reply = await bob.post('/api/v1/chat/message', json=payload)
         assert reply.status_code == 200 and reply.json()['metadata']['source'] == 'general'
@@ -208,7 +208,7 @@ async def test_actual_application_guards_outer_send(migrated_app, monkeypatch, p
         await _sign_in(alice, 'alice')
         await _sign_in(bob, 'bob')
         kb = await create(alice)
-        member = await grant(alice, kb)
+        member = await grant(alice, kb, bob)
         _, version = await document(db_session, kb)
         payload = {'question': '核对', 'kb_id': kb}
         sid = (await bob.post(CHAT + 'message', json=payload)).json()['session_id']

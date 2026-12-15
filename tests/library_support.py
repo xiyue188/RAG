@@ -15,9 +15,17 @@ async def create(http, name='海岸手记'):
     return response.json()['kb_id']
 
 
-async def grant(http, kb_id, role='viewer', **extra):
-    response = await http.put(f'{LIBS}/{kb_id}/members', json={'username': 'bob', 'role': role, **extra})
+async def profile(http):
+    return (await http.get(BASE + '/auth/me')).raise_for_status().json()
+
+
+async def grant(http, kb_id, recipient, role='viewer', *, member_id=None):
+    user = await profile(recipient)
+    target = {'account_id': user['id']} if member_id is None else {'member_id': member_id}
+    body = {'username': user['username'], 'role': role, **target}
+    response = await http.put(f'{LIBS}/{kb_id}/members', json=body)
     assert response.status_code == 200, response.text
+    assert user['id'] not in response.text
     return response.json()['member_id']
 
 

@@ -45,10 +45,10 @@ async def test_once_per_operation_and_private_grant(db, queue):
     async with accounts() as (owner, other):
         kb = await create(owner)
         url = f'{LIBS}/{kb}/tasks'
-        member = await grant(owner, kb)
+        member = await grant(owner, kb, other)
         headers = {'X-Library-Member': member}
         assert (await submit(other, kb, member=member)).status_code == 403
-        await grant(owner, kb, 'editor', member_id=member)
+        await grant(owner, kb, other, 'editor', member_id=member)
         assert (await submit(other, kb)).status_code == 404
         op = str(uuid4())
         async def upload():
@@ -68,7 +68,7 @@ async def test_once_per_operation_and_private_grant(db, queue):
         assert (await upload()).json() == result and queue.empty()
         assert (await other.get(url + '?operation_id=' + op, headers=headers)).json() == {'tasks': [result]}
         assert (await owner.delete(f'{LIBS}/{kb}/members/{member}')).status_code == 204
-        new = await grant(owner, kb, 'editor')
+        new = await grant(owner, kb, other, 'editor')
         assert (await other.get(detail, headers={'X-Library-Member': new})).status_code == 404
         assert (await upload()).status_code == 404
 
@@ -106,17 +106,17 @@ async def test_replace_failed_retry_restart_and_late_competitor(db, queue):
 async def test_loss_of_write_permission_prevents_publication(db, queue, when, monkeypatch):
     async with accounts() as (owner, other):
         kb = await create(owner)
-        member = await grant(owner, kb, 'editor')
+        member = await grant(owner, kb, other, 'editor')
         assert (await submit(other, kb, member=member)).status_code == 202
         if when == 'pending':
             await owner.delete(f'{LIBS}/{kb}/members/{member}')
-            await grant(owner, kb, 'editor')
+            await grant(owner, kb, other, 'editor')
         else:
             stage = publication._stage
             loop = asyncio.get_running_loop()
             def change_role(*args):
                 digest = stage(*args)
-                change = grant(owner, kb, 'viewer', member_id=member)
+                change = grant(owner, kb, other, 'viewer', member_id=member)
                 assert asyncio.run_coroutine_threadsafe(change, loop).result(5) == member
                 return digest
             monkeypatch.setattr(publication, '_stage', change_role)
@@ -150,7 +150,7 @@ async def test_validation_queue_failure_and_restart(db, queue, monkeypatch):
 async def test_logout_after_acceptance_does_not_cancel_publication(db, queue):
     async with accounts() as (owner, other):
         kb = await create(owner)
-        member = await grant(owner, kb, 'editor')
+        member = await grant(owner, kb, other, 'editor')
         assert (await submit(other, kb, member=member)).status_code == 202
         assert (await other.post('/api/v1/auth/logout')).status_code == 204
         await finish(queue)
@@ -175,10 +175,10 @@ async def test_changed_staging_file_never_publishes(db, queue):
 async def test_downgrade_cancels_waiting_writes_even_after_repromotion(db, queue):
     async with accounts() as (owner, other):
         kb = await create(owner)
-        member = await grant(owner, kb, 'editor')
+        member = await grant(owner, kb, other, 'editor')
         pending = (await submit(other, kb, member=member)).json()
-        await grant(owner, kb, 'viewer', member_id=member)
-        await grant(owner, kb, 'editor', member_id=member)
+        await grant(owner, kb, other, 'viewer', member_id=member)
+        await grant(owner, kb, other, 'editor', member_id=member)
         await finish(queue)
         url = f"{LIBS}/{kb}/tasks/{pending['task_id']}"
         assert (await other.get(url, headers={'X-Library-Member': member})).json()['status'] == 'error'
@@ -210,7 +210,7 @@ async def test_lost_commit_confirmation_does_not_strand_pending_task(db, queue, 
 async def test_worker_failures_are_terminal_and_private(db, queue, monkeypatch, failure):
     async with accounts() as (owner, other):
         kb = await create(owner)
-        member = await grant(owner, kb, 'editor')
+        member = await grant(owner, kb, other, 'editor')
         task = (await submit(other, kb, member=member)).json()
         model = worker.get_ingestion_async.return_value
         if failure == 'claim':
@@ -219,8 +219,8 @@ async def test_worker_failures_are_terminal_and_private(db, queue, monkeypatch, 
             model.embedder.encode_documents.side_effect = ValueError('internal-only-diagnostic')
         else:
             async def warmup():
-                await grant(owner, kb, 'viewer', member_id=member)
-                await grant(owner, kb, 'editor', member_id=member)
+                await grant(owner, kb, other, 'viewer', member_id=member)
+                await grant(owner, kb, other, 'editor', member_id=member)
                 return model
             monkeypatch.setattr(worker, 'get_ingestion_async', warmup)
         await finish(queue)
