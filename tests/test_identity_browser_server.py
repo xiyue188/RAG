@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 import psutil
@@ -103,6 +104,71 @@ def test_original_login_and_eof(folder, tmp_path):
         assert result['metadata']['source'] == 'disabled' and result['citations'] == []
 
 
+@pytest.mark.asyncio
+async def test_worker_writes_to_browser_retriever(tmp_path, monkeypatch):
+    from backend.services import document_service, ingest_service
+    from identity_browser_library import ocean_retriever
+
+    def unexpected_default(*args, **kwargs):
+        pytest.fail('Browser ingestion tried to open the default store or load a model')
+
+    monkeypatch.setattr(document_service, 'VectorDB', unexpected_default)
+    monkeypatch.setattr(document_service, 'Embedder', unexpected_default)
+    monkeypatch.setattr(document_service, '_ingestion', None)
+    monkeypatch.setattr(document_service, '_vectordb', None)
+    with ocean_retriever(tmp_path / 'chroma') as retriever:
+        ingestion = await ingest_service.get_ingestion_async()
+        assert ingestion.vectordb is retriever.vectordb
+        assert ingestion.ingest_text('合成潮位记录', 'synthetic') == 1
+        result = retriever.vectordb.get_collection().query(
+            query_embeddings=[retriever.embedder.encode_query('潮位', to_list=True)], n_results=1)
+        assert result['documents'] == [['合成潮位记录']]
+
+
+def wait_for_task(client, url):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        task = client.get(url).raise_for_status().json()
+        if task['status'] not in ('pending', 'running'):
+            return task
+        time.sleep(.1)
+    pytest.fail(f"No terminal receipt for {url}: {task['status']}")
+
+
+def preview_path(path, doc):
+    return f"{path}/documents/{doc['document_id']}/versions/{doc['version_id']}/preview"
+
+
+@pytest.mark.parametrize('flags', [(), ('--library',)])
+def test_account_upload_through_browser_server(folder, tmp_path, flags):
+    text = '潮位记录二十厘米。'
+    with running(folder, tmp_path, *flags) as origin, login(origin, 'alice') as alice:
+        kb = alice.post('libraries', json={'name': '潮位核对'}).raise_for_status().json()['kb_id']
+        path = f'libraries/{kb}'
+        operation = str(uuid4())
+        receipt = alice.post(path + '/uploads', data={'operation_id': operation},
+                             files={'file': ('潮位.txt', text.encode(), 'text/plain')})
+        assert receipt.status_code == 202, receipt.text
+        task_path = path + '/tasks/' + receipt.json()['task_id']
+        task = wait_for_task(alice, task_path)
+        assert task['status'] == 'done' and task['operation_id'] == operation, task
+        doc, = alice.get(path + '/documents').raise_for_status().json()['documents']
+        assert doc == {k: task[k] for k in ('filename', 'document_id', 'version_id', 'chunk_count')}
+        assert (folder / 'originals' / doc['version_id']).read_bytes() == text.encode()
+        assert (folder / 'chroma' / 'chroma.sqlite3').is_file()
+        question = {'question': '潮位记录', 'kb_id': kb, 'document_ids': [doc['document_id']]}
+        result = alice.post('chat/message', json=question).raise_for_status().json()
+        citation, = result['citations']
+        assert citation['chunk_id'] == doc['version_id'] + '_chunk_0'
+        assert citation['content'] == text and text + '[1]' in result['answer']
+
+    with running(folder, tmp_path, *flags) as origin, login(origin, 'alice') as alice:
+        assert alice.get(task_path).raise_for_status().json() == task
+        preview = alice.get(preview_path(path, doc)).raise_for_status().json()
+        assert [row['text'] for row in preview['sections']] == [text]
+        assert alice.post('chat/message', json=question).raise_for_status().json()['citations'] == [citation]
+
+
 def test_real_library_selection_membership_and_restart(folder, tmp_path):
     with (running(folder, tmp_path, '--library') as origin,
           login(origin, 'alice') as alice, login(origin, 'bob') as bob):
@@ -132,6 +198,9 @@ def test_real_library_selection_membership_and_restart(folder, tmp_path):
         assert [c['number'] for c in whole['citations']] == [1, 2]
         for c in whole['citations']:
             assert f"{c['content']}[{c['number']}]" in whole['answer']
+            doc = next(d for d in docs if d['filename'] == c['file'])
+            preview = alice.get(preview_path(path, doc)).raise_for_status().json()
+            assert [row['text'] for row in preview['sections']] == [c['content']]
 
         member = alice.put(path + '/members', json={'username': 'bob', 'role': 'viewer'}).json()
         assert bob.get(path + '/documents').json()['documents'] == docs
@@ -173,6 +242,7 @@ def test_real_library_selection_membership_and_restart(folder, tmp_path):
 
 @pytest.mark.parametrize('port, flags', [
     ('0', ['--libr']), ('0', ['--keep-alive', '--keep-alive']),
+    ('0', ['--keep-alive', '--hold-embedding']),
     ('0', ['--library', 'unexpected']), ('65536', []), ('-1', []),
 ])
 def test_invalid_arguments_rejected_before_provisioning(folder, tmp_path, port, flags):

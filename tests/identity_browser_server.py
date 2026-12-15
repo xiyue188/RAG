@@ -1,4 +1,4 @@
-"""Loopback fixture: identity_browser_server.py FOLDER PORT BUILD [--library] [--keep-alive]."""
+"""Loopback fixture: identity_browser_server.py FOLDER PORT BUILD [--library] [--keep-alive | --hold-embedding]."""
 import argparse
 import asyncio
 from contextlib import ExitStack
@@ -17,9 +17,11 @@ def arguments(root):
     parser.add_argument('port', type=int, help='loopback port, 0 for automatic allocation')
     parser.add_argument('build', type=Path, help='frontend build directory')
     parser.add_argument('--library', action='count', default=0, help='seed the synthetic ocean library')
-    parser.add_argument('--keep-alive', action='count', default=0, help='ignore stdin EOF for background use')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--keep-alive', action='count', default=0, help='ignore stdin EOF for background use')
+    mode.add_argument('--hold-embedding', action='count', default=0, help='pause uploads until stdin receives release')
     args = parser.parse_args()
-    if args.library > 1 or args.keep_alive > 1:
+    if max(args.library, args.keep_alive, args.hold_embedding) > 1:
         parser.error('each flag may only be specified once')
     if not 0 <= args.port <= 65535:
         parser.error('port must be between 0 and 65535')
@@ -62,14 +64,14 @@ def serve(root, args, sock, resources):
     folder = args.folder
     os.chdir(folder)
     origin = f'http://127.0.0.1:{sock.getsockname()[1]}'
-    os.environ.update(HOME=str(folder), USERPROFILE=str(folder), TEMP=str(folder), TMP=str(folder),
+    os.environ.update(HOME=str(folder), USERPROFILE=str(folder), TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder),
+                      COLLECTION_NAME='identity', EMBEDDING_MODEL_NAME='tiny_2d',
                       LLM_PROVIDER='openai', OPENAI_API_KEY='offline-stub', LOG_DIR='', REDIS_ENABLED='false',
                       AUTH_ORIGIN=origin, AUTH_ALLOW_LOCAL_HTTP='true', HF_HUB_OFFLINE='1',
                       ANONYMIZED_TELEMETRY='false', TRANSFORMERS_OFFLINE='1',
                       DATABASE_URL=f'sqlite+aiosqlite:///{folder.as_posix()}/identity.db')
     if args.library:
-        os.environ.update(COLLECTION_NAME='identity', EMBEDDING_MODEL_NAME='tiny_2d',
-                          RATE_LIMIT_PER_MINUTE='600')
+        os.environ['RATE_LIMIT_PER_MINUTE'] = '600'
 
     from alembic import command
     from alembic.config import Config
@@ -79,9 +81,9 @@ def serve(root, args, sock, resources):
     assets = StaticFiles(directory=args.build, html=True)
     with patch('dotenv.load_dotenv', return_value=False):
         import config
-    config.CHROMA_DB_PATH = None
     config.DATA_DIR = folder / 'documents'
     config.DB_DIR = folder / 'chroma'
+    config.CHROMA_DB_PATH = str(config.DB_DIR)
     config.ORIGINALS_DIR = folder / 'originals'
     cfg = Config()
     cfg.set_main_option('script_location', str(root / 'alembic'))
@@ -105,15 +107,14 @@ def serve(root, args, sock, resources):
                 yield f"{row['document']}[doc_{index}]"
 
     chat_service.LLMClient = FixedModel
-    if args.library:
-        from identity_browser_library import ocean_retriever, seed_library
-        service = chat_service.get_chat_service()
-        service.retriever = resources.enter_context(ocean_retriever(config.DB_DIR))
+    from identity_browser_library import ocean_retriever, seed_library
+    service = chat_service.get_chat_service()
+    service.retriever = resources.enter_context(ocean_retriever(config.DB_DIR))
 
     async def provision():
         try:
             if not await identity.has_accounts():
-                for name in ('alice', 'bob'):
+                for name in ('alice', 'bob', 'carol'):
                     await identity.create_user(name, 'only synthetic password')
             if args.library:
                 await seed_library(service.retriever)
@@ -121,6 +122,10 @@ def serve(root, args, sock, resources):
             await db.dispose_engine()
 
     asyncio.run(provision())
+    # Pause only document encoding, after seeding. Queries and the event loop stay live.
+    release = service.retriever.embedder.release
+    if args.hold_embedding:
+        release.clear()
     from backend.main import app
 
     async def combined(scope, receive, send):
@@ -137,7 +142,11 @@ def serve(root, args, sock, resources):
             return
         print('LOCAL_READY ' + origin, flush=True)
         if not args.keep_alive:
-            sys.stdin.readline()
+            command = sys.stdin.readline()
+            if args.hold_embedding:
+                release.set()
+                if command.strip() == 'release':
+                    sys.stdin.readline()
             server.should_exit = True
 
     threading.Thread(target=notify_ready, daemon=True).start()
