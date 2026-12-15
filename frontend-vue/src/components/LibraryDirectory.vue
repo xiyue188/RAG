@@ -36,6 +36,8 @@ const page = useTemplateRef<HTMLElement>('page');
 const back = useTemplateRef<HTMLButtonElement>('back');
 const all = useTemplateRef<HTMLInputElement>('all');
 const add = useTemplateRef<HTMLButtonElement>('add');
+const memberRetry = useTemplateRef<HTMLButtonElement>('memberRetry');
+let memberOpener: HTMLElement | undefined;
 const switcher = useTemplateRef<HTMLButtonElement>('switcher');
 const canvasAvailable = !!document.createElement('canvas').getContext('2d');
 const art = computed(() => illustrated && canvasAvailable);
@@ -74,6 +76,7 @@ watch([() => current.value?.kb_id, () => current.value?.member_id, () => current
   intake.value = undefined;
   directoryScroll = 0;
   edit.value = undefined;
+  memberOpener = undefined;
   showDetail.value = !narrow.value;
   if (page.value) page.value.scrollTop = 0;
   if (id && id !== previous) nextTick(() => switcher.value?.focus({ preventScroll:true }));
@@ -127,17 +130,38 @@ function create() {
   edit.value = { kind:'create' };
 }
 
-function saved(message: string) {
+function closeEditor() {
+  const opener = memberOpener;
+  memberOpener = undefined;
   edit.value = undefined;
+  nextTick(() => {
+    if (!people.value || !owner.value) return;
+    const target = opener?.isConnected ? opener : memberRetry.value ?? add.value;
+    target?.focus({ preventScroll:true });
+  });
+}
+
+function saved(message: string) {
+  if (edit.value?.kind === 'remove') memberOpener = undefined;
+  closeEditor();
   notice.value = message;
   window.clearTimeout(noticeTimer);
   noticeTimer = window.setTimeout(() => { notice.value = ''; }, 2300);
-  nextTick(() => (people.value ? add.value : switcher.value)?.focus({ preventScroll:true }));
+  if (!people.value) nextTick(() => switcher.value?.focus({ preventScroll:true }));
 }
 
-function openMember(member: Libraries['members'][number], event?: Event) {
+async function refreshMembers() {
+  const ok = await lib.loadMembers();
+  if (!people.value || !owner.value) return;
+  if (ok) saved('已刷新成员列表');
+  else memberRetry.value?.focus();
+}
+
+function openMember(member: Libraries['members'][number], event: Event) {
   if (!owner.value || !member.member_id || member.role === 'owner') return;
-  const control = event?.target as HTMLSelectElement | undefined;
+  notice.value = '';
+  memberOpener = event.currentTarget as HTMLElement;
+  const control = memberOpener instanceof HTMLSelectElement ? memberOpener : undefined;
   const role = control?.value ?? member.role;
   if (control) {
     control.value = member.role;
@@ -230,7 +254,8 @@ function closeDetail() {
               </div>
               <p>{{ roles[current.role] }} · {{ docs.length }} 份文档<template v-if="owner && lib.members.length"> · {{ lib.members.length }} 位成员</template></p>
             </div>
-            <button v-if="people" ref="add" class="primary" :disabled="lib.busy || !lib.members.length" @click="edit={kind:'add'}"><Plus :size="17" />添加成员</button>
+            <button v-if="people && owner" ref="add" class="primary" aria-haspopup="dialog" :disabled="lib.busy || !lib.members.length"
+              @click="notice=''; edit={kind:'add'}"><Plus :size="17" />添加成员</button>
             <div v-else class="actions">
               <button :class="writer ? 'btn' : 'primary'" :disabled="lib.busy" @click="emit('ask')"><MessagesSquare :size="17" />进入问答</button>
               <button v-if="writer" class="primary" :disabled="lib.busy || lib.files.sending" @click="intake={}"><Upload :size="17" />上传文档</button>
@@ -243,8 +268,8 @@ function closeDetail() {
             <button v-else @click="rights=true">我的权限<ShieldCheck :size="15" /></button>
           </div>
           <section v-if="people && owner" aria-label="本库成员">
-            <div v-if="lib.memberError" role="alert">{{ lib.memberError }}
-              <button class="link" :disabled="lib.busy" @click="lib.loadMembers()"><RotateCcw :size="15" />刷新核对</button>
+            <div v-if="lib.memberError && !lib.members.length" role="alert">{{ lib.memberError }}
+              <button ref="memberRetry" class="link" :disabled="lib.busy" @click="refreshMembers"><RotateCcw :size="15" />刷新核对</button>
             </div>
             <div v-else-if="!lib.members.length" class="message" role="status" aria-busy="true">
               <div class="progress"></div><h2>正在加载成员</h2>
@@ -257,7 +282,7 @@ function closeDetail() {
                 <select class="field" :value="member.role" :aria-label="`${member.username} 的角色`" :disabled="lib.busy" @change="openMember(member,$event)">
                   <option value="viewer">阅读者</option><option value="editor">编辑者</option>
                 </select>
-                <button class="link" :disabled="lib.busy" :aria-label="`移除 ${member.username}`" @click="openMember(member)">移除</button>
+                <button class="link" :disabled="lib.busy" :aria-label="`移除 ${member.username}`" @click="openMember(member,$event)">移除</button>
               </template>
             </div>
           </section>
@@ -341,7 +366,7 @@ function closeDetail() {
         <p class="body">{{ proof.filename }}</p>
       </div>
     </LibraryDialog>
-    <LibraryEditor v-else-if="edit && (edit.kind==='create' || owner)" :lib="lib" :edit="edit" @close="edit=undefined" @saved="saved" />
+    <LibraryEditor v-else-if="edit && (edit.kind==='create' || owner)" :lib="lib" :edit="edit" @close="closeEditor" @saved="saved" />
     <div v-if="notice" class="notice" role="status">{{ notice }}</div>
   </div>
 </template>

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isReactive } from 'vue';
 import { useLibraries } from '../src/composables/useLibraries.ts';
+import { libraryApi, LibraryError } from '../src/services/libraries.ts';
 
 const base = '/api/v1/libraries';
 const a = { kb_id: 'a', name: '手记', role: 'owner' };
@@ -11,6 +12,8 @@ const second = { document_id: 'd2', filename: '附录.pdf', version_id: 'v2', ch
 const other = { ...first, document_id: 'd3', version_id: 'v3' };
 const owner = { member_id: null, username: 'alice', role: 'owner' };
 const bob = { member_id: '2a5abaf5-4148-40da-a503-3dc2e82bf69c', username: 'bob', role: 'viewer' };
+const account = { account_id: 'Ac37dbbf-2335-44fd-81d0-5186db48094a' };
+const grant = { member_id: bob.member_id };
 const list = (...libraries) => Response.json({ libraries });
 const docs = (...documents) => Response.json({ documents });
 const grantedDocs = (member_id, ...documents) => Response.json({ member_id, documents });
@@ -280,7 +283,7 @@ test('a timeout during member receipt parsing cannot turn a late JSON body into 
   const body = new TransformStream();
   const writer = body.writable.getWriter();
   queue.push(new Response(body.readable));
-  const saving = lib.saveMember('bob', 'editor', bob.member_id);
+  const saving = lib.saveMember('bob', 'editor', grant);
   await writer.write(new TextEncoder().encode(JSON.stringify({ ...bob, role: 'editor' })));
   deadline.abort(new DOMException('deadline', 'TimeoutError'));
   await writer.close();
@@ -382,7 +385,7 @@ for (const action of ['refresh', 'select', 'create', 'loadMembers', 'saveMember'
     const { lib, queue, events, calls } = await opened(t);
     queue.push(people(owner, bob), failure(401));
     assert.equal(await lib.loadMembers(), true);
-    const args = { select: ['b'], create: ['新库'], saveMember: ['bob', 'editor', bob.member_id],
+    const args = { select: ['b'], create: ['新库'], saveMember: ['bob', 'editor', grant],
       removeMember: [bob.member_id] };
     assert.equal(await lib[action](...(args[action] ?? [])), false);
     assertHidden(lib);
@@ -442,14 +445,14 @@ test('owner adds, changes, and removes the exact grant with validated receipts',
   const path = base + '/a/members';
   queue.push(people(owner), Response.json(bob), Response.json(editor), new Response(null, { status: 204 }));
   assert.equal(await lib.loadMembers(), true);
-  assert.equal(await lib.saveMember(' Bob ', 'viewer'), true);
+  assert.equal(await lib.saveMember(' Bob ', 'viewer', { account_id: `  ${account.account_id}  ` }), true);
   assert.deepEqual(lib.members, [owner, bob]);
-  assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), true);
+  assert.equal(await lib.saveMember('bob', 'editor', grant), true);
   assert.deepEqual(lib.members, [owner, editor]);
   assert.equal(await lib.removeMember(bob.member_id), true);
   assert.deepEqual(lib.members, [owner]);
   assert.deepEqual(calls.slice(2).map(c => [c.method, c.url, c.body]), [
-    ['GET', path, undefined], ['PUT', path, { username: 'bob', role: 'viewer' }],
+    ['GET', path, undefined], ['PUT', path, { username: 'bob', ...account, role: 'viewer' }],
     ['PUT', path, editor], ['DELETE', path + '/' + bob.member_id, undefined],
   ]);
   assert.deepEqual(events, []);
@@ -458,7 +461,7 @@ test('owner adds, changes, and removes the exact grant with validated receipts',
 test('non-owners cannot fetch or mutate membership', async t => {
   const { lib, calls, events } = await opened(t, b);
   assert.equal(await lib.loadMembers(), false);
-  assert.equal(await lib.saveMember('bob', 'viewer'), false);
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
   assert.equal(await lib.removeMember(bob.member_id), false);
   assert.equal(calls.length, 2);
   assert.deepEqual(events, []);
@@ -468,15 +471,77 @@ test('rejects a second owner role, missing or mismatched grant, and non-ASCII al
   const { lib, calls, queue } = await opened(t);
   queue.push(people(owner, bob));
   assert.equal(await lib.loadMembers(), true);
-  assert.equal(await lib.saveMember('alice', 'viewer'), false);
-  assert.equal(await lib.saveMember('alice', 'viewer', null), false);
-  assert.equal(await lib.saveMember('kelvin', 'owner'), false);
-  assert.equal(await lib.saveMember('\u212Aelvin', 'editor'), false);
-  assert.equal(await lib.saveMember('Bob', 'editor'), false);
-  assert.equal(await lib.saveMember('eve', 'viewer', bob.member_id), false);
+  assert.equal(await lib.saveMember('alice', 'viewer', account), false);
+  assert.equal(await lib.saveMember('alice', 'viewer', {member_id:null}), false);
+  assert.equal(await lib.saveMember('kelvin', 'owner', account), false);
+  assert.equal(await lib.saveMember('\u212Aelvin', 'editor', account), false);
+  assert.equal(await lib.saveMember('Bob', 'editor', account), false);
+  assert.equal(await lib.saveMember('eve', 'viewer', grant), false);
   assert.equal(await lib.removeMember(null), false);
   assert.equal(calls.length, 3);
   assert.deepEqual(lib.members, [owner, bob]);
+});
+
+const invalidTargets = [undefined, null, {}, { account_id:'   ' }, { account_id:null },
+  { ...account, member_id:null }, { ...account, ...grant }];
+
+test('HTTP service fails closed before sending an ambiguous or username-only PUT', async t => {
+  const { calls, queue } = fixture(t);
+  const api = libraryApi('alice-id');
+  const { signal } = new AbortController();
+  queue.push(Response.json(bob));
+  for (const target of invalidTargets) {
+    await assert.rejects(api.save('a', 'bob', 'viewer', target, signal), LibraryError);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('no username-only fallback, empty identifier, or mixed add and role change', async t => {
+  const { lib, calls, queue } = await opened(t);
+  queue.push(people(owner, bob), Response.json({...bob, username:'eve', member_id:'grant-eve'}));
+  await lib.loadMembers();
+  for (const target of invalidTargets) {
+    assert.equal(await lib.saveMember('eve', 'viewer', target), false);
+  }
+  assert.equal(await lib.saveMember('bob', 'editor', { ...grant, ...account }), false);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(lib.members, [owner, bob]);
+});
+
+test('422 permits correction without leaking details, 403 immediately removes private data', async t => {
+  const { lib, calls, queue, events } = await opened(t);
+  queue.push(people(owner), failure(422), failure(403));
+  await lib.loadMembers();
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
+  assert.match(lib.memberError, /账号编号/);
+  assert.doesNotMatch(lib.memberError, /PRIVATE|未确认/);
+  assert.deepEqual(lib.members, [owner]);
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
+  assertHidden(lib);
+  assert.deepEqual(events, ['reset']);
+  assert.deepEqual(calls.slice(3).map(c => c.method), ['PUT', 'PUT']);
+});
+
+test('an add receipt for a different login or reused grant never publishes a member', async t => {
+  const { lib, queue } = await opened(t);
+  for (const receipt of [{...bob, username:'eve'}, {...bob, role:'editor'}, {...bob, member_id:'other-grant'}]) {
+    queue.push(people(owner, {...bob, username:'chen', member_id:'other-grant'}), Response.json(receipt));
+    await lib.loadMembers();
+    assert.equal(await lib.saveMember('bob', 'viewer', account), false);
+    assert.deepEqual(lib.members, []);
+    assert.equal(lib.addUnconfirmed, true);
+  }
+});
+
+test('409 on add refreshes without turning a duplicate into an edit or a success', async t => {
+  const { lib, calls, queue } = await opened(t);
+  queue.push(people(owner), failure(409), people(owner, bob));
+  await lib.loadMembers();
+  assert.equal(await lib.saveMember('bob', 'editor', account), false);
+  assert.match(lib.memberError, /冲突/);
+  assert.equal(await lib.saveMember('bob', 'editor', account), false);
+  assert.deepEqual(lib.members, [owner, bob]);
+  assert.deepEqual(calls.slice(3).map(c => c.method), ['PUT', 'GET']);
 });
 
 test('409 refreshes members without replaying removal and permits an explicit retry', async t => {
@@ -496,24 +561,62 @@ test('stale role update refreshes the grant and cannot act on a replacement by u
   const rejoined = { ...bob, member_id: b.member_id };
   queue.push(people(owner, bob), failure(409), people(owner, rejoined));
   await lib.loadMembers();
-  assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), false);
+  assert.equal(await lib.saveMember('bob', 'editor', grant), false);
   assert.deepEqual(lib.members, [owner, rejoined]);
-  assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), false);
+  assert.equal(await lib.saveMember('bob', 'editor', grant), false);
   assert.equal(await lib.removeMember(bob.member_id), false);
   assert.equal(calls.length, 5);
 });
 
-test('404 on the target account is distinct from denied member list access', async t => {
-  const { lib, queue, events } = await opened(t);
-  queue.push(people(owner), failure(404), people(owner), failure(403));
+test('404 for a mismatched login or ID is indistinguishable from an unknown account', async t => {
+  const { lib, queue, events, calls } = await opened(t);
+  queue.push(people(owner));
   await lib.loadMembers();
-  assert.equal(await lib.saveMember('ghost', 'viewer'), false);
-  assert.ok(lib.memberError && !lib.memberError.includes('PRIVATE'));
+  for (const [name, id] of [['ghost',account.account_id], ['bob2',account.account_id],
+    ['bob',account.account_id.slice(0,8)], ['bob',account.account_id.toLowerCase()]]) {
+    queue.push(failure(404), people(owner));
+    assert.equal(await lib.saveMember(name, 'viewer', {account_id:id}), false);
+    assert.equal(lib.memberError, '登录名与账号编号不匹配。');
+    assert.deepEqual(calls.at(-2).body, {username:name, account_id:id, role:'viewer'});
+    assert.deepEqual(lib.members, [owner]);
+  }
   assert.deepEqual(lib.current, a);
   assert.deepEqual(events, []);
-  assert.equal(await lib.loadMembers(), false);
+  queue.push(failure(404), failure(403));
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
   assertHidden(lib);
   assert.deepEqual(events, ['reset']);
+});
+
+test('a lost add receipt blocks writes through a failed read and never retries on a matching name', async t => {
+  const { lib, calls, queue } = await opened(t);
+  queue.push(people(owner), failure(503), failure(503), people(owner, bob));
+  await lib.loadMembers();
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
+  assert.deepEqual(lib.members, []);
+  assert.match(lib.memberError, /添加结果未确认/);
+  assert.equal(await lib.loadMembers(), false);
+  assert.match(lib.memberError, /添加结果未确认/);
+  assert.equal(await lib.saveMember('bob', 'viewer', account), false);
+  assert.equal(await lib.loadMembers(), true);
+  assert.deepEqual(lib.members, [owner, bob]);
+  assert.equal(lib.memberError, '');
+  assert.deepEqual(calls.slice(3).map(c => c.method), ['PUT', 'GET', 'GET']);
+});
+
+test('an add submitted before leaving cannot restore the roster in a different library', async t => {
+  const { lib, calls, queue } = await opened(t);
+  const pending = Promise.withResolvers();
+  queue.push(people(owner), pending.promise, grantedDocs(b.member_id));
+  await lib.loadMembers();
+  const adding = lib.saveMember('bob', 'viewer', account);
+  assert.equal(calls.at(-1).method, 'PUT');
+  assert.equal(await lib.select('b'), true);
+  pending.resolve(Response.json(bob));
+  assert.equal(await adding, false);
+  assert.deepEqual(lib.members, []);
+  assert.equal(lib.memberError, '');
+  assert.deepEqual(lib.current, b);
 });
 
 test('an inaccessible 409 readback takes precedence over the retry notice', async t => {
@@ -532,10 +635,10 @@ test('unknown or mismatched member receipts cannot claim success or be blindly r
     Response.json({ ...bob, role: 'editor', username: 'eve' })]) {
     queue.push(people(owner, bob), response);
     assert.equal(await lib.loadMembers(), true);
-    assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), false);
+    assert.equal(await lib.saveMember('bob', 'editor', grant), false);
     assert.match(lib.memberError, /未确认/);
     const count = calls.length;
-    assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), false);
+    assert.equal(await lib.saveMember('bob', 'editor', grant), false);
     assert.equal(calls.length, count);
     assert.deepEqual(lib.members, []);
   }
@@ -596,7 +699,7 @@ test('a second write cannot overtake the first, and a background catalog check d
   queue.push(people(owner, bob), pending.promise, list(a), docs(first, second));
   await lib.loadMembers();
   const removing = lib.removeMember(bob.member_id);
-  assert.equal(await lib.saveMember('bob', 'editor', bob.member_id), false);
+  assert.equal(await lib.saveMember('bob', 'editor', grant), false);
   assert.equal(await lib.loadMembers(), false);
   assert.equal(await lib.refresh(), true);
   assert.equal(lib.busy, true);

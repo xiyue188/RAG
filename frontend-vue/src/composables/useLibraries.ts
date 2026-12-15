@@ -1,8 +1,8 @@
 import { reactive, shallowReactive } from 'vue';
 import { useLibraryDocuments } from './useLibraryDocuments.ts';
 import {
-  libraryApi, LibraryError, validLibraryName, validUsername,
-  type Library, type LibraryDocument, type LibraryMember, type MemberRole,
+  libraryApi, LibraryError, validLibraryName, validMemberTarget, validUsername,
+  type Library, type LibraryDocument, type LibraryMember, type MemberRole, type MemberTarget,
 } from '../services/libraries.ts';
 
 type Scope = { kb_id: string; document_ids?: string[] };
@@ -33,7 +33,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     files,
     libraries: [] as Library[], current: null as Library | null,
     documents: [] as LibraryDocument[], selected: undefined as string[] | undefined,
-    members: [] as LibraryMember[], error: '', memberError: '', blocked: false,
+    members: [] as LibraryMember[], error: '', memberError: '', addUnconfirmed: false, blocked: false,
     get busy(): boolean { return !!(pending.catalog || pending.members); },
     get scope(): Scope | undefined {
       if (!this.current || this.blocked) return undefined;
@@ -99,6 +99,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
     state.members = [];
     state.error = message;
     state.memberError = '';
+    state.addUnconfirmed = false;
   }
 
   function dispose() {
@@ -266,23 +267,25 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
   function memberFailure(status: number) {
     if (status === 403 || status === 404) return revoke();
     state.members = [];
-    state.memberError = '暂时无法确认成员列表，请刷新后重试。';
+    state.memberError = state.addUnconfirmed ? '添加结果未确认。暂时无法读取成员列表，请重试。' : '暂时无法确认成员列表，请刷新后重试。';
   }
 
   async function loadMembers(): Promise<boolean> {
     const library = state.current;
-    if (library?.role !== 'owner' || pending.members?.operation === 'write') return false;
+    if (state.blocked || library?.role !== 'owner' || pending.members?.operation === 'write') return false;
     return run('read', async signal => {
       const members = await api.members(library.kb_id, signal);
       signal.throwIfAborted();
       state.members = members;
       state.memberError = '';
+      state.addUnconfirmed = false;
       return true;
     }, memberFailure);
   }
 
-  async function changeMember(write: (kbId: string, signal: AbortSignal) => Promise<void>): Promise<boolean> {
-    if (state.current?.role !== 'owner' || pending.members || !state.members.length) return false;
+  async function changeMember(action: 'add' | 'change' | 'remove',
+                              write: (kbId: string, signal: AbortSignal) => Promise<void>): Promise<boolean> {
+    if (state.blocked || state.current?.role !== 'owner' || pending.members || !state.members.length) return false;
     const kbId = state.current.kb_id;
     let checking = false;
     return run('write', async signal => {
@@ -300,37 +303,38 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
         signal.throwIfAborted();
         state.members = members;
         state.memberError = status === 409 ? '操作冲突，已刷新成员列表，请核对后重试。'
-          : '未找到该账号或原授权，请核对最新成员列表。';
+          : action === 'add' ? '登录名与账号编号不匹配。' : '未找到原授权，请核对最新成员列表。';
         return false;
       }
     }, status => {
       if (checking || status === 403) return memberFailure(status);
-      if (status === 422) state.memberError = '请核对用户名和成员角色。';
+      if (status === 422) state.memberError = action === 'add' ? '请核对登录名、账号编号和库内角色。' : '请核对登录名和库内角色。';
       else {
         state.members = [];
-        state.memberError = unconfirmed;
+        state.addUnconfirmed = action === 'add';
+        state.memberError = state.addUnconfirmed ? '添加结果未确认。' : unconfirmed;
       }
     });
   }
 
-  async function saveMember(username: string, role: MemberRole, memberId?: string): Promise<boolean> {
-    if (state.current?.role !== 'owner' || pending.members || !state.members.length) return false;
+  async function saveMember(username: string, role: MemberRole, target: MemberTarget): Promise<boolean> {
+    if (state.blocked || state.current?.role !== 'owner' || pending.members || !state.members.length) return false;
     const name = username.trim();
     if (!validUsername(name) || (role !== 'viewer' && role !== 'editor')) {
-      state.memberError = '请核对用户名和成员角色。';
+      state.memberError = '请核对登录名和库内角色。';
       return false;
     }
     const account = name.toLowerCase();
     const existing = state.members.find(entry => entry.username === account);
-    // Absent account + absent ID means add. Editing requires the exact grant for this account.
-    if (existing?.role === 'owner' || existing?.member_id !== memberId) {
+    // Only a new account may omit the grant. An edit must still match this exact grant.
+    if (!validMemberTarget(target) || existing?.role === 'owner' || existing?.member_id !== target.member_id) {
       state.memberError = '请核对账号和当前成员授权。';
       return false;
     }
-    return changeMember(async (kbId, signal) => {
-      const saved = await api.save(kbId, account, role, memberId, signal);
+    return changeMember(existing ? 'change' : 'add', async (kbId, signal) => {
+      const saved = await api.save(kbId, account, role, target, signal);
       signal.throwIfAborted();
-      if (existing) state.members = state.members.map(entry => entry.member_id === memberId ? saved : entry);
+      if (existing) state.members = state.members.map(entry => entry.member_id === saved.member_id ? saved : entry);
       else {
         if (state.members.some(entry => entry.member_id === saved.member_id)) throw new LibraryError();
         state.members.push(saved);
@@ -340,7 +344,7 @@ export function useLibraries(ownerId: string, onInvalid: () => void, onReset: ()
 
   async function removeMember(memberId: string): Promise<boolean> {
     if (!memberId || !state.members.some(entry => entry.member_id === memberId)) return false;
-    return changeMember(async (kbId, signal) => {
+    return changeMember('remove', async (kbId, signal) => {
       await api.remove(kbId, memberId, signal);
       signal.throwIfAborted();
       state.members = state.members.filter(entry => entry.member_id !== memberId);

@@ -1,6 +1,7 @@
 import { API_BASE_URL } from '../constants/index.ts';
 
 export type MemberRole = 'viewer' | 'editor';
+export type MemberTarget = { account_id: string; member_id?: never } | { member_id: string; account_id?: never };
 export type Library = { kb_id: string; name: string; role: 'owner' | MemberRole; member_id?: string };
 export type LibraryDocument = { document_id: string; filename: string; version_id: string; chunk_count: number };
 export type LibraryMember = { member_id: string | null; username: string; role: 'owner' | MemberRole };
@@ -50,6 +51,12 @@ export function validLibraryName(name: unknown): name is string {
 
 export function validUsername(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9._-]{3,64}$/.test(value);
+}
+
+export function validMemberTarget(target: unknown): target is MemberTarget {
+  if (!target || typeof target !== 'object' || Object.keys(target).length !== 1) return false;
+  if ('account_id' in target) return typeof target.account_id === 'string' && !!target.account_id.trim();
+  return 'member_id' in target && id(target.member_id);
 }
 
 function library(row: unknown): Library {
@@ -187,11 +194,14 @@ export function libraryApi(ownerId: string) {
       check(members.some(entry => entry.role === 'owner'));
       return members;
     },
-    async save(kbId: string, username: string, role: MemberRole, memberId: string | undefined, signal: AbortSignal) {
-      const body = { username, role, member_id: memberId };
+    async save(kbId: string, username: string, role: MemberRole, target: MemberTarget, signal: AbortSignal) {
+      check(validMemberTarget(target));
+      const body = target.account_id !== undefined
+        ? { username, account_id: target.account_id.trim(), role }
+        : { username, member_id: target.member_id, role };
       const saved = member(await request(`/${encodeURIComponent(kbId)}/members`, signal, 'PUT', body));
       check(saved.username === username && saved.role === role);
-      check(memberId === undefined || memberId === saved.member_id);
+      check(body.member_id === undefined || body.member_id === saved.member_id);
       return saved;
     },
     async remove(kbId: string, memberId: string, signal: AbortSignal) {

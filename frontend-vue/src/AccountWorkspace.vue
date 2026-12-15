@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
-import { AlignLeft, CodeXml, Columns2, LibraryBig, LogOut, MessagesSquare, Palette, PanelLeftClose,
+import { AlignLeft, ChevronRight, CodeXml, Columns2, LibraryBig, LogOut, MessagesSquare, Palette, PanelLeftClose,
   PanelLeftOpen, Plus, Search, MessageSquare, X } from 'lucide-vue-next';
 import TideMark from './components/TideMark.vue';
+import AccountProfile from './components/AccountProfile.vue';
 import LibraryDirectory from './components/LibraryDirectory.vue';
 import ReadingDesk from './components/ReadingDesk.vue';
 import { useChat } from './composables/useChat';
@@ -14,6 +15,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ invalid: []; unavailable: []; palette: []; logout: [] }>();
 const directory = ref(false);
+const profile = ref(false);
 const modes = [
   { id: 'read', label: '阅读', icon: AlignLeft }, { id: 'pair', label: '对照', icon: Columns2 },
   { id: 'dev', label: '分析', icon: CodeXml },
@@ -155,6 +157,7 @@ async function send(retry = false) {
 watch(() => lib.blocked, blocked => { if (blocked) directory.value = true; });
 watch(() => props.visible, visible => {
   if (!visible) {
+    profile.value = false;
     search.value?.close();
     rail.value?.closest('#workspace')?.querySelectorAll('dialog[open]').forEach(d => (d as HTMLDialogElement).close());
   } else if (lib.current || directory.value) void verifyScope();
@@ -200,7 +203,10 @@ onBeforeUnmount(() => {
           <button @click="navigate(true)"><LibraryBig /><span>{{ lib.current.name }}</span></button>
         </template>
       </nav>
-      <footer><strong>{{ username[0].toUpperCase() }}</strong><bdi class="account" :title="username">{{ username }}</bdi>
+      <footer>
+        <button class="user" title="我的账号" aria-label="我的账号" aria-haspopup="dialog" @click="profile=true">
+          <strong>{{ username[0].toUpperCase() }}</strong><bdi class="account" :title="username">{{ username }}</bdi><ChevronRight />
+        </button>
         <button id="logout" title="退出登录" aria-label="退出登录" @click="emit('logout')"><LogOut /></button>
       </footer>
     </aside>
@@ -223,6 +229,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="maskScope" role="status">正在核对资料范围…</p>
     </main>
+    <AccountProfile v-if="profile && visible" :username="username" :account-id="ownerId" @close="profile=false" />
     <dialog ref="search" aria-label="搜索当前问答和资料">
       <div><Search /><input autofocus v-model="term" aria-label="搜索" placeholder="搜索当前问答和资料" />
         <button aria-label="关闭" @click="search?.close()"><X /></button></div>

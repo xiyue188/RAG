@@ -9,7 +9,7 @@ svg { width:17px; height:17px; flex:none; stroke-width:1.75 }
 .identity { padding:0 10px 0 18px; height:69px; flex:none; gap:7px; color:var(--spine); font:18px/1.2 var(--display); white-space:nowrap }
 .identity span { font-weight:400 }
 .brand { width:36px; height:36px }
-.identity button,footer button { margin-left:auto }
+.identity button,.user svg { margin-left:auto }
 .new { padding:10px 17px 16px; gap:9px }
 .new button { height:40px; width:40px; background:var(--page); border-radius:8px; box-shadow:0 1px 3px #25262712 }
 .new button:hover { color:var(--blue); background:white }
@@ -24,6 +24,8 @@ nav h3:after { content:''; flex:1; height:1px; background:var(--rule) }
 nav button:has(span) { font-size:13px; gap:10px; height:35px; color:var(--text) }
 nav span,.account { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
 footer { padding:17px 19px; gap:11px }
+.user { flex:1; min-width:0; color:var(--ink); gap:11px; padding:0; text-align:left }
+.user svg { color:var(--rail-ink) }
 footer strong { display:grid; place-items:center; color:white; background:var(--spine); border-radius:50%; flex:none; width:35px; height:35px }
 .account { font-weight:600 }
 main { position:relative; flex:1; display:flex; flex-direction:column; min-width:0 }
@@ -37,8 +39,8 @@ main { position:relative; flex:1; display:flex; flex-direction:column; min-width
 .surface { flex:1; min-height:0 }
 .surface.masked > * { visibility:hidden }
 main>p { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); pointer-events:none }
-dialog { padding:20px; margin:auto; width:min(440px,100% - 32px); color:var(--ink); background:var(--page); border-radius:8px }
-dialog::backdrop,.shade { background:#17354342 }
+dialog[aria-label] { padding:20px; margin:auto; width:min(440px,100% - 32px); color:var(--ink); background:var(--page); border-radius:8px }
+dialog[aria-label]::backdrop,.shade { background:#17354342 }
 dialog div { padding-bottom:10px; border-bottom:1px solid var(--line) }
 dialog input { min-width:0; flex:1; background:transparent; outline:none }
 dialog section { padding-top:10px; max-height:55dvh; overflow:auto }

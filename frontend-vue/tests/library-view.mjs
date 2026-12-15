@@ -15,6 +15,7 @@ const url = 'http://127.0.0.1/library-view';
 const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const shots = process.env.LIBRARY_SHOTS;
 const grant = '2a5abaf5-4148-40da-a503-3dc2e82bf69c';
+const accountId = 'ac37dbbf-2335-44fd-81d0-5186db48094a';
 
 // Render the real SFC with scoped tide styles. Only the parent and its service boundary are fixtures.
 async function bundle() {
@@ -28,10 +29,12 @@ async function bundle() {
         import Shell from '${shell}'; createApp(Shell).mount('#app');`;
       if (id === shell) return `<script setup>
         import { reactive } from 'vue';
+        import AccountWorkspace from '../src/AccountWorkspace.vue';
         import LibraryDirectory from '../src/components/LibraryDirectory.vue';
         import { useLibraries } from '../src/composables/useLibraries';
         const events = [];
-        const view = reactive({ illustrated: true, look: 'atlas' });
+        const view = reactive({ illustrated: true, look: 'atlas', visible:true });
+        const workspace = location.hash === '#workspace';
         const lib = location.hash === '#service' ? useLibraries('alice', () => events.push(['invalid']), () => events.push(['reset'])) : reactive({
           libraries: [{ kb_id:'ocean', name:'海洋科学', role:'owner' }, { kb_id:'coast', name:'海岸观测', role:'viewer' }],
           current:null, documents:[], selected:undefined, members:[], busy:false, error:'', memberError:'', blocked:false,
@@ -50,11 +53,16 @@ async function bundle() {
         window.fixture = { lib, view, events };
       </script>
       <template><div class="tide compact" :data-look="view.look">
-        <div id="frame"><LibraryDirectory :lib="lib" :illustrated="view.illustrated" @ask="ask" /></div>
+        <div id="frame">
+          <AccountWorkspace v-if="workspace" owner-id="${accountId}" username="lin.yu" :visible="view.visible"
+            :look="view.look" :illustrated="view.illustrated" />
+          <LibraryDirectory v-else :lib="lib" :illustrated="view.illustrated" @ask="ask" />
+        </div>
       </div></template><style scoped src="../src/styles/tide.css"></style>`;
     },
   };
   const { output } = await build({ root, configFile: false, plugins: [fixture, vue()], logLevel: 'error',
+    resolve: { alias: { '@': normalizePath(resolve(root, 'src')) } },
     build: { write: false, rollupOptions: { input: entry } } });
   const css = output.find(asset => asset.fileName.endsWith('.css')).source;
   const js = output.find(asset => asset.isEntry).code;
@@ -73,7 +81,7 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const focused = async item => assert.ok(await item.evaluate(el => el === document.activeElement), `Focus lost on ${item}`);
 async function fit(page) {
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll(
-    'html,#frame,.page,.container,.entry,.title,.tabs,.inspector,.paper,dialog,button,.inside,h1,p')]
+    'html,#frame,.page,.container,.entry,.title,.tabs,.inspector,.paper,dialog,button,.inside,h1,p,dialog code,dialog textarea')]
     .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
     .map(el => [el.tagName, el.className, el.scrollWidth, el.clientWidth])), []);
 }
@@ -207,6 +215,50 @@ async function taskReturn(page) {
     {oldMarkedCurrent:false,oldActions:0,visible:true});
 }
 
+async function profile(page, width) {
+  await page.goto('about:blank');
+  await page.goto(url+'#workspace');
+  await page.locator('.account-workspace').waitFor();
+  await page.evaluate(width => {
+    Object.assign(window.fixture.view, {look:width===390 ? 'atlas' : 'pine', illustrated:false});
+    Object.defineProperty(navigator, 'clipboard', {value:{async writeText(value) {
+      if (window.denied) throw new Error('unavailable');
+      window.copied = value;
+    }}});
+  },width);
+  if (width <= 780) await button(page,'展开侧栏').tap();
+  const entry = button(page,'我的账号');
+  assert.equal(await entry.count(), 1, 'Signed-in workspace must expose the account dialog');
+  if (width <= 780) await entry.tap(); else await entry.press('Enter');
+  const dialog = page.getByRole('dialog',{name:'我的账号'});
+  assert.equal(await dialog.locator('#my-name').innerText(), 'lin.yu');
+  assert.equal(await dialog.locator('#my-id').innerText(), accountId);
+  await fit(page);
+  await snapshot(page, `profile-${width}`);
+  for (const [label,value] of [['登录名','lin.yu'],['账号编号',accountId]]) {
+    const copy = button(dialog,'复制'+label);
+    await copy.click();
+    assert.equal(await page.evaluate(() => window.copied), value);
+    assert.equal(await dialog.getByRole('status').innerText(), label+'已复制。');
+  }
+  await page.evaluate(() => { window.denied=true; });
+  await button(dialog,'复制账号编号').click();
+  assert.equal(await page.evaluate(() => getSelection().toString()), accountId);
+  assert.match(await dialog.getByRole('status').innerText(), /手动复制/);
+  await page.keyboard.press('Escape');
+  await focused(entry);
+  assert.equal(await page.locator('#my-id').count(), 0);
+  await entry.click();
+  assert.equal(await dialog.getByRole('status').innerText(), '');
+  await page.evaluate(() => { window.fixture.view.visible=false; });
+  await dialog.waitFor({state:'detached'});
+  assert.ok(!(await page.locator('#frame').textContent()).includes(accountId));
+  if (width <= 780) {
+    await page.keyboard.press('Escape');
+    await focused(button(page,'展开侧栏'));
+  }
+}
+
 async function boundaries(page, width) {
   const click = name => button(page,name).click();
   const modal = page.getByRole('dialog');
@@ -240,24 +292,69 @@ async function boundaries(page, width) {
   await focused(role);
   await role.selectOption('viewer');
   await click('确认更改');
-  assert.deepEqual(await events(page), [['saveMember','chen','viewer','grant-1']]);
+  assert.deepEqual(await events(page), [['saveMember','chen','viewer',{member_id:'grant-1'}]]);
+  await focused(role);
   await click('添加成员');
-  await page.getByLabel('用户名', {exact:true}).fill('previous');
+  assert.equal(await page.locator('.notice').count(), 0, 'No stale receipt over a new form');
+  const login = modal.getByLabel('登录名', {exact:true});
+  const number = modal.getByLabel('账号编号', {exact:true});
+  const select = modal.getByLabel('库内角色');
+  const submit = button(modal,'核对并添加');
+  await focused(login);
+  assert.equal(await select.inputValue(), 'viewer');
+  await login.fill('previous');
+  assert.ok(await submit.isDisabled());
+  await page.keyboard.press('Tab');
+  await focused(number);
+  await number.fill(accountId);
+  assert.ok(await number.evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'Account ID clipped');
+  await number.press('Enter');
+  await focused(select);
+  await fit(page);
+  await snapshot(page, `add-${width}`);
   await forceClose(page);
   await click('添加成员');
-  assert.equal(await page.getByLabel('用户名', {exact:true}).inputValue(), '');
-  await page.getByLabel('用户名', {exact:true}).fill('  lin  ');
-  await page.getByLabel('库内角色').selectOption('editor');
-  await click('添加');
-  assert.deepEqual(await events(page), [['saveMember','lin','editor']]);
+  assert.equal(await login.inputValue(), '');
+  assert.equal(await number.inputValue(), '');
+  await number.fill(' '+accountId+' ');
+  assert.ok(await submit.isDisabled());
+  await select.selectOption('editor');
+  for (const [name,error] of [['\u212Aelvin',/格式/],['owner',/已是所有者/],['CHEN',/已是成员/]]) {
+    await login.fill(name);
+    await submit.click();
+    await focused(login);
+    assert.match(await modal.getByRole('alert').innerText(),error);
+    assert.deepEqual(await events(page),[]);
+  }
+  await login.fill('  lin  ');
+  assert.equal(await modal.getByRole('alert').innerText(),'');
+  await submit.click();
+  assert.deepEqual(await events(page), [['saveMember','lin','editor',{account_id:accountId}]]);
+  await focused(button(page,'添加成员'));
   await click('移除 chen');
   await update(page, {members:[members[0], {...members[1], member_id:'grant-2'}]});
   assert.ok(await button(page,'确认移除').isDisabled());
   assert.deepEqual(await events(page), [], 'Must not apply confirmation to a new grant');
   if (await modal.isVisible()) await page.keyboard.press('Escape');
+  await focused(button(page,'添加成员'));
   await click('移除 chen');
   await click('确认移除');
   assert.deepEqual(await events(page), [['removeMember','grant-2']]);
+  await click('添加成员');
+  await login.fill('private-draft');
+  await number.fill(accountId);
+  await update(page,{current:{kb_id:'ocean',name:'海洋科学',role:'viewer'}});
+  assert.equal(await modal.count(),0);
+  assert.equal(await page.locator('#account-id,.member').count(),0);
+  assert.equal(await button(page,'添加成员').count(),0);
+  await update(page,{current:{kb_id:'ocean',name:'海洋科学',role:'owner'}});
+  await click('成员');
+  await click('添加成员');
+  assert.equal(await login.inputValue(),'');
+  assert.equal(await number.inputValue(),'');
+  await page.keyboard.press('Escape');
+  await focused(button(page,'添加成员'));
+  assert.deepEqual(await events(page), [['loadMembers']]);
   await click('切换知识库');
   await forceClose(page);
   await click('切换知识库');
@@ -346,6 +443,10 @@ async function boundaries(page, width) {
 async function service(page) {
   const kb = {kb_id:'new', name:'新库', role:'owner'};
   const member = {...members[1], member_id:grant};
+  const added = {username:'lin.yu', member_id:'grant-lin', role:'viewer'};
+  const unconfirmed = {username:'lin.yu2', member_id:'grant-lin2', role:'editor'};
+  const pair = {username:'lin.yu', account_id:accountId, role:'viewer'};
+  const release = Promise.withResolvers();
   const requests = [];
   const responses = [
     ['GET', '', 200, {libraries:[]}],
@@ -355,16 +456,23 @@ async function service(page) {
     ['DELETE', '/new/members/'+grant, 409],
     ['GET', '/new/members', 200, {members:[members[0],member]}],
     ['DELETE', '/new/members/'+grant, 204],
+    ['PUT', '/new/members', 404, {detail:'private'}, {...pair, username:'lin.yu2'}],
+    ['GET', '/new/members', 200, {members:[members[0]]}],
+    ['PUT', '/new/members', 200, added, pair],
+    ['PUT', '/new/members', 503, {}, {username:'lin.yu2', account_id:'ca064a43-a1f7-4112-b245-39f884714d99', role:'editor'}],
+    ['GET', '/new/members', 503, {}],
+    ['GET', '/new/members', 200, {members:[members[0],added,unconfirmed]}],
     ['GET', '', 200, {libraries:[]}],
     ['GET', '', 200, {libraries:[]}],
   ];
-  await page.route('**/api/v1/libraries**', route => {
+  await page.route('**/api/v1/libraries**', async route => {
     const req = route.request();
     if (req.url().endsWith('/tasks')) return route.fulfill({json:{tasks:[]}});
     if (req.url().endsWith('/preview')) return route.fulfill({json:{...docs[0],sections:[],truncated:false}});
     const expected = responses[requests.length];
     requests.push([req.method(), new URL(req.url()).pathname, req.postDataJSON()]);
     if (!expected) return route.abort();
+    if (expected[2] === 404) await release.promise;
     return route.fulfill({status:expected[2], json:expected[3]});
   });
   // A hash-only navigation would keep the previous test's Vue instance alive.
@@ -384,6 +492,49 @@ async function service(page) {
   await button(page,'确认移除').click();
   await page.getByRole('dialog').waitFor({state:'detached'});
   assert.equal(await button(page,'移除 chen').count(), 0);
+  const add = button(page,'添加成员');
+  const login = page.locator('#library-username');
+  const number = page.locator('#account-id');
+  const send = page.locator('dialog [type=submit]');
+  const dialog = page.getByRole('dialog');
+  await add.click();
+  await login.fill('lin.yu2');
+  await number.fill(accountId);
+  const geometry = () => page.locator('dialog, dialog [type=submit]').evaluateAll(nodes => nodes.map(n => {
+    const {x,y,width,height} = n.getBoundingClientRect();
+    return [x,y,width,height];
+  }));
+  const before = await geometry();
+  await send.click();
+  assert.ok(await send.isDisabled() && await login.isDisabled() && await number.isDisabled());
+  assert.deepEqual(await geometry(),before);
+  release.resolve();
+  await dialog.getByText('登录名与账号编号不匹配。').waitFor();
+  await focused(login);
+  assert.equal(await number.inputValue(),accountId);
+  assert.equal(await login.inputValue(),'lin.yu2');
+  await login.fill(' LIN.YU ');
+  await send.click();
+  await button(page,'移除 lin.yu').waitFor();
+  await focused(add);
+  assert.ok(!(await page.locator('#frame').textContent()).includes(accountId));
+  await add.click();
+  await login.fill('lin.yu2');
+  await number.fill('ca064a43-a1f7-4112-b245-39f884714d99');
+  await page.locator('#library-role').selectOption('editor');
+  await send.click();
+  const refresh = button(page,'刷新核对');
+  await dialog.waitFor({state:'detached'});
+  await focused(refresh);
+  assert.equal(await page.locator('.member').count(),0);
+  assert.ok(await add.isDisabled());
+  await refresh.click();
+  await page.getByRole('alert').filter({hasText:/暂时无法读取/}).waitFor();
+  assert.ok(await add.isDisabled());
+  await refresh.click();
+  await button(page,'移除 lin.yu2').waitFor();
+  await focused(add);
+  assert.equal(await page.locator('.notice').textContent(),'已刷新成员列表');
   await button(page,'文档').click();
   await page.locator('.catalogue .jacket-action').first().click();
   await page.evaluate(() => window.fixture.lib.refresh());
@@ -394,7 +545,7 @@ async function service(page) {
   assert.equal(await page.evaluate(() => window.fixture.lib.blocked), true);
   await button(page,'不使用知识库').click();
   assert.equal(await page.evaluate(() => window.fixture.lib.blocked), false);
-  assert.deepEqual(requests, responses.map(([method,path]) => [method, '/api/v1/libraries'+path, method==='POST' ? {name:'新库'} : null]));
+  assert.deepEqual(requests, responses.map(([method,path,,,body]) => [method, '/api/v1/libraries'+path, method==='POST' ? {name:'新库'} : body ?? null]));
 }
 
 async function documents(page,width) {
@@ -508,6 +659,8 @@ async function main() {
       page.setDefaultTimeout(4000);
       page.on('pageerror', e => issues.push(e.message));
       page.on('console', m => {
+        if (m.location().url === 'http://127.0.0.1/api/v1/libraries/new/members' &&
+            /^Failed to load resource: .*\b(404|503)\b/.test(m.text())) return;
         if (m.location().url === `http://127.0.0.1/api/v1/libraries/new/members/${grant}` &&
             /^Failed to load resource: .*\b409\b/.test(m.text())) return;
         if (['error','warning'].includes(m.type())) issues.push(m.text());
@@ -518,6 +671,12 @@ async function main() {
         issues.push('Unexpected request');
         return route.abort();
       });
+      if ([320,390,1440].includes(width)) {
+        await profile(page,width);
+        await page.goto('about:blank');
+        assert.deepEqual(issues, []);
+        console.log('PASS own login and account ID, copy, fallback and focus',width);
+      }
       if (width <= 390) {
         await taskReturn(page);
         console.log('PASS pending version recheck and last-row focus/visibility',width);
