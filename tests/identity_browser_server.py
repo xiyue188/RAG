@@ -4,6 +4,7 @@ import asyncio
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
@@ -91,8 +92,14 @@ def serve(root, args, sock, resources):
     from backend.services import identity, chat_service
     from backend.db import session as db
 
-    class FixedModel:
-        def answer_smart_stream(self, question, results, *, conversation_context):
+    class FixedModel(chat_service.LLMClient):
+        # Strict mode checks the original answering methods. Keep the real citation
+        # prompt, attempt check and parser, but never initialize a provider SDK.
+        def __init__(self):
+            self.provider = 'openai'
+
+        def answer_smart_selected_stream(self, question, assessment, conversation_context=None, system_prompt=None):
+            results = assessment.selected_documents
             if args.library:
                 if results:
                     yield '【本地联测 · 合成资料】' + results[0]['document']
@@ -101,10 +108,18 @@ def serve(root, args, sock, resources):
             yield 'fixed response '
             yield question
 
-        def answer_with_citations_stream(self, question, results, conversation_context):
+        def _stream_openai(self, prompt, system_prompt, temperature, max_tokens):
+            # Echo just the current documents, excluding prior turns and prompt examples.
+            block = prompt.rpartition('\n文档：\n')[2].partition('\n\n问题：')[0]
+            rows = re.split(r'(?:\A|\n\n)\[doc_(\d+)\] 来源: [^\n]*\n内容: ', block)
+            if len(rows) < 3 or rows[0]:
+                raise ValueError('Unexpected inline citation prompt')
             yield '【本地联测 · 合成资料】'
-            for index, row in enumerate(results, 1):
-                yield f"{row['document']}[doc_{index}]"
+            if system_prompt == config.SYSTEM_PROMPT_STRICT:
+                # A supplementary character and a literal [1] precede the real UTF-16 anchor.
+                yield '样本\U0001d434[1]：'
+            for index, text in zip(rows[1::2], rows[2::2], strict=True):
+                yield f'{text}[doc_{index}]'
 
     chat_service.LLMClient = FixedModel
     from identity_browser_library import ocean_retriever, seed_library

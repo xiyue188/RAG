@@ -99,7 +99,7 @@ async function recoverInterrupted(page, previous) {
   const lookup = /\/api\/v1\/(runs|chat\/history)\//;
   const calls = [];
   const track = request => {
-    if (request.url().startsWith(api + '/chat') || request.url().startsWith(api + '/runs/')) calls.push(request);
+    if (request.url() === stream || lookup.test(request.url())) calls.push(request);
   };
   const release = Promise.withResolvers();
   let committed;
@@ -143,7 +143,7 @@ async function recoverInterrupted(page, previous) {
     const history = api + '/chat/history/' + id;
     assert.deepEqual(calls.map(r => r.url()), [stream, run]);
     release.resolve();
-    await article.getByText('已完成', {exact:true}).waitFor();
+    await article.getByText('通用知识，未启用检索', {exact:true}).waitFor();
     assert.equal((await article.locator('.answer').innerText()).trim(), answer.trim());
     assert.equal(await article.locator('.citation-marker,.byline button').count(), 0);
     await button(article, '追踪摘要').click();
@@ -151,10 +151,13 @@ async function recoverInterrupted(page, previous) {
     await panel.getByText(trace, {exact:true}).waitFor();
     const fields = await panel.locator('dt').evaluateAll(rows => Object.fromEntries(
       rows.map(row => [row.textContent, row.nextElementSibling.textContent])));
-    assert.equal(fields['来源'], '未确认');
-    assert.equal(fields['引用数'], '未确认');
+    assert.equal(fields['来源'], '通用知识，未启用检索');
+    assert.equal(fields['被引'], '0');
     assert.equal(await panel.locator('.source').count(), 0);
-    assert.deepEqual(calls.map(r => [r.method(), r.url()]), [['POST',stream], ['GET',run], ['GET',history]]);
+    assert.deepEqual(calls.map(r => [r.method(), r.url()]), [['POST',stream], ['GET',run], ['GET',history], ['GET',run+'/replay']]);
+    const replay = await (await calls[3].response()).json();
+    assert.equal(replay.trace_id,trace);
+    assert.equal(replay.context_evidence.source,'disabled');
     const owner = await calls[0].headerValue('X-Workspace-User');
     assert.ok(owner);
     for (const request of calls.slice(1)) assert.equal(await request.headerValue('X-Workspace-User'), owner);
@@ -167,7 +170,7 @@ async function recoverInterrupted(page, previous) {
     assert.equal(rows.at(-2).content, question);
     assert.equal(rows.at(-1).metadata.trace_id, trace);
     assert.equal(rows.at(-1).content, answer);
-    console.log('PASS committed SSE truncated after first chunk, one POST, same-trace run then history, no inferred source or citations');
+    console.log('PASS committed SSE truncated after first chunk, one POST, same-trace run, history and persisted source');
     return {trace, answer};
   } finally {
     release.resolve();

@@ -100,6 +100,6 @@ async def seed_library(retriever):
                 ids=[f'{version}_chunk_0'], documents=[text],
                 embeddings=retriever.embedder.encode_documents([text], to_list=True),
                 metadatas=[dict(document_id=doc_id, version_id=version, doc_key=version, file=filename,
-                                total_chunks=1, seq=0, category='海洋科学')],
+                                total_chunks=1, seq=0, char_start=0, char_end=len(text), category='海洋科学')],
             )
         await retrieval_snapshot(retriever, versions=versions)

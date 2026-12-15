@@ -75,6 +75,9 @@ async function check(browser, mode) {
         if (name.endsWith('/documents')) return route.fulfill({json:{documents:[{document_id:'D1',filename:'笔记.md',version_id:'V1',chunk_count:1}]}});
       }
       if (mode === 'interrupted' || mode === 'cancel-check' || mode === 'scoped') {
+        if (name.endsWith('/chat/sessions')) return route.fulfill({json:{sessions:[],next_cursor:null}});
+        if (name.endsWith('/runs/confirmed/replay')) return route.fulfill({json:{session_id:'one',trace_id:'confirmed',
+          query:'问题一',answer:'开头和结尾',status:'ok',replay_status:'not_recorded',replay_source:'persisted',context_evidence:null}});
         if (name.endsWith('/mode')) return route.fulfill({json:{mode:'account'}});
         if (name.endsWith('/me')) return route.fulfill({json:{id:'a',username:'alice',role:'user'}});
         if (name.endsWith('/stream')) return route.fulfill({contentType:'text/event-stream',body:[
@@ -138,9 +141,10 @@ async function check(browser, mode) {
     recovery.release();
     await page.getByText('开头和结尾',{exact:true}).first().waitFor({timeout:4000});
     await click('分析');
-    assert.equal(await page.locator('dt').getByText('引用数').locator('..').locator('dd').last().textContent(),'未确认');
+    await page.getByText('证据未记录',{exact:true}).waitFor();
+    assert.equal(await page.locator('.stages').count(),0);
     await click('对照');
-    await page.getByText('尚未确认引用。').waitFor({timeout:3000});
+    await page.getByText('未保存证据').waitFor({timeout:3000});
     const answer = await layout(page, 'answer');
     const loading = await holdDocuments(page);
     const focus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
