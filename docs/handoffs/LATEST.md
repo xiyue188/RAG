@@ -1,21 +1,25 @@
-# 交接 · 2026-12-15 · M3B-09 运行记录与恢复验收通过
+# 交接 · 2026-12-15 · 可信问答 V1 待看稿
 
-[当前队列](../../STATUS.md) · [M3B-09 详规](../plans/M3B-09-run-lifecycle.md) · [M3B-09 审查](../reviews/2026-12-15-M3B-09.md) · [运行决策](../decisions/ADR-010-direct-chat-runs.md) · [文档移除看稿](../plans/M3A-08-document-removal.md)。
+[当前队列](../../STATUS.md) · [M3B-10 详规](../plans/M3B-10-context-evidence.md) · [M3B-09 验收](../reviews/2026-12-15-M3B-09.md) · [ADR-010](../decisions/ADR-010-direct-chat-runs.md)。
 
-M3B-09 方案 B 已完成。本人在账号入口复制编号，库主凭登录名和编号新增，移除重加更换授权代次。问答在检索前登记 `trace_id`，成功才写入消息与证据，断流和回执丢失只按同号查询，不重跑模型。旧版客户端不会按新协议自动恢复。
+## 当前基线
 
-## 复现与边界
+- 本轮从 `main` 的 `bad1fde` 开始。`cf980cd` 统一上下文和引用定位，`177d560` 保存问答快照，`19c5c90` 增加受权读回，`a8ba4e7` 兼容前端回执。
+- M3B-09 的运行登记、终态、只读追踪查询及断流恢复已经验收。未迁移在用库，未做公网部署。
+- 本轮纯函数复现：0.95 候选进入上下文，0.10 候选被上下文阈值排除；若将原检索列表交给引用 Prompt，后者仍被发送。`rag/citation.py` 的 Prompt 与解析均遵循传入列表，但 `chat_service.py` 传入的是原始结果。
+- Git 历史审查：引用生成和上下文筛选原先职责分离是有意设计；两者未接用同一筛选结果是测试覆盖遗漏的历史接线缺口。独立只读复核给出相同结论。
 
-按 [README](../../README.md) 在独立临时目录启动，登录 `alice` 新建库，授权 `bob` 编辑、`carol` 阅读。依次上传、阅读、同名失败、重试、问答、断流恢复、重启、撤权。`frontend-vue/tests/identity-browser.cjs` 与 `documents-browser.cjs` 可复验整条路径。SQLite、Chroma、队列、原件与浏览器真实运行，嵌入和生成使用固定替身。后端 931 项、前端 290 项、类型、构建和浏览器验收通过。未使用真实资料、付费模型或公网部署。
+## 当前执行
 
-1. `AccountWorkspace.vue` 区分同页导航与受限复核。`LibraryDirectory.vue` 组织目录、处理记录和成员。`useLibraryDocuments.ts` 跟踪授权代次、请求取消和回执，`useLibraries.ts` 按问答选区核对版本变化。
-2. `backend/api/library_documents.py` 核实身份与提交参数，`library_ingest.py` 确认同次操作，`ingest_service.py` 与 `publication.py` 在短事务内验证写权限与活动版本。`library_preview.py` 从核对过摘要的原件提取节选。
-3. 迁移 `af90d54315b0` → `f30913dfad3e`，17 张业务表。单机旧任务无归属，单进程重启后账号未完成任务需要重新选文件。非空元数据禁止降级。恢复需同一时点的关系库、原件与向量副本。
-4. 进入下一项前阅读 `backend/services/chat_service.py`、`backend/api/sse.py`、`backend/api/runs.py`、`backend/services/run_lookup.py` 和 `backend/repositories/runs.py`。对照真实会话、追踪号与库版本。M3B-10 先规划检索结果、实际上下文、来源策略和引用校验的差异，涉及可见界面必须先交 HTML 样稿。课程材料继续区分实测和模型替身。
+所有者已授权连续完成 M3B-10 和 M3B-11，并接受推荐方案 B 的分阶段边界。M3B-10 后端已统一结构化上下文选择、实际模型输入、引用编号解析、来源策略、UTF-16 位置与可持久化证据状态；M3B-11 后端已提供有界会话列表和不重跑模型/检索的 trace 回放。
 
-## 当前边界
+正式 UI 仍遵守独立的原型确认关：新增可见交互先交版本化 HTML，未经所有者确认不改正式 UI。PDF 页级定位不能从现有提取坐标可靠推断；不重切真实资料，不把被引说成已获支持。
 
-- `GET /api/v1/runs/{trace_id}` 只读返回追踪号、状态、阶段和会话号，不是完整回放面板。
+[联合复验](../reviews/2026-12-15-M3B-10-11.md)记录修前全量 986 项、修后定向 277 项，以及前端 292 项、类型检查和构建。下一步是[可信问答 V1](../prototypes/DeepBlue-Brain-trusted-chat-v1.html)的[界面确认](../plans/M3B-trusted-chat-ui.md)。接入时从 `/chat/sessions` 发现会话，按历史消息携带的 `trace_id` 获取[独立回放](../plans/M3B-11-history-replay.md#12-实际交付契约)。保持原回答，切换策略只影响下一轮。
+
+## 仍适用的边界
+
+- `GET /api/v1/runs/{trace_id}` 保持最小状态查询；`GET /api/v1/runs/{trace_id}/replay` 只读返回已保存的消息与证据事实，不重跑模型或检索。
 - 断流表示未知，不表示提供商已停止。没有远程取消写接口。
 - `清空`只取消本次问答选区，不删除文档。文档移除 V1 仍是离线样稿，未进入正式工程。
-- 固定模型只证明协议、权限和保存一致性，不证明回答质量。未测 PostgreSQL 并发、真机、其他浏览器、付费模型、断电和多进程。
+- 固定模型只证明协议、权限和保存一致性，不证明回答质量。

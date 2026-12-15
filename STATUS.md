@@ -2,17 +2,19 @@
 
 ## 当前位置 · 2026-12-15
 
-[第二版路线](docs/ROADMAP.md)生效。M3A-06 至 08 已在隔离环境验收，M3B-09 方案 B 已完成隔离验收。当前分支交付至 `2c4c256`，待本轮记录提交后快进 GitHub `main`。未迁移在用库，未部署公网。
+[第二版路线](docs/ROADMAP.md)生效。M3A-06 至 08、M3B-09 已隔离验收。M3B-10/11 后端及前端回执处理已落地。[联合复验](docs/reviews/2026-12-15-M3B-10-11.md)区分了修前全量 986 项与修后定向 277 项。前端 292 项、类型检查与构建通过。未迁移在用库，未部署公网。
 
-正式账号页保留 V5 灯塔，接通建库、成员、上传、替换、重试、预览、选择、引用对照与分析。问答受理前登记运行，断流按原追踪号只读核对，撤权、换版、清除和重启均复核原范围。后端 931 项、前端 Node 290 项、类型与构建通过。参见[M3B-09 审查](docs/reviews/2026-12-15-M3B-09.md)、[M3A-08 三账号实测](docs/reviews/2026-12-15-M3A-08.md)、[本机启动](README.md)。固定模型不能验证回答质量。
+正式账号页保留 V5 灯塔、建库、成员、上传、替换、重试、预览、选择及原有三栏。问答受理前登记运行，断流按原追踪号只读核对。参见[M3B-09 审查](docs/reviews/2026-12-15-M3B-09.md)、[M3A-08 三账号实测](docs/reviews/2026-12-15-M3A-08.md)、[本机启动](README.md)。
 
 ## 下一步：唯一当前队列
+
+**M3B-UI-01 待看稿**。[可信问答 V1](docs/prototypes/DeepBlue-Brain-trusted-chat-v1.html) · [界面范围](docs/plans/M3B-trusted-chat-ui.md)。待所有者确认后在正式 Vue 接入历史、下一轮策略、引用定位与证据分析，并实测刷新、撤权和手机布局。M3B 整体尚未验收。
 
 **M3B-09 方案 B 已验收**。[详规](docs/plans/M3B-09-run-lifecycle.md)和[ADR-010](docs/decisions/ADR-010-direct-chat-runs.md)记录受理、终态、恢复和边界。[成员核验 V1 已验收](docs/reviews/2026-12-15-MC1.md)。[文档移除 V1](docs/plans/M3A-08-document-removal.md)只完成离线样稿和详规，正式 UI 与接口仍待所有者看稿和授权。真实资料归属迁移、物理删除和公网发布另行批准。
 
 所有者已确认 [V5](docs/prototypes/DeepBlue-Brain-v5.html)、[登录 V1](docs/prototypes/DeepBlue-Brain-login-v1.html) 和[知识库 V1](docs/prototypes/DeepBlue-Brain-library-v1.html)。知识库稿中的简化问答仅演示往返，正式新建对话保留 V5。单机 local、未归属数据和旧摄入任务均不向账号开放。
 
-「清空」当前只清除本次问答的文档选择，保留目录、文件、版本、预览和历史。已交付离线样稿把它与单份「从知识库移除」分开。下一项 M3B-10 需要先详规并确认引用与来源的可见差异，再进入正式界面改动。
+「清空」只清除本次问答的文档选择，保留目录、文件、版本、预览和历史。
 
 **M2.5 本地隔离验收通过。** [01 恢复](docs/plans/M2.5-01-baseline.md) · [02 解析](docs/plans/M2.5-02-extraction.md) · [03 迁移](docs/plans/M2.5-03-schema.md) · [04 版本发布](docs/plans/M2.5-04-publication.md) · [05 可靠流](docs/plans/M2.5-05-stream.md) · [联合审查](docs/reviews/2026-12-12-M2.5.md)。当时后端 605、前端 90 通过。替身不代表真实模型效果。存量恢复和迁移未放行。
 
