@@ -307,7 +307,7 @@ async def test_private_post_and_sse_survive_cold_restart_without_cross_account_r
         start.assert_called_once_with(account=True)
         tasks = ingest_service._worker_task, ingest_service._sweeper_task
         assert all(task is not None and not task.done() for task in tasks)
-        await _sign_in(alice, "alice")
+        actor = await _sign_in(alice, "alice")
         await _sign_in(bob, "bob")
         assert (await alice.get("/api/v1/chat/stream-get")).status_code == 405
         assert (await alice.get("/api/v1/chat/message")).status_code == 405
@@ -329,7 +329,18 @@ async def test_private_post_and_sse_survive_cold_restart_without_cross_account_r
         assert "".join(f["data"]["content"] for f in frames if f["type"] == "answer_chunk") == "answer to beta"
         bob_id = frames[0]["data"]["session_id"]
         bob_trace = frames[-1]["data"]["trace_id"]
+        assert frames[0]['data']['trace_id'] == bob_trace
         assert alice_id != bob_id and alice_trace != bob_trace
+        from backend.repositories import RunRepository
+        async with db_session.session_scope() as sql:
+            repo = RunRepository(sql)
+            other_run = await repo.create('outside chat', owner_id=actor)
+            pending = await repo.create('unanswered', owner_id=actor, route='direct')
+            await repo.add_step(pending.id, seq=1, node='direct_chat', owner_id=actor,
+                                state_snapshot={'follow_up': False, 'library': False})
+        pending_url = f'/api/v1/runs/{pending.trace_id}'
+        assert (await alice.get(pending_url)).json()['status'] == 'running'
+        assert (await bob.get(pending_url)).status_code == 404
         cookies = alice.cookies, bob.cookies
 
     assert all(task.done() for task in tasks)
@@ -343,6 +354,13 @@ async def test_private_post_and_sse_survive_cold_restart_without_cross_account_r
         assert all(task is not None and not task.done() for task in (
             ingest_service._worker_task, ingest_service._sweeper_task,
         ))
+        async with _browser(app, cookies[0]) as client:
+            assert (await client.get(pending_url)).json() == {
+                'trace_id': pending.trace_id, 'status': 'unknown', 'stage': 'restart', 'session_id': None,
+            }
+        async with db_session.session_scope() as sql:
+            untouched = await RunRepository(sql).get_by_trace(other_run.trace_id, owner_id=actor)
+            assert untouched.status == 'running'
         for jar, own, other, question, trace in (
             (cookies[0], alice_id, bob_id, "alpha", alice_trace),
             (cookies[1], bob_id, alice_id, "beta", bob_trace),
@@ -356,6 +374,10 @@ async def test_private_post_and_sse_survive_cold_restart_without_cross_account_r
                 denied = await client.get(f"/api/v1/chat/history/{other}")
                 assert denied.status_code == 404
                 assert denied.json() == {"detail": "conversation_unavailable"}
+                receipt = await client.get(f'/api/v1/runs/{trace}')
+                assert receipt.json() == {'trace_id': trace, 'session_id': own, 'status': 'ok', 'stage': 'complete'}
+                assert (await client.delete(f'/api/v1/chat/session/{own}')).status_code == 200
+                assert (await client.get(f'/api/v1/runs/{trace}')).status_code == 404
 
 
 @pytest.mark.asyncio

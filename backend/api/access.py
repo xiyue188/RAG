@@ -14,6 +14,7 @@ from backend.db.session import session_scope
 
 logger = logging.getLogger(__name__)
 _PREFIX = '/api/v1'
+_RUNS = _PREFIX + '/runs/'
 _PUBLIC = {'/live', '/health', '/', '/docs', '/redoc', '/openapi.json', '/docs/oauth2-redirect'}
 _AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout', 'mode')}
 
@@ -26,6 +27,7 @@ class _Delivery:
     token: str | None
     grants: frozenset[str] = frozenset()
     membership_changed: bool = False
+    clearing: bool = False
     cleared: bool = False
     revoked: bool = False
     sending: bool = False
@@ -120,7 +122,8 @@ async def chat_options(
     if clear:
         if any(d.sending and d.owner == actor.id and d.chat == session_id for d in pending):
             raise HTTPException(409, 'conversation_busy')
-        request.state.clearing = session_id
+        # A run lookup can finish after this guard, while the delete is still pending.
+        track_delivery(request, session_id).clearing = True
 
     async def still_authorized(transaction=None, *, answer=None):
         nonlocal delivery
@@ -180,12 +183,14 @@ class IdentityGate:
         if path.rstrip('/') == _PREFIX + '/chat/stream-get':
             return 405, 'post_required'
         token = request.cookies.get(cookie_name(self.origin))
-        actor = await identity.current_user(token)
+        run_path = path.startswith(_RUNS)
+        read_run = run_path and request.method == 'GET' and '/' not in path[len(_RUNS):]
+        actor = await identity.current_user(token, touch=not run_path)
         expected = request.headers.getlist('x-workspace-user')
         if actor is None or (expected and expected != [actor.id]):
             return 401, 'authentication_required'
-        if not (path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream', _PREFIX + '/config/thresholds',
-                         _PREFIX + '/libraries'}
+        if not (read_run or path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream',
+                                     _PREFIX + '/config/thresholds', _PREFIX + '/libraries'}
                 or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/', _PREFIX + '/libraries/'))):
             return 403, 'resource_unavailable'
         request.state.principal = actor
@@ -226,20 +231,19 @@ class IdentityGate:
         request.state.deliveries = self.deliveries
 
         async def private_send(message):
+            delivery = getattr(request.state, 'delivery', None)
             if message['type'] == 'http.response.start':
                 MutableHeaders(scope=message)['Cache-Control'] = 'no-store'
                 # A clear/logout can commit while the final query is releasing its connection.
-                clearing = getattr(request.state, 'clearing', None)
-                if clearing and message['status'] == 200:
+                if delivery and delivery.clearing and message['status'] == 200:
                     for item in self.deliveries:
-                        if item.owner == request.state.principal.id and item.chat == clearing:
+                        if item.owner == delivery.owner and item.chat == delivery.chat:
                             item.cleared = True
                 if scope['path'] == _PREFIX + '/auth/logout' and message['status'] == 204:
                     token = request.cookies.get(cookie_name(self.origin))
                     for item in self.deliveries:
                         if item.token == token:
                             item.revoked = True
-            delivery = getattr(request.state, 'delivery', None)
             if delivery and delivery.grants and not delivery.sending and message.get('body'):
                 # Only protect the actual send of a streaming frame, never model generation.
                 delivery.sending = True
@@ -264,8 +268,10 @@ def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = Fa
     if origin is not None:
         from backend.api.libraries import router as library_router
         from backend.api.library_documents import router as documents_router
+        from backend.api.runs import router as runs_router
         app.include_router(library_router, prefix=_PREFIX)
         app.include_router(documents_router, prefix=_PREFIX)
+        app.include_router(runs_router, prefix=_PREFIX)
         app.include_router(auth_router(origin, allow_local_http=allow_local_http), prefix=_PREFIX)
     app.include_router(routes.router, prefix=_PREFIX, tags=['REST API'])
     app.include_router(sse.post_router if origin else sse.router, prefix=_PREFIX, tags=['SSE Stream'])

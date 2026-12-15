@@ -222,18 +222,22 @@ async def _versions(sql, grant, ids):
                         tuple((doc, version, size) for doc, version, size, _ in rows))
 
 
-async def check_history(sql, actor_id, session_id):
-    meta = await sql.scalar(select(Session.meta).where(Session.id == session_id, Session.owner_id == actor_id))
-    if meta is None or 'library_scope' not in meta:
-        return meta, None
-    saved = meta['library_scope']
+async def restore_scope(sql, actor_id, saved) -> LibraryScope:
+    """历史和运行始终核对原有授权及版本，全库请求也不能引入后来新增的文档。"""
     grant = await authorize(sql, actor_id, saved['kb_id'])
     if grant.member_id != saved['member_id']:
         raise Unavailable
     current = await _versions(sql, grant, list(saved['versions']))
     if current.snapshot()['versions'] != saved['versions']:
         raise Unavailable
-    return meta, LibraryScope(grant.kb_id, grant.member_id, saved['all_documents'], current.documents)
+    return LibraryScope(grant.kb_id, grant.member_id, saved['all_documents'], current.documents)
+
+
+async def check_history(sql, actor_id, session_id):
+    meta = await sql.scalar(select(Session.meta).where(Session.id == session_id, Session.owner_id == actor_id))
+    if meta is None or 'library_scope' not in meta:
+        return meta, None
+    return meta, await restore_scope(sql, actor_id, meta['library_scope'])
 
 
 async def bind_chat(actor_id, session_id, *, retrieval, kb_id, document_ids):
