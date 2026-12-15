@@ -56,6 +56,7 @@ async def send_message(request: QueryRequest, http: Request):
     """仅返回与 SSE 同样确认过的、已提交的完整回答。"""
     access = await chat_options(http, request.session_id, retrieval=request.use_retrieval,
                                 kb_id=request.kb_id, document_ids=request.document_ids)
+    failure_headers = None
     try:
         chat_service = get_chat_service()
         session_id = chat_service.ensure_session_id(request.session_id)
@@ -69,6 +70,8 @@ async def send_message(request: QueryRequest, http: Request):
         async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
                 kind, data = event["type"], event["data"]
+                if kind in ("connected", "error") and "trace_id" in data:
+                    failure_headers = {"X-Trace-Id": data["trace_id"]}
                 if kind == "resolved":
                     resolved_question = data["resolved"]
                 elif kind == "answer_chunk":
@@ -86,16 +89,15 @@ async def send_message(request: QueryRequest, http: Request):
                     break
     except Exception as exc:
         logger.error("对话请求失败: %s", type(exc).__name__)
-        raise HTTPException(status_code=500, detail="对话请求失败，请稍后重试") from None
-    if error and error.get('code') == 'library_access_revoked':
-        raise HTTPException(404, 'library_access_revoked')
-    if error and error.get('code') == 'conversation_unavailable':
-        raise HTTPException(404, 'conversation_unavailable')
-    if error and error.get('code') == 'access_revoked':
-        raise HTTPException(401, 'authentication_required')
-    if error and error.get('code') == 'identity_unavailable':
-        raise HTTPException(503, 'identity_unavailable')
-    raise HTTPException(status_code=502, detail=error)
+        raise HTTPException(500, "对话请求失败，请稍后重试", headers=failure_headers) from None
+    code = error.get('code') if error else None
+    if code in ('library_access_revoked', 'conversation_unavailable'):
+        raise HTTPException(404, code, headers=failure_headers)
+    if code == 'access_revoked':
+        raise HTTPException(401, 'authentication_required', headers=failure_headers)
+    if code == 'identity_unavailable':
+        raise HTTPException(503, 'identity_unavailable', headers=failure_headers)
+    raise HTTPException(502, detail=error, headers=failure_headers)
 
 
 @router.get("/chat/history/{session_id}", summary="获取会话历史")

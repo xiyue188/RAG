@@ -4,6 +4,7 @@ SSE (Server-Sent Events) 流式接口
 
 import json
 import logging
+import re
 from contextlib import aclosing
 
 from anyio import CancelScope
@@ -32,7 +33,7 @@ def get_chat_service():
 
 # 只公开协议中的进度信息，内部事件、提示词和诊断字段不随流转发。
 _PROGRESS_FIELDS = {
-    "connected": ("session_id",),
+    "connected": ("session_id", "trace_id"),
     "resolved": ("original", "resolved"),
     "query_rewritten": ("original", "rewritten"),
     "retrieval_status": ("status",),
@@ -53,21 +54,50 @@ _RESULT_FIELDS = (
 )
 
 
-def _failure():
-    return {"type": "error", "data": {
+def _failure(trace_id: str | None = None):
+    data = {
         "code": "chat_unconfirmed", "message": "未能确认回答完成，请查看会话历史后再试",
-    }}
+    }
+    if trace_id is not None:
+        data["trace_id"] = trace_id
+    return {"type": "error", "data": data}
+
+
+def _accepted_trace(data: dict) -> str | None:
+    if "trace_id" not in data:  # 旧流只在成功回执中提供编号。
+        return None
+    trace_id = data["trace_id"]
+    # 受理号还会进入 HTTP 响应头和只读查询路径。拒绝非法值，不改写编号。
+    if (not isinstance(trace_id, str) or trace_id in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,36}", trace_id)):
+        raise ValueError("invalid accepted trace")
+    return trace_id
 
 
 async def checked_chat_events(stream, *, session_id=None, access=None):
     """HTTP 与两种 SSE 共用。正文即时转发，成功终态须等正常 EOF 和关闭。"""
     terminal = None
     has_text = False
+    event_count = 0
+    accepted_trace = None
     try:
         async for event in stream:
             if terminal is not None:
-                raise ValueError("event after done")
-            kind, data = event["type"], event["data"]
+                raise ValueError("event after terminal")
+            event_count += 1
+            kind = event["type"]
+            if kind not in _PROGRESS_FIELDS and kind not in ("done", "error", "answer_chunk", "citations"):
+                continue
+            data = event["data"]
+            if session_id is not None and data.get("session_id", session_id) != session_id:
+                raise ValueError("unexpected session")
+            if kind == "connected":
+                if event_count != 1 or not isinstance(data.get("session_id"), str) or not data["session_id"].strip():
+                    raise ValueError("invalid connected event")
+                session_id = data["session_id"]
+                accepted_trace = _accepted_trace(data)
+            elif accepted_trace is not None and data.get("trace_id", accepted_trace) != accepted_trace:
+                raise ValueError("unexpected trace")
             if kind == "done":
                 if not has_text or data.get("success") is not True:
                     raise ValueError("unconfirmed answer")
@@ -79,6 +109,10 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
                 code, message = data.get("code"), data.get("message")
                 if isinstance(code, str) and code.strip() and isinstance(message, str) and message.strip():
                     terminal = {"type": "error", "data": {"code": code, "message": message}}
+                    # 登记回执丢失后，服务可能只在收尾时确认原号。等正常 EOF 证明这是唯一事件。
+                    if event_count == 1 and code == "registration" and "trace_id" in data:
+                        terminal["data"]["trace_id"] = _accepted_trace(data)
+                        continue
                 break
             if kind == "answer_chunk":
                 text = data["content"]
@@ -89,15 +123,13 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
             elif kind == "citations":
                 public = {"citations": [CitationInfo.model_validate(c).model_dump()
                                         for c in data["citations"]]}
-            elif kind in _PROGRESS_FIELDS:
+            else:
                 public = {key: data[key] for key in _PROGRESS_FIELDS[kind] if key in data}
                 if kind == "retrieval_results":
                     public["results"] = [
                         {key: row[key] for key in _RESULT_FIELDS if key in row}
                         for row in data["results"]
                     ]
-            else:
-                continue
             yield {"type": kind, "data": public}
     except Exception as exc:
         logger.warning("对话流异常: %s", type(exc).__name__)
@@ -122,7 +154,12 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
         except Exception as exc:
             logger.warning('Final login check failed: %s', type(exc).__name__)
             terminal = {'type': 'error', 'data': {'code': 'identity_unavailable', 'message': '暂时无法核实登录状态'}}
-    yield terminal if terminal is not None else _failure()
+    # 受理只证明可按原号核对。不能为缺号的 done 补发成功回执。
+    if terminal is None:
+        terminal = _failure(accepted_trace)
+    elif terminal["type"] == "error" and accepted_trace is not None:
+        terminal["data"]["trace_id"] = accepted_trace
+    yield terminal
 
 
 class _ChatResponse(StreamingResponse):
@@ -146,6 +183,7 @@ async def _sse_event_generator(
     access: dict | None = None,
 ):
     """SSE事件生成器（POST/GET共用）"""
+    accepted_trace = None
     try:
         chat_service = get_chat_service()
 
@@ -162,10 +200,12 @@ async def _sse_event_generator(
         )
         async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
+                if event["type"] == "connected":
+                    accepted_trace = event["data"].get("trace_id")
                 yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
     except Exception as exc:
         logger.error("对话流发送失败: %s", type(exc).__name__)
-        yield f"data: {json.dumps(_failure(), ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps(_failure(accepted_trace), ensure_ascii=False)}\n\n"
 
 
 @post_router.post("/chat/stream")

@@ -11,16 +11,21 @@ from fastapi import FastAPI, HTTPException
 
 from backend.api import routes, sse
 from backend.schemas import QueryRequest
-from backend.services import chat_service as service
+from backend.services import chat_service as service, identity, libraries
 
 
 pytestmark = pytest.mark.asyncio
 BASE = "/api/v1/chat"
 PRIVATE = "internal-only-diagnostic"
 QUESTION = {"question": "Which section?", "enable_rerank": True, "enable_hybrid": False}
+FOLLOW_UP = {**QUESTION, "session_id": "s1"}
+ACCEPTED = {"type": "connected", "data": {"session_id": "s1", "trace_id": "trace-42"}}
 CHUNK = {"type": "answer_chunk", "data": {"content": "partial"}}
 DONE = {"type": "done", "data": {"success": True, "trace_id": "trace-42", "source": "documents"}}
 ERROR = {"type": "error", "data": {"code": "generation_failed", "message": "生成中断"}}
+REGISTRATION = {"type": "error", "data": {
+    "code": "registration", "message": "问答未确认受理，请稍后重试", "trace_id": "trace-42",
+}}
 CITATION = {
     "number": 2, "chunk_id": "v1_chunk_9", "doc_id": "doc_3", "file": "policy.md",
     "category": "uploaded", "content": "section", "relevance": 0.0,
@@ -36,7 +41,8 @@ class ScriptedChat:
     ensure_session_id = staticmethod(service.ChatService.ensure_session_id)
 
     async def answer_stream(self, session_id, question, use_retrieval=True, enable_multi_query=True,
-                            enable_rerank=False, enable_hybrid=True, enable_citation=True):
+                            enable_rerank=False, enable_hybrid=True, enable_citation=True, *,
+                            still_authorized=None):
         self.requests.append((session_id, question, use_retrieval, enable_multi_query,
                               enable_rerank, enable_hybrid, enable_citation))
         try:
@@ -99,6 +105,170 @@ async def test_http_and_both_stream_routes_return_the_same_confirmed_answer(chat
         assert PRIVATE not in response.text
         assert frames(response) == [*chat.events[:-1], {"type": "done", "data": receipt}]
     assert chat.requests == [("s1", "Which section?", source != "disabled", True, True, False, True)] * 3
+
+
+async def test_accepted_trace_is_public_from_connected_through_confirmation(chat, client):
+    chat.events = [
+        {"type": "connected", "data": {**ACCEPTED["data"], "run_id": 9, "detail": PRIVATE}},
+        CHUNK, DONE,
+    ]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code == 200 and http.json()["metadata"]["trace_id"] == "trace-42"
+    for response in (await client.post(BASE + "/stream", json=FOLLOW_UP),
+                     await client.get(BASE + "/stream-get", params=FOLLOW_UP)):
+        assert frames(response) == [ACCEPTED, CHUNK, DONE]
+
+
+@pytest.mark.parametrize("trace", [{}, {"trace_id": "trace-42"}])
+async def test_accepted_failure_keeps_the_trace_even_when_service_omits_it(chat, client, trace):
+    chat.events = [ACCEPTED, {"type": "error", "data": {**ERROR["data"], **trace, "detail": PRIVATE}}]
+    expected = {**ERROR["data"], "trace_id": "trace-42"}
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code == 502 and http.json() == {"detail": expected}
+    assert frames(await client.post(BASE + "/stream", json=FOLLOW_UP)) == [
+        ACCEPTED, {"type": "error", "data": expected},
+    ]
+
+
+@pytest.mark.parametrize("tail", [
+    pytest.param([ACCEPTED, CHUNK, DONE], id="repeated-connected"),
+    pytest.param([{"type": "connected", "data": {"session_id": "s1", "trace_id": "other"}}, DONE],
+                 id="switched-connected"),
+    pytest.param([{"type": "answer_chunk", "data": {"content": PRIVATE, "trace_id": "other"}}, DONE],
+                 id="foreign-chunk"),
+    pytest.param([{"type": "done", "data": {**DONE["data"], "trace_id": "other"}}], id="foreign-done"),
+    pytest.param([{"type": "done", "data": {**DONE["data"], "session_id": "other"}}], id="wrong-session"),
+    pytest.param([{"type": "done", "data": {"success": True, "source": "documents"}}], id="missing-trace"),
+    pytest.param([{"type": "error", "data": {**ERROR["data"], "trace_id": "other", "message": PRIVATE}}],
+                 id="foreign-error"),
+    pytest.param([{"type": "error", "data": {"message": PRIVATE}}], id="raw-error"),
+    pytest.param([], id="bare-eof"),
+    pytest.param([DONE, DONE], id="duplicate-terminal"),
+    pytest.param([RuntimeError(PRIVATE)], id="interrupted"),
+    pytest.param([DONE, RuntimeError(PRIVATE)], id="failed-cleanup"),
+])
+async def test_invalid_receipt_only_retains_the_original_accepted_trace(chat, client, caplog, tail):
+    chat.events = [ACCEPTED, CHUNK, *tail]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    response = await client.post(BASE + "/stream", json=FOLLOW_UP)
+    assert http.status_code == 502 and "partial" not in http.text
+    error = http.json()["detail"]
+    assert error["code"] == "chat_unconfirmed" and error["trace_id"] == "trace-42"
+    assert frames(response) == [ACCEPTED, CHUNK, {"type": "error", "data": error}]
+    assert PRIVATE not in http.text + response.text + caplog.text
+    assert "other" not in http.text + response.text and chat.closed
+
+
+@pytest.mark.parametrize("data", [
+    {"session_id": "other", "trace_id": "trace-42"}, {"trace_id": "trace-42"},
+    *[{"session_id": "s1", "trace_id": trace} for trace in (None, 42, " ", ".", "..", "x\r\nX-Bad: 1")],
+])
+async def test_invalid_connected_cannot_claim_a_run_or_expose_content(chat, client, data):
+    chat.events = [{"type": "connected", "data": data}, CHUNK, DONE]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code == 502 and "x-trace-id" not in http.headers
+    error, = frames(await client.post(BASE + "/stream", json=FOLLOW_UP))
+    assert error["type"] == "error" and error["data"]["code"] == "chat_unconfirmed"
+    assert "trace_id" not in error["data"] and http.json() == {"detail": error["data"]}
+
+
+async def test_late_connected_cannot_claim_legacy_text(chat, client):
+    chat.events = [CHUNK, ACCEPTED, DONE]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code == 502 and "x-trace-id" not in http.headers
+    chunk, error = frames(await client.post(BASE + "/stream", json=FOLLOW_UP))
+    assert chunk == CHUNK and error["type"] == "error" and "trace_id" not in error["data"]
+
+
+async def test_internal_events_are_ignored_even_with_non_object_data(chat, client):
+    chat.events = [ACCEPTED, {"type": "_citations", "data": [PRIVATE]}, CHUNK, DONE]
+    response = await client.post(BASE + "/stream", json=FOLLOW_UP)
+    assert frames(response) == [ACCEPTED, CHUNK, DONE]
+
+
+async def test_sse_encoding_failure_keeps_accepted_trace(chat, client, caplog):
+    chat.events = [ACCEPTED, {"type": "retrieval_results", "data": {
+        "results": [{"file": PRIVATE, "relevance": float("nan")}],
+    }}, CHUNK, DONE]
+    response = await client.post(BASE + "/stream", json=FOLLOW_UP)
+    start, error = frames(response)
+    assert error["type"] == "error" and error["data"]["trace_id"] == "trace-42"
+    assert start == ACCEPTED and chat.closed and PRIVATE not in response.text + caplog.text
+
+
+async def test_http_response_validation_failure_keeps_accepted_trace(chat, client, caplog):
+    chat.events = [ACCEPTED, {"type": "resolved", "data": {"resolved": [PRIVATE]}}, CHUNK, DONE]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code >= 500 and http.headers.get("X-Trace-Id") == "trace-42"
+    assert PRIVATE not in http.text + caplog.text and "partial" not in http.text
+
+
+@pytest.mark.parametrize("failure,code,status,detail", [
+    (False, "access_revoked", 401, "authentication_required"),
+    (identity.AnswerUnavailable(), "conversation_unavailable", 404, "conversation_unavailable"),
+    (libraries.Unavailable(), "library_access_revoked", 404, "library_access_revoked"),
+    (RuntimeError(PRIVATE), "identity_unavailable", 503, "identity_unavailable"),
+])
+async def test_final_access_failure_keeps_trace_and_http_detail(chat, client, monkeypatch, caplog,
+                                                               failure, code, status, detail):
+    chat.events = [ACCEPTED, CHUNK, DONE]
+    check = AsyncMock(side_effect=failure or None, return_value=False)
+    for module in (routes, sse):
+        monkeypatch.setattr(module, "chat_options", AsyncMock(return_value={"still_authorized": check}))
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    response = await client.post(BASE + "/stream", json=FOLLOW_UP)
+    assert http.status_code == status and http.json() == {"detail": detail}
+    assert http.headers.get("X-Trace-Id") == "trace-42"
+    start, chunk, error = frames(response)
+    assert (start, chunk, error["type"]) == (ACCEPTED, CHUNK, "error")
+    assert error["data"]["code"] == code and error["data"]["trace_id"] == "trace-42"
+    assert PRIVATE not in http.text + response.text + caplog.text
+    assert [call.kwargs for call in check.await_args_list] == [{"answer": ("s1", "trace-42")}] * 2
+
+
+async def test_rejection_without_acceptance_has_no_trace(chat, client):
+    chat.events = [{"type": "error", "data": {"code": "access_revoked", "message": "当前会话不可访问"}}]
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    assert http.status_code == 401 and http.json() == {"detail": "authentication_required"}
+    assert "x-trace-id" not in http.headers
+    assert frames(await client.post(BASE + "/stream", json=FOLLOW_UP)) == chat.events
+
+
+@pytest.mark.parametrize("endpoint", ["message", "stream", "stream-get"])
+async def test_only_registration_error_can_report_confirmed_trace_before_connected(chat, client, endpoint):
+    chat.events = [{"type": "error", "data": {**REGISTRATION["data"], "detail": PRIVATE, "run_id": 5}}]
+    if endpoint == "message":
+        http = await client.post(BASE + "/message", json=QUESTION)
+        assert http.status_code == 502 and http.headers.get("X-Trace-Id") == "trace-42"
+        assert http.json() == {"detail": REGISTRATION["data"]}
+    else:
+        response = (await client.get(BASE + "/stream-get", params=QUESTION) if endpoint == "stream-get"
+                    else await client.post(BASE + "/stream", json=QUESTION))
+        assert frames(response) == [REGISTRATION]
+    assert chat.closed
+
+
+@pytest.mark.parametrize("events", [
+    pytest.param([{"type": "error", "data": {**ERROR["data"], "trace_id": "trace-42"}}], id="generation"),
+    pytest.param([{"type": "error", "data": {**REGISTRATION["data"], "code": "access_revoked"}}], id="access"),
+    pytest.param([{"type": "error", "data": {"code": "registration", "message": "未受理"}}], id="missing"),
+    pytest.param([{"type": "error", "data": {**REGISTRATION["data"], "trace_id": "x\r\ny"}}], id="unsafe"),
+    pytest.param([{"type": "error", "data": {**REGISTRATION["data"], "session_id": "other"}}], id="foreign"),
+    pytest.param([{"type": "connected", "data": {"session_id": "s1"}}, REGISTRATION], id="legacy-connected"),
+    pytest.param([{"type": "_metadata", "data": {}}, REGISTRATION], id="internal-first"),
+    pytest.param([CHUNK, REGISTRATION], id="late"),
+    pytest.param([REGISTRATION, REGISTRATION], id="duplicate"),
+    pytest.param([REGISTRATION, CHUNK], id="trailing-content"),
+    pytest.param([REGISTRATION, RuntimeError(PRIVATE)], id="interrupted"),
+])
+async def test_unaccepted_error_cannot_supply_a_trace(chat, client, caplog, events):
+    chat.events = events
+    http = await client.post(BASE + "/message", json=FOLLOW_UP)
+    response = await client.post(BASE + "/stream", json=FOLLOW_UP)
+    assert http.status_code >= 400 and "x-trace-id" not in http.headers
+    assert "trace_id" not in http.text + response.text
+    assert PRIVATE not in http.text + response.text + caplog.text
+    assert [e["type"] for e in frames(response) if e["type"] in ("error", "done")] == ["error"]
 
 
 @pytest.mark.parametrize("events", [
