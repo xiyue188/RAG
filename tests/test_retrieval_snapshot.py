@@ -108,7 +108,7 @@ async def test_two_accounts_same_filename_real_chroma_and_saved_evidence(db, ret
             assert sent[-1] == ['selected coast']
             async with db.session_scope() as sql:
                 run = await sql.scalar(select(Run).where(Run.trace_id == result['metadata']['trace_id']))
-                step = await sql.scalar(select(RunStep).where(RunStep.run_id == run.id))
+                step = await sql.scalar(select(RunStep).where(RunStep.run_id == run.id, RunStep.node == 'library_scope'))
                 evidence = (await sql.scalars(select(Evidence).where(Evidence.run_id == run.id))).one()
                 assert step.state_snapshot['versions'] == {chosen:version}
                 assert evidence.chunk_id == f'{version}_chunk_0' and evidence.used_in_answer
@@ -254,6 +254,24 @@ def _inject_bm25_failure(patch, stage, question):
     return triggered
 
 
+async def _assert_failed_attempt(db, before, code, trace=None):
+    after = await _saved_rows(db)
+    for name in ('messages', 'evidence'):
+        assert after[name] == before[name]
+    assert after['runs'][:-1] == before['runs']
+    assert after['run_steps'][:-2] == before['run_steps']
+    run = after['runs'][-1]
+    assert run['status'] == 'error' and run['error'] == 'retrieval:' + code
+    assert run['session_id'] == before['runs'][0]['session_id']
+    if trace is not None:
+        assert run['trace_id'] == trace
+    scope, registered = after['run_steps'][-2:]
+    assert scope['run_id'] == registered['run_id'] == run['id']
+    assert scope['state_snapshot'] == before['run_steps'][0]['state_snapshot']
+    assert registered['state_snapshot'] == {'follow_up': True, 'library': True}
+    return after
+
+
 async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db, retriever, monkeypatch):
     from library_support import accounts
     from test_identity_access import BASE
@@ -264,7 +282,7 @@ async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db,
         history_path = BASE + '/chat/history/' + sid
         before = await _saved_rows(db)
         assert {name: len(rows) for name, rows in before.items()} == {
-            'runs': 1, 'run_steps': 1, 'messages': 2, 'evidence': 1,
+            'runs': 1, 'run_steps': 2, 'messages': 2, 'evidence': 1,
         }
         original_trace = first['metadata']['trace_id']
         assert before['runs'][0]['trace_id'] == original_trace
@@ -275,11 +293,14 @@ async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db,
                 http = await bob.post(BASE + '/chat/message', json=follow_up)
                 assert triggered == [stage]
                 assert http.status_code == 502 and http.json()['detail']['code'] == 'retrieval'
-                assert await _saved_rows(db) == before, (stage, 'message')
+                problem = http.json()['detail']
+                before = await _assert_failed_attempt(db, before, 'retrieval', problem['trace_id'])
                 stream = await bob.post(BASE + '/chat/stream', json=follow_up)
                 assert triggered == [stage, stage]
-                assert _stream_error(stream) == http.json()['detail']
-                assert await _saved_rows(db) == before, (stage, 'stream')
+                streamed = _stream_error(stream)
+                assert streamed['trace_id'] != problem['trace_id']
+                assert {**streamed, 'trace_id': problem['trace_id']} == problem
+                before = await _assert_failed_attempt(db, before, 'retrieval', streamed['trace_id'])
                 assert 'private coast paragraph' not in http.text + stream.text
                 assert len(sent) == 1
 
@@ -303,12 +324,12 @@ async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db,
         after = await _saved_rows(db)
         for name, old_rows in before.items():
             assert after[name][:len(old_rows)] == old_rows
-            assert len(after[name]) == 2 * len(old_rows), name
+            assert len(after[name]) == len(old_rows) + (2 if name in ('messages','run_steps') else 1), name
         run = after['runs'][-1]
         assert (run['session_id'], run['trace_id'], run['status']) == (sid, trace, 'ok')
         for name in ('run_steps', 'messages', 'evidence'):
             assert after[name][-1]['run_id'] == run['id'], name
-        assert after['run_steps'][-1]['state_snapshot'] == before['run_steps'][0]['state_snapshot']
+        assert after['run_steps'][-2]['state_snapshot'] == before['run_steps'][0]['state_snapshot']
         assert after['evidence'][-1]['chunk_id'] == before['evidence'][0]['chunk_id']
         assert after['evidence'][-1]['used_in_answer']
         saved = (await bob.get(history_path)).json()['history']
@@ -354,7 +375,7 @@ async def test_bm25_snapshot_get_preserves_access_failure(db, retriever, monkeyp
         monkeypatch.setattr(_PublishedView, 'get', interrupt)
         response = await bob.post(BASE + '/chat/' + path, json=follow_up)
         assert injected == [code] and len(sent) == 1
-        assert await _saved_rows(db) == before
+        await _assert_failed_attempt(db, before, code)
         assert 'private identity storage detail' not in response.text
         if path == 'stream':
             assert _stream_error(response)['code'] == code

@@ -75,7 +75,7 @@ async def test_document_selection_and_saved_scope(db, pipeline):
         async with db.session_scope() as sql:
             scope = (await sql.get(Session, sid)).meta['library_scope']
             assert scope['versions'] == {doc:version} and scope['kb_id'] == first
-            assert (await sql.scalar(select(RunStep))).state_snapshot == scope
+            assert (await sql.scalar(select(RunStep).where(RunStep.node == 'library_scope'))).state_snapshot == scope
         for changed in (payload, {**payload, 'document_ids':[]}, {'question':'通用','use_retrieval':False}):
             r = await bob.post(CHAT + 'stream', json={**changed,'session_id':sid})
             assert r.status_code == 409
@@ -177,7 +177,8 @@ async def test_revoke_while_generating(db, pipeline, monkeypatch, point):
         if point == 'retrieval':
             assert '手记.pdf' not in r.text and '已核对' not in r.text
         async with db.session_scope() as sql:
-            assert await sql.scalar(select(Run.id)) is None
+            assert (await sql.execute(select(Run.status, Run.session_id))).one() == ('error', None)
+            assert await sql.scalar(select(Message.id)) is None
 
 
 @pytest.mark.parametrize('path', ['message', 'stream', 'history'])
@@ -311,7 +312,7 @@ async def test_model_retry_requires_current_grant(db, pipeline):
         assert calls == [1]
         assert events(r)[-1]['data'].get('code') == 'library_access_revoked'
         async with db.session_scope() as sql:
-            assert await sql.scalar(select(Run.id)) is None
+            assert (await sql.execute(select(Run.status, Run.session_id))).one() == ('error', None)
             assert await sql.scalar(select(Message.id)) is None
 
 
@@ -426,4 +427,5 @@ async def test_cancel_while_provider_waits_blocks_late_retry(db, pipeline):
         assert await asyncio.to_thread(finished.wait, 10)
         assert calls == [1]
         async with db.session_scope() as sql:
-            assert await sql.scalar(select(Run.id)) is None
+            assert (await sql.execute(select(Run.status, Run.session_id))).one() == ('unknown', None)
+            assert await sql.scalar(select(Message.id)) is None

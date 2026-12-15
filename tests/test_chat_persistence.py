@@ -15,7 +15,13 @@ from __future__ import annotations
 import pytest
 import pytest_asyncio
 
-from backend.services.chat_service import _persist_run_async
+from backend.services import chat_service as chat
+
+
+async def _save_turn(**turn):
+    attempt = chat._Attempt(None)
+    await attempt.register(turn['session_id'], turn['query'], None, False, None)
+    return await chat._persist_run_async(attempt=attempt, **turn)
 
 
 # ---------------------------------------------------------------------------
@@ -49,7 +55,7 @@ def _make_citations(results: list[dict], used: int = 1) -> list[dict]:
 async def test_c3_run_row_created(db):
     """C3: 一次 Q&A 结束后 runs 表里有一行 status=ok，耗时字段正确写入。"""
     results = _make_results(2)
-    await _persist_run_async(
+    await _save_turn(
         session_id="sess-c3",
         query="测试问题",
         route="citation",
@@ -85,7 +91,7 @@ async def test_c4_evidence_recorded(db):
     results = _make_results(3)
     citations = _make_citations(results, used=2)
 
-    await _persist_run_async(
+    await _save_turn(
         session_id="sess-c4",
         query="证据测试",
         route="citation",
@@ -123,7 +129,7 @@ async def test_c4_evidence_recorded(db):
 async def test_c5_messages_persisted(db):
     """C5: 新事务内仍能读到 user/assistant 消息，assistant 消息链接 run_id。"""
     results = _make_results(1)
-    await _persist_run_async(
+    await _save_turn(
         session_id="sess-c5",
         query="持久化问题",
         route="smart",
@@ -165,10 +171,13 @@ async def test_persist_failure_reaches_caller(db, monkeypatch):
         raise RuntimeError("数据库故障（模拟）")
         yield  # noqa: unreachable — makes it a valid asynccontextmanager body
 
+    attempt = chat._Attempt(None)
+    await attempt.register('sess-err', 'x', None, False, None)
     monkeypatch.setattr(db_session_module, "session_scope", _bad_scope)
 
     with pytest.raises(RuntimeError, match='数据库故障'):
-        await _persist_run_async(
+        await chat._persist_run_async(
+            attempt=attempt,
             session_id="sess-err",
             query="x",
             route="smart",
@@ -187,7 +196,7 @@ async def test_persist_failure_reaches_caller(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_route_field_smart(db):
     """route='smart' 时 runs.route 写的是 'smart'。"""
-    await _persist_run_async(
+    await _save_turn(
         session_id="sess-smart",
         query="智能模式问题",
         route="smart",
@@ -215,7 +224,7 @@ async def test_route_field_smart(db):
 @pytest.mark.asyncio
 async def test_first_token_ms_none_when_no_token(db):
     """first_token_ms=None 传入时，数据库里记 NULL 而非 0。"""
-    await _persist_run_async(
+    await _save_turn(
         session_id="sess-no-token",
         query="无首 token 耗时",
         route="smart",
@@ -257,8 +266,30 @@ def _fresh_service():
     return service
 
 
+@pytest.mark.asyncio
+async def test_retrieval_failure_has_its_own_trace_and_no_chat(db, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from sqlalchemy import select
+    from backend.db.models import Run, Session
+    from backend.services import chat_service as chat
+
+    svc = _fresh_service()
+    svc.retriever = Mock()
+    svc.llm = Mock()
+    monkeypatch.setattr(chat, 'retrieval_snapshot', AsyncMock(side_effect=OSError('hidden')))
+    events = [event async for event in svc.answer_stream('failed', 'query')]
+    assert events[-1]['data']['code'] == 'retrieval'
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert run.trace_id == events[0]['data']['trace_id'] == events[-1]['data']['trace_id']
+        assert run.status == 'error' and run.error == 'retrieval:retrieval'
+        assert await sql.get(Session, 'failed') is None
+        assert run.session_id is None
+    assert not svc.llm.mock_calls
+
+
 async def _qa(session_id: str, question: str, answer: str) -> None:
-    await _persist_run_async(
+    await _save_turn(
         session_id=session_id, query=question, route="smart", results=[],
         full_answer=answer, citations=[], total_ms=1, first_token_ms=None,
     )

@@ -200,7 +200,7 @@ class Run(Base):
 
     route: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     query: Mapped[str] = mapped_column(Text, nullable=False)
-    # running / ok / error / cancelled —— 不用枚举类型：
+    # running / ok / error / cancelled / unknown / no_answer
     # 新增状态时 PG 的 ALTER TYPE 需要迁移，而这里状态集合会随 M3 扩展
     status: Mapped[str] = mapped_column(String(16), default="running", nullable=False)
 

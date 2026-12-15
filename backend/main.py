@@ -58,6 +58,11 @@ async def lifespan(app: FastAPI):
         redis_ok = await redis_client.ping()
         ready = db_ok and await _identity_ready()
         if ready:
+            from backend.repositories import RunRepository
+            async with db_session.session_scope() as sql:
+                interrupted = await RunRepository(sql).interrupt_direct_chats()
+            if interrupted:
+                logger.warning('Interrupted direct chats on startup: %d', interrupted)
             stack.push_async_callback(ingest_service.stop)
             if AUTH_ORIGIN:
                 await ingest_service.start(account=True)

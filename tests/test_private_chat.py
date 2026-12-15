@@ -1,4 +1,5 @@
 """M3A-06.3: real temporary SQL, synthetic owners and an offline model."""
+import asyncio
 from datetime import timedelta
 from unittest.mock import Mock
 
@@ -30,6 +31,139 @@ async def service(db, monkeypatch):
 
 async def allowed(transaction=None):
     return True
+
+
+async def test_running_is_committed_before_first_frame_without_empty_chat(service, db):
+    stream = service.answer_stream('same', 'q', False, owner_id=ALICE, still_authorized=allowed)
+    try:
+        first = await anext(stream)
+        async with db.session_scope() as sql:
+            run = (await sql.scalars(select(Run))).one()
+            assert first['data']['trace_id'] == run.trace_id
+            assert (run.status, run.owner_id, run.session_id) == ('running', ALICE, None)
+            assert await sql.get(Session, 'same') is None
+        service.llm.answer_smart_stream.assert_not_called()
+        assert (await ask(service))[0]['data']['code'] == 'busy'
+    finally:
+        await stream.aclose()
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert run.status == 'unknown' and run.finished_at
+        assert await sql.get(Session, 'same') is None
+
+
+async def test_registration_failure_skips_provider(service, db, monkeypatch):
+    async def fail(*args, **kwargs):
+        raise OSError('not public')
+    monkeypatch.setattr(RunRepository, 'create', fail)
+    events = await ask(service)
+    assert [e['type'] for e in events] == ['error']
+    assert events[0]['data']['code'] == 'registration'
+    assert 'not public' not in str(events)
+    service.llm.answer_smart_stream.assert_not_called()
+
+
+async def test_failure_commit_can_retry_without_repeating_generation(service, db, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    original = AsyncSession.commit
+
+    def failed_generation(*args, **kwargs):
+        async def unavailable_once(sql):
+            monkeypatch.setattr(AsyncSession, 'commit', original)
+            raise OSError('temporary failure')
+        monkeypatch.setattr(AsyncSession, 'commit', unavailable_once)
+        raise ValueError('bad output')
+
+    service.llm.answer_smart_stream.side_effect = failed_generation
+    events = await ask(service)
+    assert events[-1]['data']['code'] == 'generation'
+    service.llm.answer_smart_stream.assert_called_once()
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert run.trace_id == events[-1]['data']['trace_id']
+        assert (run.status, run.error) == ('error', 'generation:generation')
+        assert await sql.get(Session, 'same') is None
+
+
+async def test_registration_lost_ack_and_first_lookup_failure_preserve_trace(service, db, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    original = AsyncSession.commit
+    register = RunRepository.create
+
+    async def lost_ack(sql):
+        monkeypatch.setattr(AsyncSession, 'commit', original)
+        await original(sql)
+        raise OSError('lost registration acknowledgement')
+
+    async def create(*args, **kwargs):
+        run = await register(*args, **kwargs)
+        monkeypatch.setattr(AsyncSession, 'commit', lost_ack)
+        return run
+
+    async def offline(*args, **kwargs):
+        raise OSError('read unavailable')
+
+    monkeypatch.setattr(RunRepository, 'create', create)
+    monkeypatch.setattr(RunRepository, 'get_by_trace', offline)
+    events = await ask(service)
+    assert [e['type'] for e in events] == ['error']
+    service.llm.answer_smart_stream.assert_not_called()
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert run.status == 'error' and run.session_id is None
+        assert events[0]['data']['trace_id'] == run.trace_id
+
+
+async def test_close_cancel_during_cleanup_releases_conversation(service, monkeypatch):
+    stream = service.answer_stream('same', 'q', False, owner_id=ALICE, still_authorized=allowed)
+    await anext(stream)
+    entered = asyncio.Event()
+
+    async def blocked(*args):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(chat._Attempt, 'interrupt', blocked)
+    closing = asyncio.create_task(stream.aclose())
+    await asyncio.wait_for(entered.wait(), 2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert 'same' not in service._active_by_id
+
+
+async def test_disabled_during_generation_closes_only_original_attempt(service, db):
+    async def active(transaction=None):
+        if transaction is not None:
+            return (await transaction.get(User, ALICE)).active
+        async with db.session_scope() as sql:
+            return (await sql.get(User, ALICE)).active
+
+    stream = service.answer_stream('same', 'q', False, owner_id=ALICE, still_authorized=active)
+    first = await anext(stream)
+    await chat.identity.disable_user(ALICE)
+    assert_revoked([e async for e in stream])
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert run.trace_id == first['data']['trace_id'] and run.status == 'error'
+        assert run.error == 'retrieval:access_revoked' and run.session_id is None
+        assert await RunRepository(sql).get_by_trace(run.trace_id, owner_id=ALICE) is None
+
+
+async def test_confirmed_cancel_wins_over_late_answer(service, db):
+    pending = service.answer_stream('same', 'q', False, owner_id=ALICE, still_authorized=allowed)
+    async for event in pending:
+        if event['type'] == 'answer_chunk':
+            break
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert await RunRepository(sql).finish(run.id, owner_id=ALICE, status='cancelled', error='generation:cancelled')
+    rest = [e async for e in pending]
+    assert rest[-1]['type'] == 'error'
+    async with db.session_scope() as sql:
+        assert await sql.get(Session,'same') is None
+        assert (await sql.get(Run, run.id)).status == 'cancelled'
+        assert not await RunRepository(sql).finish(run.id, owner_id=ALICE, status='ok')
 
 
 async def ask(service, owner=ALICE, *, check=allowed, retrieval=False, question='private'):
@@ -191,7 +325,8 @@ async def test_other_instance_wins_new_id_during_generation(service, db):
     history = await winner.get_session_history('same', owner_id=BOB)
     assert [m['content'] for m in history] == ['winner', 'part1part2']
     async with db.session_scope() as sql:
-        assert (await sql.scalars(select(Run))).one().owner_id == BOB
+        attempts = (await sql.execute(select(Run.owner_id, Run.session_id, Run.status).order_by(Run.id))).all()
+        assert attempts == [(ALICE, None, 'error'), (BOB, 'same', 'ok')]
 
 
 @pytest.mark.parametrize('stop_after', [None, 'connected', 'resolved', 'generation_start', 'answer_chunk'])
@@ -220,7 +355,8 @@ async def test_revocation_between_events_stops_before_next_read(service, db, sto
         service.llm.answer_smart_stream.assert_not_called()
     async with db.session_scope() as sql:
         assert await sql.get(Session, 'same') is None
-        assert await sql.scalar(select(Run.id)) is None
+        attempts = (await sql.execute(select(Run.status, Run.session_id))).all()
+        assert attempts == ([] if stop_after is None else [('error', None)])
 
 
 @pytest.mark.parametrize('during_read', [True, False])
@@ -244,7 +380,8 @@ async def test_revocation_during_model_read_or_eof_never_saves(service, db, duri
     assert not await service.get_session_history('same', owner_id=ALICE)
     assert not any(c.history for c in service.sessions.values())
     async with db.session_scope() as sql:
-        assert await sql.scalar(select(Run.id)) is None
+        run = (await sql.scalars(select(Run))).one()
+        assert run.status == 'error' and run.error == 'generation:access_revoked' and run.session_id is None
 
 
 async def test_revoked_after_commit_suppresses_done_and_cache_fill(service, db, monkeypatch):

@@ -8,10 +8,12 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import aclosing
+from dataclasses import dataclass, field
 from functools import cached_property
 from threading import Event, get_ident
 from typing import Any, AsyncIterator, Dict, List, Optional, Protocol
 
+from anyio import CancelScope
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag import Retriever, LLMClient, Embedder
@@ -87,8 +89,64 @@ async def _check_login(check: LoginCheck | None, transaction: AsyncSession | Non
         raise AccessRevoked
 
 
+@dataclass
+class _Attempt:
+    owner_id: str | None
+    trace_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    run_id: int | None = None
+
+    async def register(self, session_id, query, check, require_existing, library_scope):
+        from backend.db.session import session_scope
+        from backend.repositories import RunRepository
+
+        ready = False
+        try:
+            async with session_scope() as db:
+                if self.owner_id is not None:
+                    await _check_login(check, db)
+                repo = RunRepository(db)
+                run = await repo.create(query, trace_id=self.trace_id, owner_id=self.owner_id,
+                                        session_id=session_id if require_existing else None, route='direct')
+                self.run_id = run.id
+                if library_scope is not None:
+                    await repo.add_step(run.id, seq=0, node='library_scope', owner_id=self.owner_id,
+                                        state_snapshot=library_scope.snapshot())
+                await repo.add_step(run.id, seq=1, node='direct_chat', owner_id=self.owner_id,
+                                    state_snapshot={'follow_up': require_existing, 'library': library_scope is not None})
+                ready = True
+        except Exception:
+            # 只有完整写入后提交回执丢失可按同号核对，不能重新登记或调用模型两次。
+            if not ready:
+                raise
+            async with session_scope() as db:
+                saved = await RunRepository(db).get_by_trace(self.trace_id, owner_id=self.owner_id)
+                if not saved or saved.id != self.run_id or saved.status != 'running':
+                    raise
+
+    async def interrupt(self, stage: str, code: str, started: float, first: float | None) -> bool:
+        from backend.db.session import session_scope
+        from backend.repositories import RunRepository
+
+        if self.run_id is None:
+            return False
+        # 只重试同一条条件更新，绝不重新登记、检索或生成。
+        with CancelScope(shield=True):
+            for _ in range(2):
+                try:
+                    async with session_scope() as db:
+                        return await RunRepository(db).interrupt_attempt(
+                            self.run_id, self.trace_id, owner_id=self.owner_id, stage=stage, code=code,
+                            total_ms=int((time.monotonic() - started) * 1000),
+                            first_token_ms=None if first is None else int((first - started) * 1000),
+                        )
+                except Exception as exc:
+                    logger.warning('Unconfirmed run %s at %s: %s', self.trace_id, stage, type(exc).__name__)
+        return False
+
+
 async def _persist_run_async(
     *,
+    attempt: _Attempt,
     session_id: str,
     owner_id: str | None = None,
     still_authorized: LoginCheck | None = None,
@@ -106,7 +164,9 @@ async def _persist_run_async(
     from backend.db.session import session_scope
     from backend.repositories import EvidenceRepository, RunRepository, SessionRepository
 
-    trace_id = str(uuid.uuid4())
+    trace_id = attempt.trace_id
+    if attempt.run_id is None or attempt.owner_id != owner_id:
+        raise OwnershipError('Run unavailable')
     scope = {} if owner_id is None else {'owner_id': owner_id}
     try:
         async with session_scope() as db:
@@ -128,14 +188,7 @@ async def _persist_run_async(
             if owner_id and parent.meta.get('library_scope') != saved_scope:
                 raise ConversationUnavailable
 
-            # 2. 建 Run 行，拿到自增 id
-            run = await run_repo.create(
-                query=query,
-                session_id=session_id,
-                route=route, trace_id=trace_id, **scope,
-            )
-            if saved_scope:
-                await run_repo.add_step(run.id, seq=0, node='library_scope', state_snapshot=saved_scope, **scope)
+            await run_repo.attach_answer(attempt.run_id, trace_id, session_id, route, **scope)
 
             # 3. 批量写证据。bulk_insert 要求 chunk_id 字段名，
             #    而检索层的结果用 'id'；在这里做一次字段映射，
@@ -149,12 +202,12 @@ async def _persist_run_async(
                 }
                 for r in results
             ]
-            await evidence_repo.bulk_insert(run.id, normed)
+            await evidence_repo.bulk_insert(attempt.run_id, normed)
 
             # 4. 把答案实际引用的 chunk 标记为 used_in_answer=True
             cited_ids = [c["chunk_id"] for c in citations if c.get("chunk_id")]
             if cited_ids:
-                await evidence_repo.mark_used(run.id, cited_ids)
+                await evidence_repo.mark_used(attempt.run_id, cited_ids)
 
             # 5. 写用户消息与助手消息，顺带刷新 session.last_active_at
             await session_repo.append_message(
@@ -167,13 +220,13 @@ async def _persist_run_async(
                 session_id,
                 role="assistant",
                 content=full_answer,
-                run_id=run.id,
+                run_id=attempt.run_id,
                 **scope,
             )
 
             # 6. 收尾：把 run 标为 ok 并记录耗时
             finished = await run_repo.finish(
-                run.id,
+                attempt.run_id, trace_id=trace_id,
                 status="ok",
                 total_ms=total_ms,
                 first_token_ms=first_token_ms,
@@ -409,6 +462,19 @@ class ChatService:
         _first_token_time = None
         citations = []
         stage = 'history'
+        attempt = _Attempt(owner_id)
+        registered = False
+        settled = False
+
+        async def failure(event):
+            nonlocal settled
+            data = event['data']
+            if not settled:
+                settled = await attempt.interrupt(stage, data['code'], _t0, _first_token_time)
+            if registered or settled:
+                data['trace_id'] = attempt.trace_id
+            return event
+
         worker_check = _WorkerCheck(check_access) if library_scope is not None else None
         try:
             await check_access()
@@ -422,7 +488,10 @@ class ChatService:
             if require_existing and not await identity.owns_chat(owner_id, session_id):
                 raise ConversationUnavailable
             await check_access()
-            yield {'type': 'connected', 'data': {'session_id': session_id}}
+            stage = 'registration'
+            await attempt.register(session_id, question, still_authorized, require_existing, library_scope)
+            registered = True
+            yield {'type': 'connected', 'data': {'session_id': session_id, 'trace_id': attempt.trace_id}}
             stage = 'retrieval'
             if library_scope:
                 await check_access()
@@ -608,11 +677,11 @@ class ChatService:
 
             # 3. 流式生成答案
             await check_access()
+            stage = 'generation'
             yield {"type": "generation_start", "data": {"num_docs": len(results)}}
 
             conversation_context = conversation.get_context_for_llm(max_turns=4)
             full_answer = ""
-            stage = "generation"
 
             # 可答性判断由 rag.llm.assess_context 负责 —— 那是唯一实现。
             #
@@ -660,9 +729,10 @@ class ChatService:
                 await check_access()
                 yield {'type': 'citations', 'data': {'citations': citations}}
 
-            stage = 'persistence'
             await check_access()
+            stage = 'persistence'
             trace_id = await _persist_run_async(
+                attempt=attempt,
                 session_id=session_id, query=question, route='citation' if cite else 'smart',
                 results=results, full_answer=full_answer, citations=citations,
                 total_ms=int((time.monotonic() - _t0) * 1000),
@@ -671,36 +741,42 @@ class ChatService:
                 library_scope=library_scope,
                 **scope,
             )
+            settled = True
             await check_access()
             conversation.add_user_message(question)
             conversation.add_assistant_message(full_answer)
             stage = 'complete'
             yield {'type': 'done', 'data': {'success': True, 'trace_id': trace_id, 'source': source}}
         except libraries.Unavailable:
-            yield library_revoked()
+            yield await failure(library_revoked())
         except ConversationUnavailable:
-            yield {'type': 'error', 'data': {'code': 'conversation_unavailable', 'message': '当前对话不可用'}}
+            yield await failure({'type': 'error', 'data': {'code': 'conversation_unavailable', 'message': '当前对话不可用'}})
         except (AccessRevoked, OwnershipError):
-            yield _access_revoked()
+            yield await failure(_access_revoked())
         except IdentityUnavailable:
             logger.warning('Identity unavailable during %s', stage)
-            yield {'type': 'error', 'data': {'code': 'identity_unavailable', 'message': '暂时无法核实登录状态'}}
+            yield await failure({'type': 'error', 'data': {'code': 'identity_unavailable', 'message': '暂时无法核实登录状态'}})
         except Exception as exc:
             logger.warning('Answer interrupted at %s: %s', stage, type(exc).__name__)
             messages = {'history': '会话历史读取失败，请稍后重试',
+                        'registration': '问答未确认受理，请稍后重试',
                         'retrieval': '检索未完成，请核对知识库状态',
                         'generation': '回答生成中断，内容不完整',
                         'persistence': '回答已生成，但未确认保存，请核对会话历史'}
-            yield {'type': 'error', 'data': {'code': stage, 'message': messages[stage]}}
+            yield await failure({'type': 'error', 'data': {'code': stage, 'message': messages[stage]}})
         finally:
             if worker_check is not None:
                 worker_check.closed.set()
-            if acquired:
-                del self._active_by_id[session_id]
-            # 取消可能恰逢 COMMIT；下轮从权威存储读回，不沿用未确认状态。
-            if stage == 'persistence' or (library_scope is not None and acquired):
-                self.sessions.pop(key, None)
-                self.resolvers.pop(key, None)
+            try:
+                if not settled and attempt.run_id is not None:
+                    await attempt.interrupt(stage, 'interrupted', _t0, _first_token_time)
+            finally:
+                if acquired:
+                    del self._active_by_id[session_id]
+                # 取消可能恰逢 COMMIT，下轮从权威存储读回。
+                if stage == 'persistence' or (library_scope is not None and acquired):
+                    self.sessions.pop(key, None)
+                    self.resolvers.pop(key, None)
 
     async def _stream_smart(self, question, results, conversation_context, *, model=None):
         if model is None:

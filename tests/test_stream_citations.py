@@ -105,7 +105,8 @@ async def test_failed_message_transaction_is_not_success(db, monkeypatch):
     assert not (await svc._get_conversation('qa')).history
     assert not await svc.get_session_history('qa')
     async with db.session_scope() as session:
-        assert not (await session.scalars(select(Run))).all()
+        run = (await session.scalars(select(Run))).one()
+        assert run.status == 'error' and run.session_id is None and run.error.startswith('persistence:')
 
 
 async def test_session_exclusion_and_close_release(db, monkeypatch):
@@ -121,19 +122,25 @@ async def test_session_exclusion_and_close_release(db, monkeypatch):
     assert (await ask(svc))[-1]['type'] == 'done'
 
 
-async def test_receipt_lost_after_commit_is_confirmed_once(db, monkeypatch):
+@pytest.mark.parametrize('which', ['registration', 'answer'])
+async def test_receipt_lost_after_commit_is_confirmed_once(db, monkeypatch, which):
     from sqlalchemy.ext.asyncio import AsyncSession
 
     svc = service(monkeypatch, ['visible'])
     await svc._get_conversation('qa')
     commit = AsyncSession.commit
+    lost_at = []
     async def lost(session):
         await commit(session)
+        if which == 'answer' and not svc.llm.prompts:
+            return
+        lost_at.append(len(svc.llm.prompts))
         monkeypatch.setattr(AsyncSession, 'commit', commit)
         raise OSError('lost commit acknowledgement')
     monkeypatch.setattr(AsyncSession, 'commit', lost)
     reply = await ask(svc, use=False)
     assert reply[-1]['type'] == 'done'
+    assert lost_at == [int(which == 'answer')] and len(svc.llm.prompts) == 1
     history = await svc.get_session_history('qa')
     assert len(history) == 2
     assert history[-1]['metadata']['trace_id'] == reply[-1]['data']['trace_id']
@@ -207,6 +214,8 @@ async def test_cancel_after_commit_rehydrates_without_a_false_done(db, monkeypat
     commit = AsyncSession.commit
     async def pause(session):
         await commit(session)
+        if not svc.llm.prompts:
+            return
         monkeypatch.setattr(AsyncSession, 'commit', commit)
         committed.set()
         await asyncio.Event().wait()

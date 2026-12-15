@@ -15,13 +15,13 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import selectinload
 
-from ..db.models import Run, RunStep, ToolCall, User, utcnow
+from ..db.models import Run, RunStep, Session, ToolCall, User, utcnow
 from .base import BaseRepository
 from .sessions import OwnershipError, SessionRepository, owned_by
 
 # 终态集合。running 之外的状态都表示这次执行已经结束。
 # 不用枚举类型：M3 会扩展状态集合，而 PG 的 ALTER TYPE 需要一次迁移。
-TERMINAL_STATUSES = frozenset({"ok", "error", "cancelled", "no_answer"})
+TERMINAL_STATUSES = frozenset({"ok", "error", "cancelled", "unknown", "no_answer"})
 
 
 def _owned(owner_id: str | None):
@@ -78,6 +78,7 @@ class RunRepository(BaseRepository):
         completion_tokens: Optional[int] = None,
         error: Optional[str] = None,
         owner_id: str | None = None,
+        trace_id: str | None = None,
     ) -> bool:
         """标记 run 结束。返回是否命中了一行。
 
@@ -88,6 +89,8 @@ class RunRepository(BaseRepository):
         （SQLite 用 julianday，PG 用 interval），而调用方本来就持有
         计时器。Repository 不该为此引入方言分支。
         """
+        if status not in TERMINAL_STATUSES:
+            raise ValueError('Invalid terminal status')
         values: Dict[str, Any] = {
             "status": status,
             "finished_at": utcnow(),
@@ -106,11 +109,51 @@ class RunRepository(BaseRepository):
         if error is not None:
             values["error"] = error
 
+        target = update(Run).where(Run.id == run_id, _owned(owner_id), Run.status == 'running')
+        if trace_id is not None:
+            target = target.where(Run.trace_id == trace_id)
         result = await self.session.execute(
-            update(Run).where(Run.id == run_id, _owned(owner_id)).values(**values)
+            target.values(**values)
             .execution_options(synchronize_session='fetch')
         )
         return result.rowcount > 0
+
+    async def attach_answer(
+        self, run_id: int, trace_id: str, session_id: str, route: str, *, owner_id: str | None = None,
+    ) -> None:
+        # 同一事务已经锁定或新建会话，将归属核对并入条件更新。
+        parent = select(Session.id).where(Session.id == session_id, Session.owner_id == owner_id).exists()
+        result = await self.session.execute(update(Run).where(
+            Run.id == run_id, Run.trace_id == trace_id, _owned(owner_id), Run.status == 'running', parent,
+            (Run.session_id.is_(None) | (Run.session_id == session_id)),
+        ).values(session_id=session_id, route=route))
+        if result.rowcount != 1:
+            raise ValueError('Run unavailable')
+
+    async def interrupt_attempt(
+        self, run_id: int, trace_id: str, *, owner_id: str | None, stage: str, code: str,
+        total_ms: int, first_token_ms: int | None,
+    ) -> bool:
+        """执行方只收尾已登记的原请求。账号中途停用仍能结束，不能借此读写正文。"""
+        registered = select(RunStep.run_id).where(RunStep.node == 'direct_chat', RunStep.seq == 1)
+        original = (Run.id == run_id, Run.trace_id == trace_id, Run.owner_id == owner_id, Run.id.in_(registered))
+        result = await self.session.execute(update(Run).where(*original, Run.status == 'running').values(
+            status='unknown' if code == 'interrupted' else 'error', error=f'{stage}:{code}',
+            total_ms=total_ms, first_token_ms=first_token_ms, finished_at=utcnow(),
+        ).execution_options(synchronize_session=False))
+        if result.rowcount == 1:
+            return True
+        # 重试时上次提交可能已经生效。登记回滚则没有可返回的受理号。
+        return await self.session.scalar(select(Run.status).where(*original)) in TERMINAL_STATUSES
+
+    async def interrupt_direct_chats(self) -> int:
+        """单实例启动收尾，只处理由直接问答明确登记的运行。"""
+        registered = select(RunStep.run_id).where(RunStep.node == 'direct_chat', RunStep.seq == 1)
+        result = await self.session.execute(update(Run).where(
+            Run.status == 'running', Run.id.in_(registered),
+        ).values(status='unknown', finished_at=utcnow(), error='restart:interrupted')
+          .execution_options(synchronize_session=False))
+        return result.rowcount
 
     async def _require_run(self, run_id: int, owner_id: str | None) -> None:
         row = select(Run.id).where(Run.id == run_id, _owned(owner_id)).with_for_update(read=True)

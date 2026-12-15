@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
-from backend.db.models import Run, Session
+from backend.db.models import Message, Run, Session
 from backend.services import chat_service as chat, identity
 
 pytestmark = pytest.mark.asyncio
@@ -196,7 +196,9 @@ async def test_private_writes_recheck_inside_transaction(db, monkeypatch, operat
             result = await http.post(BASE + '/chat/message', json={**QUESTION, 'session_id': 'prior'})
         async with db.session_scope() as sql:
             assert await sql.get(Session, 'prior') is not None
-            assert await sql.scalar(select(Run.id)) is None
+            attempts = (await sql.execute(select(Run.status, Run.session_id))).all()
+            assert attempts == ([] if operation == 'clear' else [('error', 'prior')])
+            assert await sql.scalar(select(Message.id)) is None
         assert result.status_code == (503 if action == 'outage' else 401)
         assert 'sensitive detail' not in result.text
 
@@ -218,7 +220,8 @@ async def test_pending_follow_up_cannot_recreate_a_cleared_chat(db, monkeypatch)
         result = await alice.post(BASE + '/chat/message', json={**QUESTION, 'session_id': sid})
         async with db.session_scope() as sql:
             assert await sql.get(Session, sid) is None
-            assert (await sql.scalars(select(Run.session_id))).all() == [None]
+            assert (await sql.execute(select(Run.status, Run.session_id).order_by(Run.id))).all() == [
+                ('ok', None), ('error', None)]
         assert result.status_code == 404 and 'private answer' not in result.text
         assert (await alice.get(BASE + '/auth/me')).status_code == 200
 
