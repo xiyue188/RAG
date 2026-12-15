@@ -264,6 +264,13 @@ async function preview(page, base, headers, doc, text, name) {
   }
 }
 
+async function checkRun(page, run, expected = 200) {
+  const response = await page.request.get(origin + '/api/v1/runs/' + run.trace_id);
+  assert.equal(response.status(), expected);
+  assert.equal(response.headers()['cache-control'], 'no-store');
+  assert.deepEqual(await response.json(), expected === 404 ? {detail:'resource_unavailable'} : run);
+}
+
 async function ask(page, kb, doc, text, name) {
   await button(page, '进入问答').click();
   const input = page.getByLabel('问题', {exact:true});
@@ -277,10 +284,15 @@ async function ask(page, kb, doc, text, name) {
   assert.ok(sent.use_retrieval && sent.enable_citation && !sent.session_id);
   const events = (await response.text()).split('\n').filter(line => line.startsWith('data: '))
     .map(line => JSON.parse(line.slice(6)));
+  assert.equal(events[0].type, 'connected');
+  const {trace_id, session_id} = events[0].data;
+  assert.match(trace_id, /^\S+$/);
+  assert.match(session_id, /^\S+$/);
   const last = events.at(-1);
   assert.equal(last.type, 'done');
+  assert.equal(last.data.success, true);
   assert.equal(last.data.source, 'documents');
-  assert.ok(last.data.trace_id);
+  assert.equal(last.data.trace_id, trace_id);
   const citations = events.find(event => event.type === 'citations').data.citations;
   assert.deepEqual(citations.map(c => [c.file, c.chunk_id, c.content]), [[filename, doc.version_id + '_chunk_0', text]]);
   const answer = events.filter(e => e.type === 'answer_chunk').map(e => e.data.content).join('');
@@ -290,11 +302,15 @@ async function ask(page, kb, doc, text, name) {
   assert.ok((await page.locator('.source').innerText()).includes(filename));
   assert.ok(!(await page.locator('#workspace').innerText()).includes(text === original ? revised : original));
   await snapshot(page, name);
-  const history = origin + '/api/v1/chat/history/' + events[0].data.session_id;
-  const saved = (await get(page, history)).history.at(-1);
+  const run = {trace_id, status:'ok', stage:'complete', session_id};
+  await checkRun(page, run);
+  const history = origin + '/api/v1/chat/history/' + session_id;
+  const records = await get(page, history);
+  assert.equal(records.session_id, session_id);
+  const saved = records.history.at(-1);
   assert.equal(saved.content, answer);
   assert.equal(saved.metadata.trace_id, last.data.trace_id);
-  return {history, saved};
+  return {history, saved, run};
 }
 
 async function exercise(browser, releaseEmbedding) {
@@ -350,6 +366,7 @@ async function exercise(browser, releaseEmbedding) {
   await snapshot(viewer, 'reader-320');
   await preview(viewer, base, reader, old, original, 'reader-320');
   const prior = await ask(viewer, kb, old, original, 'original-citation-320');
+  await checkRun(editor, prior.run, 404);
   console.log('PASS failed replacement, private receipts, original preview and citation');
 
   await editor.reload();
@@ -363,16 +380,19 @@ async function exercise(browser, releaseEmbedding) {
   assert.equal(current.retry_of, failed.task_id);
   assert.equal((await viewer.request.get(previewUrl(base, old), {headers:reader})).status(), 404);
   assert.equal((await viewer.request.get(prior.history)).status(), 404);
+  await checkRun(viewer, prior.run, 404);
   await directory(viewer);
   await viewer.locator('.read-doc').filter({hasText:current.version_id.slice(0, 8)}).waitFor();
   await preview(viewer, base, reader, current, revised, 'revised-320');
   const turn = await ask(viewer, kb, current, revised, 'revised-citation-320');
+  assert.notEqual(turn.run.trace_id, prior.run.trace_id);
   assert.equal((await owner.request.get(turn.history)).status(), 404);
+  await checkRun(owner, turn.run, 404);
   const records = [old, failed, current];
   assert.equal(new Set(records.map(t => t.task_id)).size, 3);
   assert.equal(new Set(records.map(t => t.operation_id)).size, 3);
   for (const page of [owner, editor, viewer]) await page.goto('about:blank');
-  console.log('PASS retry after refresh, same logical document, new version and citation');
+  console.log('PASS retry after refresh, same logical document, new version and citation, replaced and cross-account runs hidden');
   return {owner, editor, viewer, kb, base, writer, current, records, turn};
 }
 
@@ -390,6 +410,7 @@ async function verifyRestart({owner, editor, viewer, kb, base, writer, current, 
   assert.match(await record(editor, records[1]).innerText(), /处理失败/);
   assert.ok((await record(editor, current).innerText()).includes('重试 #' + current.retry_of.slice(0, 8)));
   await snapshot(editor, 'tasks-after-restart');
+  await checkRun(viewer, turn.run);
   assert.deepEqual((await get(viewer, turn.history)).history.at(-1), turn.saved);
   await button(editor, '文档').click();
   await preview(editor, base, writer, current, revised, 'restart-mobile');
@@ -404,9 +425,11 @@ async function verifyRestart({owner, editor, viewer, kb, base, writer, current, 
     assert.equal((await editor.request.get(url, {headers:writer})).status(), 404);
   }
   assert.equal((await editor.request.get(afterRestart.history)).status(), 404);
+  await checkRun(editor, afterRestart.run, 404);
+  await checkRun(viewer, turn.run);
   await snapshot(editor, 'revoked-mobile');
   assert.deepEqual(uploads, Array(3).fill(base + '/uploads'), 'Unexpected browser submission');
-  console.log('PASS process restart, three receipts, stored answer, revoked editor');
+  console.log('PASS process restart, three receipts, same run and stored answer, revoked editor run hidden, viewer run intact');
 }
 
 async function main() {

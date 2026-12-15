@@ -66,6 +66,19 @@ async function login(page, name) {
   assert.equal(await page.evaluate(() => document.cookie), '');
 }
 
+const events = body => body.split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+
+function confirmed(frames) {
+  const first = frames[0], last = frames.at(-1);
+  assert.equal(first.type, 'connected');
+  assert.match(first.data.session_id, /^\S+$/);
+  assert.match(first.data.trace_id, /^\S+$/);
+  assert.equal(last.type, 'done');
+  assert.equal(last.data.success, true);
+  assert.equal(last.data.trace_id, first.data.trace_id);
+  return {id:first.data.session_id, trace:first.data.trace_id};
+}
+
 async function ask(page, question) {
   const input = page.getByLabel('问题', {exact:true});
   await input.fill(question);
@@ -73,12 +86,93 @@ async function ask(page, question) {
   await input.press('Enter');
   const response = await result;
   assert.equal(response.status(), 200);
-  const frames = (await response.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
-  const last = frames.at(-1);
-  assert.equal(last.type, 'done');
-  await page.getByText('fixed response '+question, {exact:true}).first().waitFor();
-  await page.getByText('通用知识，未启用检索', {exact:true}).first().waitFor();
-  return {id:frames[0].data.session_id, trace:last.data.trace_id, sent:response.request().postDataJSON()};
+  const receipt = confirmed(events(await response.text()));
+  const article = page.locator('.thread article').last();
+  await article.getByText('fixed response '+question, {exact:true}).waitFor();
+  await article.getByText('通用知识，未启用检索', {exact:true}).waitFor();
+  return {...receipt, sent:response.request().postDataJSON()};
+}
+
+async function recoverInterrupted(page, previous) {
+  const api = origin + '/api/v1';
+  const stream = api + '/chat/stream';
+  const lookup = /\/api\/v1\/(runs|chat\/history)\//;
+  const calls = [];
+  const track = request => {
+    if (request.url().startsWith(api + '/chat') || request.url().startsWith(api + '/runs/')) calls.push(request);
+  };
+  const release = Promise.withResolvers();
+  let committed;
+  // Only the browser loses the tail. The fixture commits the real question exactly once.
+  await page.route(stream, async route => {
+    const response = await route.fetch();
+    committed = events(await response.text());
+    const first = committed.find(event => event.type === 'answer_chunk');
+    const body = [committed[0], first].map(event => `data: ${JSON.stringify(event)}\n\n`).join('');
+    await route.fulfill({response, body});
+  }, {times:1});
+  // Hold the first lookup, including a premature history read, until the partial UI has been checked.
+  await page.route(lookup, async route => {
+    await release.promise;
+    await route.continue();
+  }, {times:1});
+  page.on('request', track);
+  try {
+    const input = page.getByLabel('问题', {exact:true});
+    const question = 'delta [1]';
+    const article = page.locator('.thread article').last();
+    await input.fill(question);
+    const [truncated] = await Promise.all([
+      page.waitForResponse(stream), page.waitForRequest(lookup), input.press('Enter'),
+    ]);
+    assert.equal(truncated.status(), 200);
+    const {id, trace} = confirmed(committed);
+    assert.equal(id, previous.id);
+    assert.notEqual(trace, previous.trace);
+    const sent = truncated.request().postDataJSON();
+    assert.equal(sent.session_id, id);
+    assert.equal(sent.question, question);
+    const chunks = committed.filter(event => event.type === 'answer_chunk');
+    const answer = chunks.map(event => event.data.content).join('');
+    assert.ok(chunks.length > 1 && chunks[0].data.content.trim() && answer.endsWith(question));
+    assert.deepEqual(events(await truncated.text()), [committed[0], chunks[0]]);
+    await article.getByText('完成状态未确认', {exact:true}).waitFor();
+    assert.equal((await article.locator('.answer').innerText()).trim(), chunks[0].data.content.trim());
+    assert.equal(await button(article, '追踪摘要').count(), 0);
+    const run = api + '/runs/' + trace;
+    const history = api + '/chat/history/' + id;
+    assert.deepEqual(calls.map(r => r.url()), [stream, run]);
+    release.resolve();
+    await article.getByText('已完成', {exact:true}).waitFor();
+    assert.equal((await article.locator('.answer').innerText()).trim(), answer.trim());
+    assert.equal(await article.locator('.citation-marker,.byline button').count(), 0);
+    await button(article, '追踪摘要').click();
+    const panel = page.getByLabel('核对面板');
+    await panel.getByText(trace, {exact:true}).waitFor();
+    const fields = await panel.locator('dt').evaluateAll(rows => Object.fromEntries(
+      rows.map(row => [row.textContent, row.nextElementSibling.textContent])));
+    assert.equal(fields['来源'], '未确认');
+    assert.equal(fields['引用数'], '未确认');
+    assert.equal(await panel.locator('.source').count(), 0);
+    assert.deepEqual(calls.map(r => [r.method(), r.url()]), [['POST',stream], ['GET',run], ['GET',history]]);
+    const owner = await calls[0].headerValue('X-Workspace-User');
+    assert.ok(owner);
+    for (const request of calls.slice(1)) assert.equal(await request.headerValue('X-Workspace-User'), owner);
+    const status = await calls[1].response(), saved = await calls[2].response();
+    assert.equal(status.status(), 200);
+    assert.deepEqual(await status.json(), {trace_id:trace, status:'ok', stage:'complete', session_id:id});
+    assert.equal(saved.status(), 200);
+    const {session_id, history:rows} = await saved.json();
+    assert.equal(session_id, id);
+    assert.equal(rows.at(-2).content, question);
+    assert.equal(rows.at(-1).metadata.trace_id, trace);
+    assert.equal(rows.at(-1).content, answer);
+    console.log('PASS committed SSE truncated after first chunk, one POST, same-trace run then history, no inferred source or citations');
+    return {trace, answer};
+  } finally {
+    release.resolve();
+    page.off('request', track);
+  }
 }
 
 async function snapshot(page, name) {
@@ -175,6 +269,7 @@ async function checkLibrary(alice,bob) {
     await input.press('Enter');
     const response = await stream;
     assert.equal(response.status(),200);
+    confirmed(events(await response.text()));
     return response.request().postDataJSON();
   };
   const scoped = await askInLibrary('核对资料');
@@ -245,9 +340,12 @@ async function check(browser) {
   assert.equal(first.sent.use_retrieval, false);
   const second = await ask(alice, 'beta');
   assert.equal(second.sent.session_id, first.id);
+  assert.equal(second.id, first.id);
+  assert.notEqual(second.trace, first.trace);
   const summary = alice.getByRole('button',{name:'追踪摘要'}).last();
   if (await summary.getAttribute('aria-expanded') === 'false') await summary.click();
   await alice.locator('dd').getByText(second.trace,{exact:true}).waitFor();
+  const recovered = await recoverInterrupted(alice, second);
   const other = await ask(bob, 'gamma');
   assert.notEqual(other.id, first.id);
   await snapshot(bob,'workspace-phone');
@@ -256,9 +354,11 @@ async function check(browser) {
   await stop();
   await start();
   const records = (await (await a.request.get(history)).json()).history;
-  assert.equal(records.length,4);
+  assert.equal(records.length,6);
   assert.equal(records[1].metadata.trace_id,first.trace);
   assert.equal(records[3].metadata.trace_id,second.trace);
+  assert.equal(records[5].metadata.trace_id,recovered.trace);
+  assert.equal(records[5].content,recovered.answer);
   await bob.reload();
   await bob.waitForSelector('#workspace');
   await checkLibrary(alice,bob);
@@ -271,7 +371,7 @@ async function check(browser) {
   for (const p of [alice,tab]) {
     await p.waitForSelector('#retry');
     assert.equal(await p.locator('#workspace').count(),0);
-    assert.doesNotMatch(await p.locator('body').innerText(), /alpha|beta|private draft/);
+    assert.doesNotMatch(await p.locator('body').innerText(), /alpha|beta|delta|private draft/);
   }
   await alice.reload();
   await alice.click('#retry');
@@ -282,7 +382,7 @@ async function check(browser) {
   await alice.waitForSelector('#login');
   await login(alice, 'bob');
   assert.equal(await alice.locator('[aria-label="问题"]').inputValue(), '');
-  assert.doesNotMatch(await alice.locator('body').innerText(), /alpha|beta|private draft/);
+  assert.doesNotMatch(await alice.locator('body').innerText(), /alpha|beta|delta|private draft/);
   await alice.click('#logout');
   await alice.click('#confirm');
   await alice.waitForSelector('#login');
