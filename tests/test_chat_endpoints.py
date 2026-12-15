@@ -107,6 +107,32 @@ async def test_http_and_both_stream_routes_return_the_same_confirmed_answer(chat
     assert chat.requests == [("s1", "Which section?", source != "disabled", True, True, False, True)] * 3
 
 
+async def test_public_citations_keep_occurrences_and_locator(chat, client):
+    citation = {
+        **CITATION,
+        "occurrences": [{"number": 2, "answer_offset": 1}],
+        "locator": {
+            "document_id": "doc-3", "version_id": "v1", "chunk_id": "v1_chunk_9",
+            "seq": 9, "char_start": 18, "char_end": 25,
+        },
+    }
+    chat.events = [
+        {"type": "connected", "data": {"session_id": "s1", "trace_id": "trace-42"}},
+        {"type": "answer_chunk", "data": {"content": "A[2]"}},
+        {"type": "citations", "data": {"citations": [citation]}},
+        {"type": "done", "data": {"success": True, "trace_id": "trace-42", "source": "documents"}},
+    ]
+
+    response = await client.post(BASE + "/message", json={**QUESTION, "session_id": "s1"})
+    assert response.status_code == 200
+    assert response.json()["citations"][0]["occurrences"] == [{"number": 2, "answer_offset": 1}]
+    assert response.json()["citations"][0]["locator"]["version_id"] == "v1"
+
+    stream = await client.post(BASE + "/stream", json={**QUESTION, "session_id": "s1"})
+    citations = next(event for event in frames(stream) if event["type"] == "citations")
+    assert citations["data"]["citations"][0]["locator"]["chunk_id"] == "v1_chunk_9"
+
+
 async def test_accepted_trace_is_public_from_connected_through_confirmation(chat, client):
     chat.events = [
         {"type": "connected", "data": {**ACCEPTED["data"], "run_id": 9, "detail": PRIVATE}},

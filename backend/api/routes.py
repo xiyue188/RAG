@@ -13,7 +13,8 @@ import logging
 from contextlib import aclosing
 
 from fastapi import APIRouter, HTTPException, Request
-from backend.api.access import chat_options
+from backend.api.access import chat_options, track_delivery
+from backend.db.session import session_scope
 from backend.schemas import (
     QueryRequest, QueryResponse, DocumentListResponse,
     DocumentInfo, ChunkInfo, ThresholdConfig,
@@ -22,6 +23,7 @@ from backend.api.sse import checked_chat_events, get_chat_service
 from backend.services.chat_service import AccessRevoked, ConversationBusy, IdentityUnavailable, OwnershipError
 from backend.services.document_service import get_document_service
 from backend.services import libraries
+from backend.services.session_listing import InvalidCursor, list_sessions
 
 # 用标准库 logging 而非 rag.logger：协议层不 import rag。
 # 日志格式由 rag.logger 在应用启动时统一配置到 root logger，
@@ -51,7 +53,8 @@ async def get_thresholds():
     )
 
 
-@router.post("/chat/message", response_model=QueryResponse, summary="发送对话消息（非流式）")
+@router.post("/chat/message", response_model=QueryResponse,
+             response_model_exclude_none=True, summary="发送对话消息（非流式）")
 async def send_message(request: QueryRequest, http: Request):
     """仅返回与 SSE 同样确认过的、已提交的完整回答。"""
     access = await chat_options(http, request.session_id, retrieval=request.use_retrieval,
@@ -64,9 +67,12 @@ async def send_message(request: QueryRequest, http: Request):
         answer_chunks = []
         citations = []
         error = None
-        stream = chat_service.answer_stream(
-            session_id=session_id, **request.model_dump(exclude={"session_id", "kb_id", "document_ids"}), **access
-        )
+        chat_args = request.model_dump(exclude={"session_id", "kb_id", "document_ids"})
+        # smart 是旧客户端的兼容默认值，不把新字段强塞给未升级的适配器；
+        # strict 则必须显式传入，不能静默退回智能补充。
+        if chat_args.get("source_policy") == "smart":
+            chat_args.pop("source_policy")
+        stream = chat_service.answer_stream(session_id=session_id, **chat_args, **access)
         async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
                 kind, data = event["type"], event["data"]
@@ -116,6 +122,59 @@ async def get_history(session_id: str, http: Request):
     except Exception as exc:
         logger.error("读取会话历史失败: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="读取会话历史失败，请稍后重试") from None
+
+
+@router.get("/chat/sessions", summary="获取会话列表")
+async def list_chat_sessions(request: Request, limit: int = 20, cursor: str | None = None):
+    """List the current account's sessions without exposing message contents."""
+    delivery = track_delivery(request, listing=True)
+
+    def register_scope(session_id, scope):
+        delivery.chats.add(session_id)
+        if scope.member_id:
+            delivery.grants = frozenset(delivery.grants | {scope.member_id})
+
+    try:
+        result = await list_sessions(request.state.principal.id, limit=limit, cursor=cursor,
+                                     on_scope=register_scope)
+        sessions = result["sessions"]
+        session_ids = {item["session_id"] for item in sessions}
+        delivery.chats.update(session_ids)
+        delivery.grants = frozenset(delivery.grants | set(result.pop("_delivery_grants", [])))
+        scopes = result.pop("_delivery_scopes", {})
+        if delivery.revoked:
+            raise HTTPException(401, "authentication_required")
+        if delivery.cleared or delivery.membership_changed:
+            raise HTTPException(409, "conversation_busy")
+        if any(item.clearing and item.owner == request.state.principal.id
+               and any(item.covers_chat(session_id) for session_id in session_ids)
+               for item in request.state.deliveries if item is not delivery):
+            raise HTTPException(409, "conversation_busy")
+
+        unavailable = set()
+        async with session_scope() as sql:
+            for session_id, scope in scopes.items():
+                try:
+                    await scope.recheck(sql, request.state.principal.id)
+                except libraries.Unavailable:
+                    unavailable.add(session_id)
+
+        if delivery.revoked:
+            raise HTTPException(401, "authentication_required")
+        if delivery.cleared or delivery.membership_changed:
+            raise HTTPException(409, "conversation_busy")
+        if unavailable:
+            result["sessions"] = [item for item in sessions if item["session_id"] not in unavailable]
+            delivery.chats.difference_update(unavailable)
+        delivery.sending = True
+        return result
+    except HTTPException:
+        raise
+    except (InvalidCursor, ValueError):
+        raise HTTPException(422, "invalid_session_list") from None
+    except Exception as exc:
+        logger.error("读取会话列表失败: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="读取会话列表失败，请稍后重试") from None
 
 
 @router.delete("/chat/session/{session_id}", summary="清空会话")

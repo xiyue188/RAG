@@ -102,7 +102,9 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
                 if not has_text or data.get("success") is not True:
                     raise ValueError("unconfirmed answer")
                 metadata = AnswerMetadata.model_validate(data)
-                terminal = {"type": "done", "data": {"success": True, **metadata.model_dump()}}
+                terminal = {"type": "done", "data": {
+                    "success": True, **metadata.model_dump(exclude_unset=True)
+                }}
                 continue
             if kind == "error":
                 # 旧协议没有 code，message 可能是原始异常，不能外发。
@@ -121,7 +123,7 @@ async def checked_chat_events(stream, *, session_id=None, access=None):
                 has_text = has_text or bool(text.strip())
                 public = {"content": text}
             elif kind == "citations":
-                public = {"citations": [CitationInfo.model_validate(c).model_dump()
+                public = {"citations": [CitationInfo.model_validate(c).model_dump(exclude_unset=True)
                                         for c in data["citations"]]}
             else:
                 public = {key: data[key] for key in _PROGRESS_FIELDS[kind] if key in data}
@@ -180,6 +182,7 @@ async def _sse_event_generator(
     enable_rerank: bool = False,
     enable_hybrid: bool = True,
     enable_citation: bool = True,
+    source_policy: str = "smart",
     access: dict | None = None,
 ):
     """SSE事件生成器（POST/GET共用）"""
@@ -188,7 +191,7 @@ async def _sse_event_generator(
         chat_service = get_chat_service()
 
         session_id = chat_service.ensure_session_id(session_id)
-        stream = chat_service.answer_stream(
+        chat_args = dict(
             session_id=session_id,
             question=question,
             use_retrieval=use_retrieval,
@@ -196,8 +199,12 @@ async def _sse_event_generator(
             enable_rerank=enable_rerank,
             enable_hybrid=enable_hybrid,
             enable_citation=enable_citation,
-            **(access or {}),
+            source_policy=source_policy,
         )
+        if source_policy == "smart":
+            chat_args.pop("source_policy")
+        chat_args.update(access or {})
+        stream = chat_service.answer_stream(**chat_args)
         async with aclosing(checked_chat_events(stream, session_id=session_id, access=access)) as events:
             async for event in events:
                 if event["type"] == "connected":
@@ -237,6 +244,7 @@ async def chat_stream_get(
     enable_rerank: bool = False,
     enable_hybrid: bool = True,
     enable_citation: bool = True,
+    source_policy: str = "smart",
     http: Request = None,
 ):
     """
@@ -273,7 +281,8 @@ async def chat_stream_get(
             enable_multi_query=enable_multi_query,
             enable_rerank=enable_rerank,
             enable_hybrid=enable_hybrid,
-            enable_citation=enable_citation
+            enable_citation=enable_citation,
+            source_policy=source_policy,
         ),
         media_type="text/event-stream",
         headers=SSE_HEADERS,

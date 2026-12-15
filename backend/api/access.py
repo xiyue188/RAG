@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import FastAPI, HTTPException, Request
 from starlette.datastructures import MutableHeaders
@@ -26,6 +26,7 @@ class _Delivery:
     chat: str
     token: str | None
     grants: frozenset[str] = frozenset()
+    listing: bool = False
     membership_changed: bool = False
     clearing: bool = False
     cleared: bool = False
@@ -33,6 +34,10 @@ class _Delivery:
     sending: bool = False
     pending_add_path: str | None = None
     removing_path: str | None = None
+    chats: set[str] = field(default_factory=set)
+
+    def covers_chat(self, session_id: str) -> bool:
+        return self.listing or self.chat == session_id or session_id in self.chats
 
     def check_add(self) -> None:
         if self.membership_changed:
@@ -47,12 +52,14 @@ class _Delivery:
                 await library.recheck(sql, self.owner)
 
 
-def track_delivery(request: Request, chat='', grants=frozenset()) -> _Delivery:
+def track_delivery(request: Request, chat='', grants=frozenset(), *, chats=(), listing=False) -> _Delivery:
     delivery = getattr(request.state, 'delivery', None)
     if delivery is None:
         delivery = _Delivery(request.state.principal.id, chat, request.state.login_token, grants)
         request.state.delivery = delivery
         request.state.deliveries.add(delivery)
+    delivery.listing = delivery.listing or listing
+    delivery.chats.update(chats)
     return delivery
 
 
@@ -120,7 +127,7 @@ async def chat_options(
     token = request.state.login_token
     pending = request.state.deliveries
     if clear:
-        if any(d.sending and d.owner == actor.id and d.chat == session_id for d in pending):
+        if any(d.sending and d.owner == actor.id and d.covers_chat(session_id) for d in pending):
             raise HTTPException(409, 'conversation_busy')
         # A run lookup can finish after this guard, while the delete is still pending.
         track_delivery(request, session_id).clearing = True
@@ -184,13 +191,21 @@ class IdentityGate:
             return 405, 'post_required'
         token = request.cookies.get(cookie_name(self.origin))
         run_path = path.startswith(_RUNS)
-        read_run = run_path and request.method == 'GET' and '/' not in path[len(_RUNS):]
+        run_tail = path[len(_RUNS):] if run_path else ''
+        # 状态查询与回放都必须先经过同一身份边界；回放不是公开的
+        # 静态详情，不能靠路由存在就绕过账号和原库授权核验。
+        read_run = (
+            run_path and request.method == 'GET'
+            and ('/' not in run_tail
+                 or (run_tail.count('/') == 1 and run_tail.endswith('/replay')))
+        )
         actor = await identity.current_user(token, touch=not run_path)
         expected = request.headers.getlist('x-workspace-user')
         if actor is None or (expected and expected != [actor.id]):
             return 401, 'authentication_required'
         if not (read_run or path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream',
-                                     _PREFIX + '/config/thresholds', _PREFIX + '/libraries'}
+                                     _PREFIX + '/config/thresholds', _PREFIX + '/libraries',
+                                     _PREFIX + '/chat/sessions'}
                 or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/', _PREFIX + '/libraries/'))):
             return 403, 'resource_unavailable'
         request.state.principal = actor
@@ -237,7 +252,7 @@ class IdentityGate:
                 # A clear/logout can commit while the final query is releasing its connection.
                 if delivery and delivery.clearing and message['status'] == 200:
                     for item in self.deliveries:
-                        if item.owner == delivery.owner and item.chat == delivery.chat:
+                        if item.owner == delivery.owner and item.covers_chat(delivery.chat):
                             item.cleared = True
                 if scope['path'] == _PREFIX + '/auth/logout' and message['status'] == 204:
                     token = request.cookies.get(cookie_name(self.origin))

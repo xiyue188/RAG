@@ -19,6 +19,9 @@ class QueryRequest(BaseModel):
     enable_rerank: bool = Field(False, description="是否启用重排序")
     enable_hybrid: bool = Field(True, description="是否启用混合检索")
     enable_citation: bool = Field(True, description="是否启用引用追踪")
+    source_policy: Literal["smart", "strict"] = Field(
+        "smart", description="回答来源策略：智能补充或仅据授权资料"
+    )
 
     @field_validator('document_ids')
     @classmethod
@@ -70,11 +73,37 @@ class CitationInfo(BaseModel):
         ..., ge=0.0, le=1.0,
         description="相关性，[0,1] 越大越相关，由 rag.scoring 统一计算"
     )
+    occurrences: Optional[List["CitationOccurrenceInfo"]] = Field(
+        None, description="引用角标在最终答案中的 UTF-16 代码单元位置"
+    )
+    locator: Optional["CitationLocatorInfo"] = Field(
+        None, description="可由当前索引直接证明的原文版本与切片坐标"
+    )
+
+
+class CitationOccurrenceInfo(BaseModel):
+    """一个有效引用角标的位置；不代表语义支持已验证。"""
+    number: int = Field(..., strict=True, gt=0)
+    answer_offset: int = Field(..., strict=True, ge=0)
+    sentence_idx: Optional[int] = Field(None, strict=True, ge=0)
+    start_utf16: Optional[int] = Field(None, strict=True, ge=0)
+    end_utf16: Optional[int] = Field(None, strict=True, ge=0)
+
+
+class CitationLocatorInfo(BaseModel):
+    """原文定位坐标；不包含原文正文或未经证明的页码。"""
+    document_id: str = Field(..., min_length=1)
+    version_id: str = Field(..., min_length=1)
+    chunk_id: str = Field(..., min_length=1)
+    seq: int = Field(..., strict=True, ge=0)
+    char_start: int = Field(..., strict=True, ge=0)
+    char_end: int = Field(..., strict=True, ge=0)
 
 class AnswerMetadata(BaseModel):
     """已提交回答的公开标识与上下文来源。"""
     trace_id: str = Field(..., strict=True, pattern=r"\S")
-    source: Literal["documents", "general", "disabled"]
+    source: Literal["documents", "general", "disabled", "insufficient"]
+    source_policy: Optional[Literal["smart", "strict"]] = None
 
 
 class QueryResponse(BaseModel):

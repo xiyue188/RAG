@@ -127,8 +127,17 @@ async def test_two_accounts_same_filename_real_chroma_and_saved_evidence(db, ret
         saved = (await bob.get(path)).json()['history'][-1]
         assert saved['content'] == result['answer']
         assert saved['metadata']['trace_id'] == result['metadata']['trace_id']
+        replay_path = BASE + '/runs/' + saved['metadata']['trace_id'] + '/replay'
+        replay = (await bob.get(replay_path)).json()
+        assert replay['replay_status'] == 'complete', replay
+        assert replay['answer'] == saved['content']
+        facts = replay['context_evidence']
+        assert facts['context']['chunk_ids'] == facts['cited']['chunk_ids'] == [f'{version}_chunk_0']
+        assert facts['citations'][0]['occurrences'] == result['citations'][0]['occurrences']
+        assert len(sent) == 2
         assert (await alice.delete(f'{LIBS}/{kb}/members/{member}')).status_code == 204
         assert (await bob.get(path)).status_code == 404
+        assert (await bob.get(replay_path)).status_code == 404
 
 
 async def test_revoked_during_expansion_stops_before_vector_search(db, retriever, monkeypatch):
@@ -282,7 +291,7 @@ async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db,
         history_path = BASE + '/chat/history/' + sid
         before = await _saved_rows(db)
         assert {name: len(rows) for name, rows in before.items()} == {
-            'runs': 1, 'run_steps': 2, 'messages': 2, 'evidence': 1,
+            'runs': 1, 'run_steps': 3, 'messages': 2, 'evidence': 1,
         }
         original_trace = first['metadata']['trace_id']
         assert before['runs'][0]['trace_id'] == original_trace
@@ -324,12 +333,17 @@ async def test_bm25_failures_preserve_existing_chat_across_restart_and_retry(db,
         after = await _saved_rows(db)
         for name, old_rows in before.items():
             assert after[name][:len(old_rows)] == old_rows
-            assert len(after[name]) == len(old_rows) + (2 if name in ('messages','run_steps') else 1), name
+            added = 3 if name == 'run_steps' else 2 if name == 'messages' else 1
+            assert len(after[name]) == len(old_rows) + added, name
         run = after['runs'][-1]
         assert (run['session_id'], run['trace_id'], run['status']) == (sid, trace, 'ok')
         for name in ('run_steps', 'messages', 'evidence'):
             assert after[name][-1]['run_id'] == run['id'], name
-        assert after['run_steps'][-2]['state_snapshot'] == before['run_steps'][0]['state_snapshot']
+        assert after['run_steps'][-3]['state_snapshot'] == before['run_steps'][0]['state_snapshot']
+        assert after['run_steps'][-1]['node'] == 'context_evidence'
+        assert after['run_steps'][-1]['state_snapshot']['context_chunk_ids'] == [
+            before['evidence'][0]['chunk_id']
+        ]
         assert after['evidence'][-1]['chunk_id'] == before['evidence'][0]['chunk_id']
         assert after['evidence'][-1]['used_in_answer']
         saved = (await bob.get(history_path)).json()['history']
