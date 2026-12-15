@@ -124,23 +124,36 @@ class _Attempt:
                     raise
 
     async def interrupt(self, stage: str, code: str, started: float, first: float | None) -> bool:
+        if self.run_id is None:
+            return False
+        # ASGI 取消域和原生 Task.cancel() 各自生效。等短事务归还连接后再传递取消。
+        with CancelScope(shield=True):
+            write = asyncio.create_task(self._write_interruption(stage, code, started, first))
+            cancelled = None
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if cancelled is not None:
+                raise cancelled
+            return write.result()
+
+    async def _write_interruption(self, stage: str, code: str, started: float, first: float | None) -> bool:
         from backend.db.session import session_scope
         from backend.repositories import RunRepository
 
-        if self.run_id is None:
-            return False
         # 只重试同一条条件更新，绝不重新登记、检索或生成。
-        with CancelScope(shield=True):
-            for _ in range(2):
-                try:
-                    async with session_scope() as db:
-                        return await RunRepository(db).interrupt_attempt(
-                            self.run_id, self.trace_id, owner_id=self.owner_id, stage=stage, code=code,
-                            total_ms=int((time.monotonic() - started) * 1000),
-                            first_token_ms=None if first is None else int((first - started) * 1000),
-                        )
-                except Exception as exc:
-                    logger.warning('Unconfirmed run %s at %s: %s', self.trace_id, stage, type(exc).__name__)
+        for _ in range(2):
+            try:
+                async with session_scope() as db:
+                    return await RunRepository(db).interrupt_attempt(
+                        self.run_id, self.trace_id, owner_id=self.owner_id, stage=stage, code=code,
+                        total_ms=int((time.monotonic() - started) * 1000),
+                        first_token_ms=None if first is None else int((first - started) * 1000),
+                    )
+            except Exception as exc:
+                logger.warning('Unconfirmed run %s at %s: %s', self.trace_id, stage, type(exc).__name__)
         return False
 
 

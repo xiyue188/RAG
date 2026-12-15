@@ -132,6 +132,40 @@ async def test_close_cancel_during_cleanup_releases_conversation(service, monkey
     assert 'same' not in service._active_by_id
 
 
+async def test_disconnect_then_task_cancel_still_commits_interruption(service, db, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    stream = service.answer_stream('same', 'q', False, owner_id=ALICE, still_authorized=allowed)
+    async for event in stream:
+        if event['type'] == 'answer_chunk':
+            break
+    original = AsyncSession.commit
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pending(sql):
+        entered.set()
+        await release.wait()
+        await original(sql)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, 'commit', pending)
+        closing = asyncio.create_task(stream.aclose())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            for _ in range(2):
+                closing.cancel()
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, 3)
+    assert 'same' not in service._active_by_id
+    async with db.session_scope() as sql:
+        run = (await sql.scalars(select(Run))).one()
+        assert (run.status, run.error) == ('unknown', 'generation:interrupted')
+        assert await sql.get(Session, 'same') is None
+    assert (await ask(service))[-1]['type'] == 'done'
+
+
 async def test_disabled_during_generation_closes_only_original_attempt(service, db):
     async def active(transaction=None):
         if transaction is not None:
