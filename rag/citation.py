@@ -19,6 +19,11 @@ except ImportError:
 logger = get_logger(__name__)
 
 
+def _utf16_length(text: str) -> int:
+    """JavaScript string offsets count UTF-16 code units, not Python code points."""
+    return sum(2 if ord(char) > 0xFFFF else 1 for char in text)
+
+
 @dataclass
 class Citation:
     """单条引用"""
@@ -36,10 +41,16 @@ class InlineCitations:
         self.documents = {f'doc_{i}': d for i, d in enumerate(documents, 1)}
         self.numbers = {}
         self.sources = []
+        self.occurrences = []
+        self.answer_offset = 0
         self._chunks = {}
         self._pending = ''
         self._oversized = False
         self.has_body = False
+
+    def _emit(self, output, text):
+        output.append(text)
+        self.answer_offset += _utf16_length(text)
 
     def _reference(self, name):
         doc = self.documents.get(name)
@@ -71,7 +82,16 @@ class InlineCitations:
                         self._pending += char
                     continue
                 if char == ']' and pending != self._prefix:
-                    output.append(self._reference(pending[1:]))
+                    name = pending[1:]
+                    formatted = self._reference(name)
+                    if formatted:
+                        doc = self.documents[name]
+                        self.occurrences.append({
+                            'chunk_id': str(doc.get('id') or name),
+                            'number': self.numbers[name],
+                            'answer_offset': self.answer_offset,
+                        })
+                        self._emit(output, formatted)
                     self._pending = ''
                     continue
             elif self._prefix.startswith(pending + char):
@@ -79,17 +99,18 @@ class InlineCitations:
                 continue
             if pending:
                 self.has_body = True
-                output.append(pending)
+                self._emit(output, pending)
             self._pending = '[' if char == '[' else ''
             if not self._pending:
                 self.has_body |= not char.isspace()
-                output.append(char)
+                self._emit(output, char)
         return ''.join(output)
 
     def finish(self) -> str:
         # 保留普通未闭合文本，不为其分配证据。
         tail, self._pending = self._pending, ''
         self.has_body |= bool(tail.strip())
+        self.answer_offset += _utf16_length(tail)
         return tail
 
 

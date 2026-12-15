@@ -4,6 +4,7 @@ LLM 调用模块
 """
 
 import sys
+from dataclasses import dataclass
 from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
@@ -69,26 +70,26 @@ def _choice_text(stream, *, qwen=False) -> Iterator[str]:
         raise RuntimeError("模型流缺少结束标记")
 
 
-def assess_context(
+@dataclass(frozen=True)
+class ContextAssessment:
+    answerable: bool
+    context: str
+    top_relevance: Optional[float]
+    selected_documents: Tuple[Dict, ...]
+    reason: str
+    score_basis: str
+
+
+def select_context_results(
     retrieval_results: List[Dict],
     answerable_min: Optional[float] = None,
     context_min: Optional[float] = None,
-) -> Tuple[bool, str, Optional[float], int]:
-    """判断检索结果是否足以支撑基于文档的回答，并拼出上下文。
+) -> ContextAssessment:
+    """一次计算可答性、入选文档和实际上下文，供生成与引用共同消费。
 
     口径统一为 relevance ∈ [0,1] 越大越相关，由 rag.scoring 计算。
-    此前 answer_smart 与 answer_smart_stream 各有一份重复实现，
-    且把同一个 SIMILARITY_THRESHOLD 在 hybrid 分支当作"1-阈值 的下限"、
-    在向量分支当作"距离上限"，两种相反的物理量。
-
-    参数:
-        retrieval_results: 检索结果列表
-        answerable_min: top1 相关性下限，低于此值视为知识库无答案
-        context_min: 单条 chunk 进入上下文的相关性下限
-
-    返回:
-        (is_answerable, context_text, top_relevance, used_count)
-        无结果时返回 (False, "", None, 0)。
+    无相关性分数的纯 BM25 结果继续信任检索排序。只有存在分数信号时
+    才按阈值筛选；若最终没有任何上下文，必须走无资料路径。
     """
     if answerable_min is None:
         answerable_min = ANSWERABLE_MIN_RELEVANCE
@@ -96,11 +97,12 @@ def assess_context(
         context_min = RETRIEVAL_MIN_RELEVANCE
 
     if not retrieval_results:
-        return False, "", None, 0
+        return ContextAssessment(False, "", None, (), "no_results", "none")
 
     def relevance_of(result: Dict) -> float:
         value = result.get('relevance')
-        return value if isinstance(value, (int, float)) else compute_relevance(result)
+        return (value if not isinstance(value, bool) and isinstance(value, (int, float))
+                else compute_relevance(result))
 
     top_relevance = max(relevance_of(r) for r in retrieval_results)
 
@@ -108,28 +110,59 @@ def assess_context(
     # 不做阈值判断：全部 relevance 为 0.0，照常比较会拒绝所有查询。
     # 退化为信任检索层的排序。
     has_signal = any(has_relevance_signal(r) for r in retrieval_results)
-    if not has_signal:
-        context_parts = [
-            f"[文档 {i}] 来源: {r.get('metadata', {}).get('category', 'unknown')}/"
-            f"{r.get('metadata', {}).get('file', 'unknown')}\n内容: {r['document']}\n"
-            for i, r in enumerate(retrieval_results, 1)
-        ]
-        return True, "\n".join(context_parts), top_relevance, len(context_parts)
+    has_rerank_signal = any(
+        not isinstance(r.get('rerank_logit'), bool)
+        and isinstance(r.get('rerank_logit'), (int, float))
+        for r in retrieval_results
+    )
+    has_cosine_signal = any(
+        not isinstance(r.get('cosine_distance'), bool)
+        and isinstance(r.get('cosine_distance'), (int, float))
+        for r in retrieval_results
+    )
+    if has_rerank_signal and has_cosine_signal:
+        score_basis = "mixed"
+    elif has_rerank_signal:
+        score_basis = "rerank"
+    elif has_cosine_signal:
+        score_basis = "cosine"
+    else:
+        score_basis = "none"
 
-    if top_relevance < answerable_min:
-        return False, "", top_relevance, 0
+    if not has_signal:
+        selected = tuple(retrieval_results)
+        reason = "no_relevance_signal"
+    else:
+        if top_relevance < answerable_min:
+            return ContextAssessment(False, "", top_relevance, (), "below_answerable_min", score_basis)
+        selected = tuple(r for r in retrieval_results if relevance_of(r) >= context_min)
+        if not selected:
+            return ContextAssessment(False, "", top_relevance, (), "empty_context", score_basis)
+        reason = "selected"
 
     context_parts = []
-    for i, result in enumerate(retrieval_results, 1):
-        if relevance_of(result) < context_min:
-            continue
+    for i, result in enumerate(selected, 1):
         meta = result.get('metadata', {})
         context_parts.append(
             f"[文档 {i}] 来源: {meta.get('category', 'unknown')}/{meta.get('file', 'unknown')}\n"
             f"内容: {result['document']}\n"
         )
+    return ContextAssessment(True, "\n".join(context_parts), top_relevance, selected, reason, score_basis)
 
-    return True, "\n".join(context_parts), top_relevance, len(context_parts)
+
+def assess_context(
+    retrieval_results: List[Dict],
+    answerable_min: Optional[float] = None,
+    context_min: Optional[float] = None,
+) -> Tuple[bool, str, Optional[float], int]:
+    """兼容旧调用方的元组接口；判定与上下文筛选共用同一实现。"""
+    assessment = select_context_results(retrieval_results, answerable_min, context_min)
+    return (
+        assessment.answerable,
+        assessment.context,
+        assessment.top_relevance,
+        len(assessment.selected_documents),
+    )
 
 
 class LLMClient:
@@ -616,7 +649,8 @@ class LLMClient:
         self,
         question: str,
         documents: List[Dict],
-        conversation_context: Optional[str] = None
+        conversation_context: Optional[str] = None,
+        system_prompt: Optional[str] = None,
     ):
         """
         带引用的答案生成（流式版本，使用内联标记模式）
@@ -654,7 +688,7 @@ class LLMClient:
 
         # 收集完整响应用于后处理
         full_response = ""
-        with _closing_stream(self.stream_generate(prompt)) as stream:
+        with _closing_stream(self.stream_generate(prompt, system_prompt=system_prompt)) as stream:
             for token in stream:
                 full_response += token
                 yield token
@@ -671,7 +705,8 @@ class LLMClient:
     def answer_with_context_stream(self, question: str, context: str,
                                    template: Optional[str] = None,
                                    conversation_context: Optional[str] = None,
-                                   include_metadata: bool = False) -> Iterator[str]:
+                                   include_metadata: bool = False,
+                                   system_prompt: Optional[str] = None) -> Iterator[str]:
         """
         基于上下文回答问题（RAG 核心方法 - 流式版本）
 
@@ -709,7 +744,7 @@ class LLMClient:
             }
 
         # 流式调用 LLM
-        yield from self.stream_generate(full_prompt)
+        yield from self.stream_generate(full_prompt, system_prompt=system_prompt)
 
     def answer_without_context(self, question: str,
                                template: Optional[str] = None) -> str:
@@ -809,7 +844,9 @@ class LLMClient:
 
     def answer_smart_stream(self, question: str, retrieval_results: List[Dict],
                            answerable_min: Optional[float] = None,
-                           conversation_context: Optional[str] = None):
+                           conversation_context: Optional[str] = None,
+                           assessment: Optional[ContextAssessment] = None,
+                           system_prompt: Optional[str] = None):
         """
         智能回答（基于检索置信度自动分流 - 流式版本）
 
@@ -823,9 +860,26 @@ class LLMClient:
         返回:
             生成器 - 首先 yield 元信息字典，然后 yield 答案文本流
         """
-        is_answerable, context, top_relevance, relevant_count = assess_context(
+        assessment = assessment or select_context_results(
             retrieval_results, answerable_min=answerable_min
         )
+        yield from self.answer_smart_selected_stream(
+            question, assessment, conversation_context=conversation_context,
+            system_prompt=system_prompt,
+        )
+
+    def answer_smart_selected_stream(
+        self,
+        question: str,
+        assessment: ContextAssessment,
+        conversation_context: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+    ):
+        """Generate from an already selected context without re-evaluating candidates."""
+        is_answerable = assessment.answerable
+        context = assessment.context
+        top_relevance = assessment.top_relevance
+        relevant_count = len(assessment.selected_documents)
 
         if not is_answerable:
             full_prompt = NO_CONTEXT_TEMPLATE.format(question=question)
@@ -865,7 +919,8 @@ class LLMClient:
             'full_prompt': full_prompt
         }
         yield from self.answer_with_context_stream(
-            question, context, conversation_context=conversation_context
+            question, context, conversation_context=conversation_context,
+            system_prompt=system_prompt,
         )
 
 if __name__ == "__main__":

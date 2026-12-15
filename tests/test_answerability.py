@@ -111,6 +111,15 @@ class TestAssessContext:
 
 
 class TestContextFiltering:
+    def test_empty_selected_context_is_not_answerable(self):
+        """过低的可答阈值不能把空上下文误报成资料可答。"""
+        answerable, context, _, used = assess_context(
+            [_doc(relevance=0.6)], answerable_min=0.5, context_min=0.7
+        )
+        assert answerable is False
+        assert context == ""
+        assert used == 0
+
     def test_low_relevance_chunks_excluded_from_context(self):
         """可答时，低于 RETRIEVAL_MIN_RELEVANCE 的单条仍被剔除。
 
