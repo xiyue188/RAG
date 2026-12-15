@@ -5,7 +5,8 @@ export type MemberTarget = { account_id: string; member_id?: never } | { member_
 export type Library = { kb_id: string; name: string; role: 'owner' | MemberRole; member_id?: string };
 export type LibraryDocument = { document_id: string; filename: string; version_id: string; chunk_count: number };
 export type LibraryMember = { member_id: string | null; username: string; role: 'owner' | MemberRole };
-export type LibraryPreview = Pick<LibraryDocument, 'document_id' | 'version_id' | 'filename'> & {
+type PreviewRange = { char_start: number; char_end: number };
+export type LibraryPreview = Pick<LibraryDocument, 'document_id' | 'version_id' | 'filename'> & Partial<PreviewRange> & {
   sections: { location: string; text: string }[]; truncated: boolean;
 };
 export type LibraryTask = {
@@ -154,16 +155,29 @@ export function libraryApi(ownerId: string) {
       if (data.member_id !== member_id) return null;
       return rows(data, 'documents', documentRow, 'document_id', 'version_id');
     },
-    async preview(kb: Library, doc: LibraryDocument, signal: AbortSignal): Promise<LibraryPreview> {
-      const path = `/${kb.kb_id}/documents/${doc.document_id}/versions/${doc.version_id}/preview`;
-      const { document_id, version_id, filename, sections, truncated } = record(await request(path, signal, 'GET', undefined, kb));
+    async preview(kb: Library, doc: LibraryDocument, signal: AbortSignal, range?: PreviewRange): Promise<LibraryPreview> {
+      let path = `/${kb.kb_id}/documents/${doc.document_id}/versions/${doc.version_id}/preview`;
+      let requested: PreviewRange | undefined;
+      if (range !== undefined) {
+        const { char_start, char_end } = range;
+        check(Number.isSafeInteger(char_start) && Number.isSafeInteger(char_end) && char_start >= 0 && char_end > char_start);
+        requested = { char_start, char_end };
+        path += `?char_start=${char_start}&char_end=${char_end}`;
+      }
+      const data = record(await request(path, signal, 'GET', undefined, kb));
+      const { document_id, version_id, filename, sections, truncated } = data;
       check(document_id === doc.document_id && version_id === doc.version_id && filename === doc.filename);
       check(typeof truncated === 'boolean' && Array.isArray(sections));
-      return { document_id, version_id, filename, truncated, sections: sections.map(section => {
+      const parts = sections.map(section => {
         const { location, text } = record(section);
         check(typeof location === 'string' && location.trim() && typeof text === 'string' && text.trim());
         return { location, text };
-      }) };
+      });
+      if (requested) {
+        check(data.char_start === requested.char_start && data.char_end === requested.char_end && !truncated &&
+          parts.length === 1 && Array.from(parts[0].text).length === requested.char_end - requested.char_start);
+      }
+      return { document_id, version_id, filename, truncated, sections:parts, ...requested };
     },
     async upload(kb: Library, item: Upload, operation: string, retryOf: string | null, signal: AbortSignal) {
       const form = new FormData();

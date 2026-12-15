@@ -1,5 +1,7 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
+import type { Occurrence } from '../types';
+import { markOccurrences } from './occurrences';
 
 /**
  * Markdown 渲染 —— 把 LLM 输出的 markdown 转为安全的 HTML
@@ -31,6 +33,37 @@ const ALLOWED_ATTR = ['href', 'title', 'target', 'rel', 'class', 'data-citation'
 
 /** 引用角标的 class，调用方据此做事件委托 */
 export const CITATION_MARKER_CLASS = 'citation-marker';
+
+// Only text at persisted positions may become a control. Strip model-supplied control attributes first.
+export function renderAnswer(text: string, marks: Occurrence[] = []): string {
+  const prefix = marks.length ? `DBB${crypto.getRandomValues(new Uint32Array(3)).join('')}C` : '';
+  const source = marks.length ? markOccurrences(text, marks, n => `${prefix}${n}Z`) : text;
+  const body = DOMPurify.sanitize(marked.parse(source, {async:false}) as string, {
+    ALLOWED_TAGS, ALLOWED_ATTR:['href','title','rel'], ALLOW_DATA_ATTR:false, ALLOW_ARIA_ATTR:false,
+    RETURN_DOM:true,
+  });
+  if (marks.length) {
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const pattern = new RegExp(`${prefix}(\\d+)Z`, 'g');
+    const nodes: Text[] = [];
+    while (walker.nextNode()) if (walker.currentNode.textContent?.includes(prefix)) nodes.push(walker.currentNode as Text);
+    for (const node of nodes) {
+      const parts = node.data.split(pattern);
+      node.replaceWith(...parts.map((part,i) => {
+        if (!(i % 2)) return part;
+        if (node.parentElement?.closest('a')) return `[${part}]`;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = CITATION_MARKER_CLASS;
+        button.dataset.citation = part;
+        button.setAttribute('aria-label',`核对引用 ${part}`);
+        button.textContent = `[${part}]`;
+        return button;
+      }));
+    }
+  }
+  return body.innerHTML;
+}
 
 /**
  * 渲染 markdown 为安全 HTML，并把 [n] 转为可交互角标。
