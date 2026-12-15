@@ -4,10 +4,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 import config
-from backend.db.models import Document, DocumentVersion, Library, LibraryMember, Session, User
+from backend.db.models import Document, DocumentVersion, IngestTask, Library, LibraryMember, Session, User, utcnow
 from backend.db.session import session_scope
 from backend.services import identity
 
@@ -44,9 +44,9 @@ async def operation(token, actor_id):
         yield sql
 
 
-async def authorize(sql, actor_id, kb_id, *, manage=False) -> Grant:
+async def authorize(sql, actor_id, kb_id, *, manage=False, exclusive=False) -> Grant:
     # Membership changes take the same library lock exclusively. Do not retain it during generation.
-    library = await sql.get(Library, kb_id, with_for_update={'read': not manage})
+    library = await sql.get(Library, kb_id, with_for_update={'read': not (manage or exclusive)})
     if library is None or kb_id == 'local':
         raise Unavailable
     if library.owner_id == actor_id:
@@ -93,9 +93,18 @@ async def members(sql, actor_id, kb_id):
             *[{'member_id': m.id, 'username': name, 'role': m.role} for m, name in rows]]
 
 
+async def _end_pending_writes(sql, member):
+    # A later promotion must never revive an upload that lost its write grant.
+    await sql.execute(update(IngestTask).where(
+        IngestTask.kb_id == member.kb_id, IngestTask.member_id == member.id,
+        IngestTask.status.in_(('pending', 'running'))
+    ).values(status='error', error='写入权限已变更', finished_at=utcnow()))
+
+
 async def set_member(sql, actor_id, kb_id, username, role, member_id=None):
     await authorize(sql, actor_id, kb_id, manage=True)
-    account = await sql.scalar(select(User).where(User.username == username.lower(), User.active.is_(True)))
+    account = await sql.scalar(select(User).where(
+        User.username == username.lower(), User.active.is_(True)).with_for_update(read=True))
     if account is None:
         raise Unavailable
     if account.id == actor_id or role not in ('editor', 'viewer'):
@@ -107,6 +116,8 @@ async def set_member(sql, actor_id, kb_id, username, role, member_id=None):
     if member is None:
         member = LibraryMember(kb_id=kb_id, user_id=account.id)
         sql.add(member)
+    elif member.role == 'editor' and role == 'viewer':
+        await _end_pending_writes(sql, member)
     member.role = role
     await sql.flush()
     return {'member_id': member.id, 'username': account.username, 'role': member.role}
@@ -117,6 +128,7 @@ async def remove_member(sql, actor_id, kb_id, member_id):
     member = await sql.get(LibraryMember, member_id, with_for_update=True)
     if member is None or member.kb_id != kb_id:
         raise Unavailable
+    await _end_pending_writes(sql, member)
     await sql.delete(member)
 
 

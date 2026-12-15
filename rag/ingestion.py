@@ -18,6 +18,10 @@ from typing import Optional, Dict, List
 from tqdm import tqdm
 
 
+class DocumentTextError(ValueError):
+    """An actionable extraction message without library diagnostics or original text."""
+
+
 def _read_docx_text(source: bytes) -> str:
     from itertools import groupby
 
@@ -36,7 +40,7 @@ def _read_docx_text(source: bytes) -> str:
             if text:
                 paragraphs.append(text)
     if not paragraphs:
-        raise ValueError("DOCX 正文和表格中没有可提取的文本")
+        raise DocumentTextError("DOCX 正文和表格中没有可提取的文本")
     return "\n\n".join(paragraphs)
 
 
@@ -53,27 +57,29 @@ def extract_document(source: bytes, suffix: str) -> str:
         return source.decode(ENCODING).replace("\r\n", "\n").replace("\r", "\n")
 
     if suffix == ".pdf":
-        from pypdf import PdfReader
-
-        pages = PdfReader(BytesIO(source)).pages
-        if not pages:
-            raise ValueError("PDF 没有可读取的页面")
-
-        texts = []
-        for index in range(len(pages)):
-            try:
-                text = (pages[index].extract_text() or "").strip()
-            except Exception as exc:
-                raise ValueError(f"PDF 第 {index + 1} 页文本提取失败") from exc
-            if not text:
-                raise ValueError(f"PDF 第 {index + 1} 页没有可提取的文本，扫描页请先进行 OCR")
-            texts.append(text)
-        return "\n\n".join(texts)
+        return "\n\n".join(pdf_pages(source))
 
     if suffix == ".docx":
         return _read_docx_text(source)
 
     raise ValueError(f"不支持的文件类型: {suffix}")
+
+
+def pdf_pages(source: bytes):
+    """Keep page boundaries available to readers without guessing from whitespace."""
+    from pypdf import PdfReader
+
+    pages = PdfReader(BytesIO(source)).pages
+    if not pages:
+        raise DocumentTextError("PDF 没有可读取的页面")
+    for index in range(len(pages)):
+        try:
+            text = (pages[index].extract_text() or "").strip()
+        except Exception as exc:
+            raise DocumentTextError(f"PDF 第 {index + 1} 页文本提取失败") from exc
+        if not text:
+            raise DocumentTextError(f"PDF 第 {index + 1} 页没有可提取的文本，扫描页请先进行 OCR")
+        yield text
 
 
 def build_document_id(filename: str, category: str = "uncategorized") -> str:

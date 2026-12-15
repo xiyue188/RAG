@@ -57,9 +57,12 @@ async def lifespan(app: FastAPI):
         db_ok = await db_session.readiness()
         redis_ok = await redis_client.ping()
         ready = db_ok and await _identity_ready()
-        if ready and not AUTH_ORIGIN:
+        if ready:
             stack.push_async_callback(ingest_service.stop)
-            await ingest_service.start()
+            if AUTH_ORIGIN:
+                await ingest_service.start(account=True)
+            else:
+                await ingest_service.start()
 
         print("DeepBlue Intelligence API starting...")
         print(f"  Docs:   http://localhost:{BACKEND_PORT}/docs")

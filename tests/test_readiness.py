@@ -299,10 +299,14 @@ def offline_chat(monkeypatch):
 async def test_private_post_and_sse_survive_cold_restart_without_cross_account_reads(
     migrated_app, offline_chat, monkeypatch,
 ):
+    start = Mock(wraps=ingest_service.start)
+    monkeypatch.setattr(ingest_service, "start", start)
     app = migrated_app(ORIGIN)
     async with app.router.lifespan_context(app), _browser(app) as alice, _browser(app) as bob:
         assert (await alice.get("/health")).status_code == 200
-        assert ingest_service._worker_task is ingest_service._sweeper_task is None
+        start.assert_called_once_with(account=True)
+        tasks = ingest_service._worker_task, ingest_service._sweeper_task
+        assert all(task is not None and not task.done() for task in tasks)
         await _sign_in(alice, "alice")
         await _sign_in(bob, "bob")
         assert (await alice.get("/api/v1/chat/stream-get")).status_code == 405
@@ -328,10 +332,17 @@ async def test_private_post_and_sse_survive_cold_restart_without_cross_account_r
         assert alice_id != bob_id and alice_trace != bob_trace
         cookies = alice.cookies, bob.cookies
 
+    assert all(task.done() for task in tasks)
+    assert ingest_service._worker_task is ingest_service._sweeper_task is None
     assert db_session._engine is None
+    start.reset_mock()
     monkeypatch.setattr(chat_service, "_chat_service_instance", None)
     app = migrated_app(ORIGIN)
     async with app.router.lifespan_context(app):
+        start.assert_called_once_with(account=True)
+        assert all(task is not None and not task.done() for task in (
+            ingest_service._worker_task, ingest_service._sweeper_task,
+        ))
         for jar, own, other, question, trace in (
             (cookies[0], alice_id, bob_id, "alpha", alice_trace),
             (cookies[1], bob_id, alice_id, "beta", bob_trace),
@@ -492,6 +503,8 @@ def test_repaired_schema_stays_blocked_until_next_good_probe(migrations):
     "DROP TABLE eval_results",
     "DROP TABLE IF EXISTS login_sessions",
     "ALTER TABLE users RENAME TO old_users; CREATE TABLE users AS SELECT * FROM old_users",
+    "ALTER TABLE ingest_tasks RENAME TO old_tasks; CREATE TABLE ingest_tasks AS SELECT * FROM old_tasks",
+    "ALTER TABLE ingest_tasks DROP COLUMN source_sha256",
     "ALTER TABLE runs DROP COLUMN total_ms",
     "DROP INDEX ix_runs_trace_id",
     "DROP INDEX uq_document_active_version",

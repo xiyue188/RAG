@@ -8,26 +8,27 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 import config
-from backend.db.models import Document, DocumentVersion
+from backend.db.models import Document, DocumentVersion, IngestTask
 from backend.db.session import session_scope
 from backend.repositories.ingest import IngestTaskRepository
+from backend.services.library_ingest import recheck_writer
 
 LIBRARY = 'local'
 
 
-async def _check_model(session):
+async def _check_model(session, kb_id):
     conflict = await session.scalar(
         select(DocumentVersion.id).join(Document)
-        .where(Document.kb_id == LIBRARY, DocumentVersion.active.is_(True),
+        .where(Document.kb_id == kb_id, DocumentVersion.active.is_(True),
                DocumentVersion.collection_name != config.PUBLISHED_COLLECTION).limit(1))
     if conflict:
         raise ValueError('索引模型已变更，请先核对并迁移原版本')
 
 
-async def catalog(filename=None):
+async def catalog(filename=None, *, kb_id=LIBRARY):
     stmt = (select(Document.filename, DocumentVersion)
             .join(DocumentVersion, Document.id == DocumentVersion.document_id)
-            .where(Document.kb_id == LIBRARY, DocumentVersion.active.is_(True))
+            .where(Document.kb_id == kb_id, DocumentVersion.active.is_(True))
             .order_by(Document.filename))
     if filename is not None:
         stmt = stmt.where(Document.filename == filename)
@@ -101,15 +102,32 @@ def _stage(store, source, filename, category, doc_id, version, pairs, vectors):
     return digest
 
 
+async def _destination(session, task_id, filename, document_id, expected_version, digest):
+    if task_id is None:
+        return LIBRARY
+    task = await session.get(IngestTask, task_id)
+    if task is None or task.status != 'running':
+        raise ValueError('任务已过期，拒绝发布')
+    if task.kb_id is None:
+        return LIBRARY
+    if (task.filename, task.document_id, task.expected_version, task.source_sha256) != (
+            filename, document_id, expected_version, digest):
+        raise ValueError('上传内容或目标已变更')
+    await recheck_writer(session, task)
+    return task.kb_id
+
+
 async def publish(store, source, filename, category, pairs, vectors, *, document_id=None,
                   expected_version=None, task_id=None):
     if not filename or len(filename) > 512 or bool(document_id) != bool(expected_version):
         raise ValueError('替换时必须同时指定文档和预期版本')
+    source_hash = await asyncio.to_thread(lambda: sha256(source).hexdigest()) if task_id else None
     async with session_scope() as session:
-        await _check_model(session)
+        kb_id = await _destination(session, task_id, filename, document_id, expected_version, source_hash)
+        await _check_model(session, kb_id)
         known = await session.scalar(select(Document.id).where(
-            Document.kb_id == LIBRARY, Document.filename == filename))
-    rows = await catalog(filename)
+            Document.kb_id == kb_id, Document.filename == filename))
+    rows = await catalog(filename, kb_id=kb_id)
     if document_id:
         if document_id != known or not rows or rows[0][1].id != expected_version:
             raise ValueError('文档版本已变更，请刷新后重试')
@@ -122,14 +140,16 @@ async def publish(store, source, filename, category, pairs, vectors, *, document
     # Unpublished files and vectors stay unreachable, even if a commit outcome is unknown.
     try:
         async with session_scope() as session:
-            await _check_model(session)
+            if kb_id != await _destination(session, task_id, filename, document_id, expected_version, digest):
+                raise ValueError('任务归属已变更')
+            await _check_model(session, kb_id)
             if task_id is not None and not await IngestTaskRepository(session).mark_done(
                     task_id, chunk_count=len(pairs)):
                 raise ValueError('任务已过期，拒绝发布')
             if expected_version:
                 await _retire(session, doc_id, expected_version)
             elif not known:
-                session.add(Document(id=doc_id, kb_id=LIBRARY, filename=filename))
+                session.add(Document(id=doc_id, kb_id=kb_id, filename=filename))
                 await session.flush()
             session.add(DocumentVersion(id=version, document_id=doc_id, active=True,
                                         source_sha256=digest, collection_name=store.collection_name,

@@ -51,6 +51,8 @@ from backend.cache import redis_client
 from backend.db.session import session_scope
 from backend.repositories import IngestTaskRepository
 from backend.services.document_service import get_ingestion_async
+from backend.services.library_ingest import recheck_writer
+from backend.services import libraries
 from backend.services.temp_files import remove_temp_file
 
 logger = logging.getLogger(__name__)
@@ -117,17 +119,23 @@ async def _run_task(
     直接 return，临时文件就留在磁盘上了。
     """
     try:
-        # pending → running。WHERE status='pending' 让它成为一次 CAS：
-        # 任务若已被清扫器标 error，或被别处抢走，这里返回 False
-        async with session_scope() as s:
-            claimed = await IngestTaskRepository(s).mark_running(task_id)
-        if not claimed:
-            logger.warning("ingest task %s 不是 pending（已被抢占或已超时），跳过", task_id)
-            return
-
         try:
+            async with session_scope() as s:
+                repo = IngestTaskRepository(s)
+                task = await repo.get(task_id)
+                if task is None or task.status != 'pending':
+                    return
+                if task.kb_id is not None:
+                    await recheck_writer(s, task)
+                    if not task.source_sha256:
+                        raise _PublicIngestError('上传记录不完整')
+                    filename, category = task.filename, task.category
+                    document_id, expected_version = task.document_id, task.expected_version
+                if not await repo.mark_running(task_id):
+                    return
             await _update_progress(task_id, stage="running", message="开始处理")
-            await _ingest(task_id, temp_path, filename, category, document_id, expected_version)
+            await _ingest(task_id, temp_path, filename, category, document_id, expected_version,
+                          expected_digest=task.source_sha256)
             async with session_scope() as s:
                 task = await IngestTaskRepository(s).get(task_id)
             if task is None or task.status != "done":
@@ -135,6 +143,8 @@ async def _run_task(
         except Exception as exc:  # noqa: BLE001 - 不允许迟到的错误覆盖已提交的结果
             logger.warning("ingest task %s 未确认发布: %s", task_id, type(exc).__name__)
             message = str(exc) if isinstance(exc, _PublicIngestError) else _INTERNAL_ERROR
+            if isinstance(exc, (libraries.Unavailable, libraries.Forbidden)):
+                message = '写入权限已变更'
             async with session_scope() as s:
                 repo = IngestTaskRepository(s)
                 if not await repo.mark_error(task_id, error=message):
@@ -155,21 +165,35 @@ async def _run_task(
         await _cleanup_temp(task_id, temp_path)
 
 
+async def _check_running(task_id):
+    async with session_scope() as sql:
+        task = await IngestTaskRepository(sql).get(task_id)
+        if task is None or task.status != 'running':
+            raise _PublicIngestError('任务已终止')
+        await recheck_writer(sql, task)
+
+
 async def _ingest(
     task_id: str, temp_path: str, filename: str, category: str,
-    document_id: Optional[str], expected_version: Optional[str],
+    document_id: Optional[str], expected_version: Optional[str], *, expected_digest: Optional[str] = None,
 ) -> None:
     """消费共享发布流。写入进度和流结束都不能代替明确的完成回执。"""
     adapter = StreamingIngestionAdapter(await get_ingestion_async())
+    if expected_digest:
+        await _check_running(task_id)
 
     stream = adapter.ingest_file_stream(
         temp_path, filename, category, task_id=task_id,
         document_id=document_id, expected_version=expected_version,
+        **({'expected_digest': expected_digest} if expected_digest is not None else {}),
     )
     async with aclosing(stream):
         async for event in stream:
             etype = event.get("type", "")
             data = event.get("data", {})
+            if expected_digest and etype in ('parsing_start', 'chunking_start', 'embedding_start', 'storing_start'):
+                await _update_progress(task_id, stage=etype.removesuffix('_start'))
+                await _check_running(task_id)
             if etype == "upload_complete":
                 if data.get("success", True) is not True:
                     raise _PublicIngestError("发布未成功")
@@ -187,6 +211,8 @@ async def _ingest(
                     task_id, stage="embedding", progress=data.get("percentage", 0.0),
                     message=f"向量化 {data.get('current', 0)}/{data.get('total', 0)}",
                 )
+                if expected_digest and data.get('current') != data.get('total'):
+                    await _check_running(task_id)
             elif etype == "storing_done":
                 await _update_progress(task_id, stage="storing", progress=95.0, message="写入向量库")
 
@@ -209,7 +235,7 @@ async def _worker_loop() -> None:
             queue.task_done()
 
 
-async def sweep_stale() -> int:
+async def sweep_stale(*, account=False) -> int:
     """把超时仍未结束的任务标 error，返回处理数量。
 
     阈值 `INGEST_STALE_SECONDS` 必须大于"排队 + 单个摄入"的最长耗时，
@@ -218,21 +244,21 @@ async def sweep_stale() -> int:
     """
     async with session_scope() as s:
         count = await IngestTaskRepository(s).fail_stale(
-            config.INGEST_STALE_SECONDS, error=STALE_ERROR
+            config.INGEST_STALE_SECONDS, error=STALE_ERROR, account=account
         )
     if count:
         logger.warning("清扫了 %d 个超时摄入任务", count)
     return count
 
 
-async def _sweeper_loop() -> None:
+async def _sweeper_loop(*, account=False) -> None:
     """常驻清扫器：启动时立刻扫一次，之后按间隔扫。
 
     只在启动时扫不够：崩溃前刚创建的任务启动时还没到阈值，
     要等下一次重启才会被清理。定期扫让它在阈值过后即被清理。
     """
     while True:
-        sweep = asyncio.create_task(sweep_stale())
+        sweep = asyncio.create_task(sweep_stale(account=True) if account else sweep_stale())
         try:
             await asyncio.shield(sweep)
         except asyncio.CancelledError:
@@ -260,11 +286,15 @@ async def enqueue(
     logger.info("ingest task %s 入队（队列长度 %d）", task_id, queue.qsize())
 
 
-async def start() -> None:
+async def start(*, account=False) -> None:
     """启动 worker 与清扫器。在 lifespan 启动阶段调用一次。"""
     global _worker_task, _sweeper_task
+    if account:
+        # This single-process queue cannot recover temporary paths from a previous run.
+        async with session_scope() as sql:
+            await IngestTaskRepository(sql).fail_interrupted(error='服务已重启，请重新选择文件')
     _worker_task = asyncio.create_task(_worker_loop(), name="ingest-worker")
-    _sweeper_task = asyncio.create_task(_sweeper_loop(), name="ingest-sweeper")
+    _sweeper_task = asyncio.create_task(_sweeper_loop(account=account), name="ingest-sweeper")
 
 
 async def stop() -> None:

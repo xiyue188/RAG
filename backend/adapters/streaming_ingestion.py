@@ -1,9 +1,10 @@
 """One publication workflow for immediate, streaming, and queued uploads."""
 import asyncio
+from hashlib import sha256
 from pathlib import Path
 
 from rag.chunker import chunk_with_metadata
-from rag.ingestion import extract_document
+from rag.ingestion import DocumentTextError, extract_document
 from rag.logger import get_logger
 from backend.services.publication import publish
 
@@ -15,7 +16,7 @@ class StreamingIngestionAdapter:
         self.ingestion = ingestion
 
     async def ingest_file_stream(self, file_path, filename, category='uploaded', *,
-                                 document_id=None, expected_version=None, task_id=None):
+                                 document_id=None, expected_version=None, task_id=None, expected_digest=None):
         from backend.services.document_service import invalidate_after_publish
 
         def event(kind, **data):
@@ -25,6 +26,8 @@ class StreamingIngestionAdapter:
         try:
             path = Path(file_path)
             source = await asyncio.to_thread(path.read_bytes)
+            if expected_digest is not None and (await asyncio.to_thread(sha256, source)).hexdigest() != expected_digest:
+                raise ValueError('上传内容已变更，请重新选择文件')
             yield event('file_received', size=len(source), category=category)
             stage = 'parsing'
             yield event('parsing_start')
@@ -57,7 +60,14 @@ class StreamingIngestionAdapter:
                                    expected_version=expected_version, task_id=task_id)
         except Exception as exc:
             logger.warning('Ingestion failed at %s: %s', stage, type(exc).__name__)
-            message = str(exc) if type(exc) is ValueError else '文档处理失败，请核对后重试'
+            if isinstance(exc, DocumentTextError):
+                message = str(exc)
+            elif expected_digest is not None:
+                message = {'file_access':'文件读取失败，请重新选择', 'parsing':'无法解析文件，请检查格式和编码',
+                           'chunking':'无法提取有效文本', 'embedding':'向量化失败，请重试',
+                           'storing':'发布失败，请核对当前版本'}.get(stage, '文档处理失败')
+            else:
+                message = str(exc) if type(exc) is ValueError else '文档处理失败，请核对后重试'
             yield event('error', stage=stage, message=message)
             return
 
