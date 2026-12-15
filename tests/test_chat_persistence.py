@@ -21,7 +21,15 @@ from backend.services import chat_service as chat
 async def _save_turn(**turn):
     attempt = chat._Attempt(None)
     await attempt.register(turn['session_id'], turn['query'], None, False, None)
-    return await chat._persist_run_async(attempt=attempt, **turn)
+    results = turn['results']
+    return await chat._persist_run_async(
+        attempt=attempt,
+        context_chunk_ids=[row['id'] for row in results],
+        selection_reason='no_relevance_signal' if results else 'no_results',
+        score_basis='none',
+        top_relevance=max((row.get('relevance', 0.0) for row in results), default=None),
+        **turn,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -42,7 +50,15 @@ def _make_results(n: int = 3) -> list[dict]:
 
 def _make_citations(results: list[dict], used: int = 1) -> list[dict]:
     return [
-        {"number": i + 1, "chunk_id": r["id"], "file": r["metadata"]["file"]}
+        {
+            "number": i + 1,
+            "chunk_id": r["id"],
+            "file": r["metadata"]["file"],
+            "occurrences": [{
+                "number": i + 1, "answer_offset": i * 3, "sentence_idx": 0,
+                "start_utf16": 0, "end_utf16": 3 * used,
+            }],
+        }
         for i, r in enumerate(results[:used])
     ]
 
@@ -50,6 +66,50 @@ def _make_citations(results: list[dict], used: int = 1) -> list[dict]:
 # ---------------------------------------------------------------------------
 # C3：一次问答 → runs 留一行 status=ok
 # ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('count, length', [(257, 1), (0, 1_000_001)])
+async def test_new_answer_must_fit_replay_limits(db, count, length):
+    with pytest.raises(ValueError, match='replay limit'):
+        await _save_turn(
+            session_id='oversize', query='q', route='smart', results=_make_results(count),
+            full_answer='a' * length, citations=[], total_ms=1, first_token_ms=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_new_answer_must_fit_replay_marker_limit(db):
+    with pytest.raises(ValueError, match='replay limit'):
+        await _save_turn(
+            session_id='markers', query='q', route='citation', results=_make_results(1),
+            full_answer='[1]' * 2049, total_ms=1, first_token_ms=None,
+            citations=[dict(number=1, chunk_id='chunk_0', occurrences=[dict(
+                number=1, answer_offset=3 * i, sentence_idx=0, start_utf16=0, end_utf16=6147
+            ) for i in range(2049)])],
+        )
+
+
+@pytest.mark.asyncio
+async def test_cited_without_marker_cannot_be_committed(db):
+    with pytest.raises(ValueError, match='[Cc]itation'):
+        await _save_turn(
+            session_id='no-marker', query='q', route='citation', results=_make_results(1),
+            full_answer='没有角标', citations=[dict(number=1, chunk_id='chunk_0', occurrences=[])],
+            total_ms=1, first_token_ms=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_false_sentence_span_cannot_be_committed(db):
+    with pytest.raises(ValueError, match='sentence span'):
+        await _save_turn(
+            session_id='false-span', query='q', route='citation', results=_make_results(1),
+            full_answer='[1]',
+            citations=[dict(number=1, chunk_id='chunk_0', occurrences=[dict(
+                number=1, answer_offset=0, sentence_idx=0, start_utf16=1, end_utf16=3
+            )])],
+            total_ms=1, first_token_ms=None,
+        )
 
 @pytest.mark.asyncio
 async def test_c3_run_row_created(db):
@@ -60,7 +120,7 @@ async def test_c3_run_row_created(db):
         query="测试问题",
         route="citation",
         results=results,
-        full_answer="答案文本",
+        full_answer="[1]",
         citations=_make_citations(results),
         total_ms=1200,
         first_token_ms=300,
@@ -96,13 +156,15 @@ async def test_c4_evidence_recorded(db):
         query="证据测试",
         route="citation",
         results=results,
-        full_answer="引用了两处",
+        full_answer="[1][2]",
         citations=citations,
         total_ms=800,
         first_token_ms=None,
     )
 
     from backend.db.session import session_scope
+    from sqlalchemy import select
+    from backend.db.models import RunStep
     from backend.repositories import EvidenceRepository, RunRepository
 
     async with session_scope() as s:
@@ -112,6 +174,9 @@ async def test_c4_evidence_recorded(db):
         assert run is not None
 
         evidence = await EvidenceRepository(s).list_for_run(run.id)
+        context_step = await s.scalar(select(RunStep).where(
+            RunStep.run_id == run.id, RunStep.node == 'context_evidence'
+        ))
 
     assert len(evidence) == 3
     used = [e for e in evidence if e.used_in_answer]
@@ -119,6 +184,9 @@ async def test_c4_evidence_recorded(db):
     assert len(used) == 2
     assert len(unused) == 1
     assert sorted(e.rank for e in evidence) == [0, 1, 2]
+    assert context_step is not None
+    assert context_step.state_snapshot['context_chunk_ids'] == [e.chunk_id for e in evidence]
+    assert context_step.state_snapshot['cited_chunk_ids'] == ['chunk_0', 'chunk_1']
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +250,10 @@ async def test_persist_failure_reaches_caller(db, monkeypatch):
             query="x",
             route="smart",
             results=[],
+            context_chunk_ids=[],
+            selection_reason='no_results',
+            score_basis='none',
+            top_relevance=None,
             full_answer="y",
             citations=[],
             total_ms=0,

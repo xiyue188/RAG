@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Protocol
 
 from anyio import CancelScope
 from sqlalchemy.ext.asyncio import AsyncSession
+from config import SYSTEM_PROMPT_STRICT
 
 from rag import Retriever, LLMClient, Embedder
 from backend.repositories.sessions import OwnershipError
@@ -22,12 +23,18 @@ from backend.services import identity, libraries
 from backend.services.document_service import get_vectordb
 from backend.services.retrieval_snapshot import retrieval_snapshot
 from rag.conversation import ConversationManager, ReferenceResolver
-from rag.llm import assess_context
+from rag.llm import select_context_results
 from rag.citation import InlineCitations
+from rag.evidence_location import (
+    MAX_REPLAY_ANSWER_CHARS, MAX_REPLAY_CANDIDATES, MAX_REPLAY_OCCURRENCES,
+    attach_sentence_spans, build_locator,
+)
 from rag.logger import get_logger
-# compute_relevance 仍用于给引用卡片补展示字段（检索层没给 relevance 时）。
-# has_relevance_signal 不再在此处使用 —— 可答性判断已交回 assess_context。
-from rag.scoring import compute_relevance
+from rag.scoring import compute_relevance, has_relevance_signal
+
+# 保留未改造适配器的旧 `answer_smart_stream` 契约；生产默认实现是该类型，
+# 测试与第三方替身则走兼容分支，不强行传入新关键字参数。
+_CoreLLMClient = LLMClient
 
 logger = get_logger(__name__)
 
@@ -168,10 +175,16 @@ async def _persist_run_async(
     query: str,
     route: str,
     results: List[Dict],
+    context_chunk_ids: List[str],
+    selection_reason: str,
+    score_basis: str,
+    top_relevance: Optional[float],
     full_answer: str,
     citations: List[Dict],
     total_ms: int,
     first_token_ms: Optional[int],
+    source: str = 'documents',
+    source_policy: str = 'smart',
 ) -> str:
     """提交完整一轮后返回可回查的 trace_id；提交确认丢失时核对同一轮。"""
     from backend.db.session import session_scope
@@ -180,6 +193,77 @@ async def _persist_run_async(
     trace_id = attempt.trace_id
     if attempt.run_id is None or attempt.owner_id != owner_id:
         raise OwnershipError('Run unavailable')
+    if (len(full_answer) > MAX_REPLAY_ANSWER_CHARS
+            or max(len(results), len(context_chunk_ids), len(citations)) > MAX_REPLAY_CANDIDATES):
+        raise ValueError('Answer exceeds replay limit')
+    candidate_ids = [r.get('id') for r in results]
+    cited_ids = [c.get('chunk_id') for c in citations]
+    if any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in candidate_ids):
+        raise ValueError('Evidence candidate is missing a chunk id')
+    if any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in context_chunk_ids):
+        raise ValueError('Selected context is missing a chunk id')
+    if any(not isinstance(chunk_id, str) or not chunk_id for chunk_id in cited_ids):
+        raise ValueError('Citation is missing a chunk id')
+    candidate_id_set = set(candidate_ids)
+    context_id_set = set(context_chunk_ids)
+    if not context_id_set.issubset(candidate_id_set) or not set(cited_ids).issubset(context_id_set):
+        raise ValueError('Context and citations must refer to retrieved candidates')
+    citation_occurrences = []
+    seen_offsets = set()
+    answer_utf16 = full_answer.encode('utf-16-le', errors='surrogatepass')
+    cited_number_by_chunk = {}
+    cited_chunk_by_number = {}
+    for citation in citations:
+        chunk_id = citation['chunk_id']
+        occurrences = citation.get('occurrences', [])
+        if not isinstance(occurrences, list) or not occurrences:
+            raise ValueError('Citation has no answer occurrence')
+        if len(citation_occurrences) + len(occurrences) > MAX_REPLAY_OCCURRENCES:
+            raise ValueError('Citation count exceeds replay limit')
+        for occurrence in occurrences:
+            if not isinstance(occurrence, dict):
+                raise ValueError('Citation occurrence is invalid')
+            number = occurrence.get('number')
+            offset = occurrence.get('answer_offset')
+            if (isinstance(number, bool) or not isinstance(number, int) or number < 1
+                    or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0
+                    or chunk_id not in context_id_set or offset in seen_offsets):
+                raise ValueError('Citation occurrence is invalid')
+            if (number in cited_number_by_chunk and cited_number_by_chunk[number] != chunk_id
+                    or chunk_id in cited_chunk_by_number and cited_chunk_by_number[chunk_id] != number):
+                raise ValueError('Citation numbering is inconsistent')
+            marker = f'[{number}]'.encode('utf-16-le')
+            start = offset * 2
+            if answer_utf16[start:start + len(marker)] != marker:
+                raise ValueError('Citation offset does not point to its answer marker')
+            seen_offsets.add(offset)
+            cited_number_by_chunk[number] = chunk_id
+            cited_chunk_by_number[chunk_id] = number
+            normalized = {
+                'number': number,
+                'chunk_id': chunk_id,
+                'answer_offset': offset,
+            }
+            sentence_fields = ('sentence_idx', 'start_utf16', 'end_utf16')
+            if not all(field in occurrence for field in sentence_fields):
+                raise ValueError('Citation sentence span is incomplete')
+            sentence_idx, span_start, span_end = (occurrence[field] for field in sentence_fields)
+            if (any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                    for value in (sentence_idx, span_start, span_end))
+                    or span_start > offset or span_end < offset + len(f'[{number}]'.encode('utf-16-le')) // 2
+                    or span_end > len(answer_utf16) // 2):
+                raise ValueError('Citation sentence span is invalid')
+            normalized.update({field: occurrence[field] for field in sentence_fields})
+            citation_occurrences.append(normalized)
+    if set(cited_ids) != set(cited_chunk_by_number):
+        raise ValueError('Cited evidence must have answer occurrences')
+    derived_occurrences = attach_sentence_spans(full_answer, citation_occurrences)
+    span_fields = ('sentence_idx', 'start_utf16', 'end_utf16')
+    if (len(derived_occurrences) != len(citation_occurrences)
+            or any(any(item[field] != derived[field] for field in span_fields)
+                   for item, derived in zip(citation_occurrences, derived_occurrences))):
+        raise ValueError('Citation sentence span does not match the answer')
+    citation_occurrences.sort(key=lambda item: item['answer_offset'])
     scope = {} if owner_id is None else {'owner_id': owner_id}
     try:
         async with session_scope() as db:
@@ -210,7 +294,12 @@ async def _persist_run_async(
                 {
                     "chunk_id": r.get("id", ""),
                     "file": r.get("metadata", {}).get("file"),
-                    "relevance": r.get("relevance"),
+                    "relevance": (
+                        r.get("relevance")
+                        if not isinstance(r.get("relevance"), bool)
+                        and isinstance(r.get("relevance"), (int, float))
+                        else compute_relevance(r) if has_relevance_signal(r) else None
+                    ),
                     "retrieved_by": r.get("retrieved_by"),
                 }
                 for r in results
@@ -221,6 +310,33 @@ async def _persist_run_async(
             cited_ids = [c["chunk_id"] for c in citations if c.get("chunk_id")]
             if cited_ids:
                 await evidence_repo.mark_used(attempt.run_id, cited_ids)
+
+            await run_repo.add_step(
+                attempt.run_id,
+                seq=2,
+                node='context_evidence',
+                owner_id=owner_id,
+                state_snapshot={
+                    'schema_version': 1,
+                    'selection_reason': selection_reason,
+                    'score_basis': score_basis,
+                    'top_relevance': top_relevance,
+                    'context_chunk_ids': list(context_chunk_ids),
+                    'cited_chunk_ids': list(cited_ids),
+                    'answer_offset_unit': 'utf16_code_unit',
+                    'citation_occurrences': citation_occurrences,
+                    'support_verification': 'not_performed',
+                    'source': source,
+                    'source_policy': source_policy,
+                    'citations': [
+                        {key: citation[key] for key in (
+                            'number', 'chunk_id', 'doc_id', 'file', 'category',
+                            'relevance', 'occurrences', 'locator'
+                        ) if key in citation}
+                        for citation in citations
+                    ],
+                },
+            )
 
             # 5. 写用户消息与助手消息，顺带刷新 session.last_active_at
             await session_repo.append_message(
@@ -454,6 +570,7 @@ class ChatService:
         still_authorized: LoginCheck | None = None,
         require_existing: bool = False,
         library_scope: libraries.LibraryScope | None = None,
+        source_policy: str = 'smart',
     ) -> AsyncIterator[Dict]:
         """
         每次回答仅在消息及证据提交后发送 done。失败以 error 结束，客户端取消不补发成功。
@@ -690,42 +807,50 @@ class ChatService:
                 logger.info(f"[{session_id}] 检索完成，找到 {len(results)} 个文档")
                 yield {"type": "retrieval_done", "data": {"num_documents": len(results)}}
 
-            # 3. 流式生成答案
+            if source_policy not in ('smart', 'strict'):
+                raise ValueError('invalid source policy')
+
+            # 3. 一次决定可答性、实际上下文和来源策略；进度事件中的
+            # num_docs 必须描述真正会送入模型的集合，而不是原始候选数。
             await check_access()
             stage = 'generation'
-            yield {"type": "generation_start", "data": {"num_docs": len(results)}}
+            context_assessment = select_context_results(results)
+            should_use_context = context_assessment.answerable
+            selected_results = list(context_assessment.selected_documents)
+            yield {"type": "generation_start", "data": {"num_docs": len(selected_results)}}
 
             conversation_context = conversation.get_context_for_llm(max_turns=4)
             full_answer = ""
 
-            # 可答性判断由 rag.llm.assess_context 负责 —— 那是唯一实现。
-            #
-            # 此前这里有一份手抄副本（relevance_of / top_relevance = max(...) /
-            # has_signal = any(...) / 阈值比较，四部分与 assess_context 逐一
-            # 对应），而下面的 answer_smart_stream 又会让 rag/ 再算一遍，
-            # 同一判断一次请求执行两次。
-            #
-            # 判断"证据够不够"需要领域知识（relevance 口径、各检索方案的
-            # 分数分布、M1 实测校准的阈值），属于 rag/ 而非编排层。
-            # 编排层只消费结论：决定走引用模式还是智能模式。
-            should_use_context, _, top_relevance, _ = assess_context(results)
-
             logger.info(
                 f"[{session_id}] 可答性检查: top_relevance="
-                f"{'None' if top_relevance is None else f'{top_relevance:.3f}'}, "
+                f"{'None' if context_assessment.top_relevance is None else f'{context_assessment.top_relevance:.3f}'}, "
                 f"use_context={should_use_context}"
             )
 
-            source = 'documents' if should_use_context else ('general' if use_retrieval else 'disabled')
+            source = 'documents' if should_use_context else (
+                'disabled' if not use_retrieval else
+                'insufficient' if source_policy == 'strict' else 'general'
+            )
             cite = enable_citation and should_use_context
+            generation_system_prompt = SYSTEM_PROMPT_STRICT if source_policy == 'strict' else None
             await check_access()
             model = self.llm
             if worker_check is not None and hasattr(model, 'with_attempt_check'):
                 model = model.with_attempt_check(worker_check)
-            if cite:
-                stream = self._stream_with_citations(resolved_question, results, conversation_context, model=model)
+            if source_policy == 'strict' and not should_use_context:
+                stream = self._stream_strict_insufficient(searched=use_retrieval)
+            elif cite:
+                stream = self._stream_with_citations(
+                    resolved_question, selected_results, conversation_context, model=model,
+                    system_prompt=generation_system_prompt,
+                )
             else:
-                stream = self._stream_smart(resolved_question, results, conversation_context, model=model)
+                stream = self._stream_smart(
+                    resolved_question, selected_results, conversation_context, model=model,
+                    context_assessment=context_assessment,
+                    system_prompt=generation_system_prompt,
+                )
             async with aclosing(stream):
                 async for event in stream:
                     # SDK 读取或客户端消费上一段时都可能发生退出。
@@ -749,7 +874,13 @@ class ChatService:
             trace_id = await _persist_run_async(
                 attempt=attempt,
                 session_id=session_id, query=question, route='citation' if cite else 'smart',
-                results=results, full_answer=full_answer, citations=citations,
+                results=results,
+                context_chunk_ids=[r['id'] for r in context_assessment.selected_documents],
+                selection_reason=context_assessment.reason,
+                score_basis=context_assessment.score_basis,
+                top_relevance=context_assessment.top_relevance,
+                full_answer=full_answer, citations=citations,
+                source=source, source_policy=source_policy,
                 total_ms=int((time.monotonic() - _t0) * 1000),
                 first_token_ms=int((_first_token_time - _t0) * 1000),
                 still_authorized=still_authorized, require_existing=require_existing,
@@ -762,7 +893,10 @@ class ChatService:
             conversation.add_user_message(question)
             conversation.add_assistant_message(full_answer)
             stage = 'complete'
-            yield {'type': 'done', 'data': {'success': True, 'trace_id': trace_id, 'source': source}}
+            receipt = {'success': True, 'trace_id': trace_id, 'source': source}
+            if source_policy != 'smart':
+                receipt['source_policy'] = source_policy
+            yield {'type': 'done', 'data': receipt}
         except libraries.Unavailable:
             yield await failure(library_revoked())
         except ConversationUnavailable:
@@ -795,39 +929,87 @@ class ChatService:
                     self.sessions.pop(key, None)
                     self.resolvers.pop(key, None)
 
-    async def _stream_smart(self, question, results, conversation_context, *, model=None):
+    async def _stream_smart(
+        self, question, results, conversation_context, *, model=None, context_assessment=None,
+        system_prompt=None,
+    ):
         if model is None:
             model = self.llm
-        tokens = _sync_generator_to_async(lambda: model.answer_smart_stream(
-            question, results, conversation_context=conversation_context))
+        if system_prompt is not None:
+            answer_method = getattr(model, 'answer_smart_stream', None)
+            if getattr(answer_method, '__func__', None) is not _CoreLLMClient.answer_smart_stream:
+                raise RuntimeError('严格模式的模型适配器不支持受限提示词')
+            generate = lambda: model.answer_smart_stream(
+                question, results, conversation_context=conversation_context,
+                assessment=context_assessment, system_prompt=system_prompt,
+            )
+        elif context_assessment is None:
+            generate = lambda: model.answer_smart_stream(
+                question, results, conversation_context=conversation_context
+            )
+        elif getattr(getattr(model, 'answer_smart_stream', None), '__func__', None) is _CoreLLMClient.answer_smart_stream:
+            generate = lambda: model.answer_smart_stream(
+                question, results, conversation_context=conversation_context,
+                assessment=context_assessment,
+            )
+        else:
+            # 旧适配器只接受原始参数。它收到的已经是筛选后的集合，
+            # 因而不会把被排除候选送入模型；默认 LLM 则走上面的单一决策入口。
+            generate = lambda: model.answer_smart_stream(
+                question, results, conversation_context=conversation_context
+            )
+        tokens = _sync_generator_to_async(generate)
         async with aclosing(tokens):
             async for token in tokens:
                 if isinstance(token, str) and token:
                     yield {'type': 'answer_chunk', 'data': {'content': token}}
 
+    async def _stream_strict_insufficient(self, *, searched: bool = True) -> AsyncIterator[Dict]:
+        """Strict mode has a successful execution but no supported answer."""
+        content = (
+            '本轮所选资料没有找到足够依据，无法在严格模式下回答。'
+            if searched else '本轮未启用资料检索，无法给出仅依据授权资料的回答。'
+        )
+        yield {'type': 'answer_chunk', 'data': {
+            'content': content
+        }}
+
     async def _stream_with_citations(
         self,
         question: str,
         results: List[Dict],
-        conversation_context: str, *, model=None,
+        conversation_context: str, *, model=None, system_prompt=None,
     ) -> AsyncIterator[Dict]:
         """流式答案和全量解析共享首次出现编号。"""
         parser = InlineCitations(results)
+        formatted_answer = ''
         if model is None:
             model = self.llm
-        tokens = _sync_generator_to_async(lambda: model.answer_with_citations_stream(
-            question, results, conversation_context))
+        answer_method = getattr(model, 'answer_with_citations_stream', None)
+        if system_prompt is not None:
+            if getattr(answer_method, '__func__', None) is not _CoreLLMClient.answer_with_citations_stream:
+                raise RuntimeError('严格模式的模型适配器不支持受限提示词')
+            generate = lambda: model.answer_with_citations_stream(
+                question, results, conversation_context, system_prompt=system_prompt
+            )
+        else:
+            generate = lambda: model.answer_with_citations_stream(
+                question, results, conversation_context
+            )
+        tokens = _sync_generator_to_async(generate)
         async with aclosing(tokens):
             async for token in tokens:
                 if isinstance(token, dict):
                     continue
                 text = parser.feed(token)
                 if text:
+                    formatted_answer += text
                     yield {'type': 'answer_chunk', 'data': {'content': text}}
         tail = parser.finish()
         if not parser.has_body:
             raise RuntimeError('missing answer body')
         if tail:
+            formatted_answer += tail
             yield {'type': 'answer_chunk', 'data': {'content': tail}}
 
         citations = []
@@ -839,9 +1021,34 @@ class ChatService:
                 'number': parser.numbers[name], 'chunk_id': doc['id'], 'doc_id': name,
                 'file': meta.get('file', 'unknown'), 'category': meta.get('category', 'unknown'),
                 'content': doc.get('document', ''),
-                'relevance': relevance if isinstance(relevance, (int, float)) else compute_relevance(doc),
+                'relevance': (
+                    relevance if not isinstance(relevance, bool)
+                    and isinstance(relevance, (int, float)) else compute_relevance(doc)
+                ),
             })
         if citations:
+            occurrences = attach_sentence_spans(formatted_answer, [
+                {'number': item['number'], 'chunk_id': item['chunk_id'],
+                 'answer_offset': item['answer_offset']}
+                for item in parser.occurrences
+            ])
+            occurrences_by_chunk = {}
+            for occurrence in occurrences:
+                occurrences_by_chunk.setdefault(occurrence['chunk_id'], []).append({
+                    key: occurrence[key] for key in (
+                        'number', 'answer_offset', 'sentence_idx', 'start_utf16', 'end_utf16'
+                    ) if key in occurrence
+                })
+            for citation in citations:
+                citation['occurrences'] = occurrences_by_chunk.get(citation['chunk_id'], [])
+                source_doc = next(
+                    (parser.documents[name] for name in parser.sources
+                     if parser.documents[name].get('id') == citation['chunk_id']),
+                    None,
+                )
+                locator = build_locator(source_doc) if source_doc is not None else None
+                if locator is not None:
+                    citation['locator'] = locator
             yield {'type': '_citations', 'data': citations}
 
     async def get_session_history(
