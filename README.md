@@ -82,7 +82,9 @@
 
 流中收到正文不等于完成。问答只认带追踪 ID 的成功终态；断流、失败或主动停止时可能保留部分文本，请先核对历史。停止接收不保证外部提供商已经停算。上传需同时核对单文件回执及批次结果。
 
-账号问答在检索和生成前登记运行。`connected` 带本轮 `trace_id`，成功的 `done` 和非流式响应的 `metadata` 使用同一编号。接到受理号后失去回执，当前页面会先查该运行，再用会话历史核对问题和正文。查询不会重新调用模型。恢复出的正文缺少可信来源或引用时，这些字段保留「未确认」。刷新页面后的会话列表与完整回放尚未交付。
+账号问答在检索和生成前登记运行。`connected` 带本轮 `trace_id`，成功的 `done` 和非流式响应的 `metadata` 使用同一编号。接到受理号后失去回执，当前页面会先查该运行，再用会话历史核对问题和正文。恢复出的正文缺少可信来源或引用时，这些字段保留「未确认」。
+
+刷新后可从「最近对话」重开仍有权限的会话。点击回答角标核对原版本文字，在「分析」查看候选、进入上下文和被引的片段。历史回放只读，不重跑检索或生成。旧证据缺失或损坏时显示相应状态。知识库问答可为下一问选择智能或严格回答。原全库增加文档后，旧会话保留为只读，可用当前全库新建对话。详见[可信问答验收](docs/reviews/2026-12-15-M3B-UI.md)。
 
 本人可通过 `GET /api/v1/runs/{trace_id}` 核对新登记的直接问答。仅返回 `trace_id`、`status`、`stage`、`session_id`。`running` 表示已受理，`ok` 表示已完整保存，`error` 表示失败，`unknown` 表示执行结果未能确认。`cancelled` 保留给执行方明确确认的取消。首问成功前会话字段为空。撤权、重授、原文档换版或关联会话已清除时，原记录不可再查。清除会话会删除消息，运行记录仍可保留问题及原范围。详见[运行记录决策](docs/decisions/ADR-010-direct-chat-runs.md)。
 
@@ -108,13 +110,12 @@
 
 ## 功能一览
 
-- 文档上传、删除、列表查看和 chunk 展示
-- RAG 模式与通用知识模式切换
+- 账号知识库支持上传、替换、重试、预览和选择范围。文档移除目前仅在单机 local 模式提供
+- 个人问答和知识库问答，知识库内可选智能或严格策略
 - SSE 流式问答
 - SSE 流式上传进度
 - 多轮对话与简单指代消解
-- 引用追踪与原文弹窗
-- 回答来源与追踪摘要
+- 按角标对照原文、受权历史回放和按轮分析
 - 实时检索质量与相似度展示
 - FastAPI Swagger 接口文档
 - Docker Compose 启动
@@ -169,6 +170,9 @@ Browser
   |  Vue 3 SPA
   v
 frontend-vue/
+  - AccountWorkspace / ReadingDesk: 账号会话与阅读工作区
+  - SourceReader / AnswerAnalysis: 原文对照、证据去向与追踪摘要
+  单机 local 模式
   - LibraryPanel: 上传、删除、查看文档 chunk
   - ChatPanel: 流式对话、引用标记、原文证据卡片
   - BrainPanel: 实时日志流、相似度仪表、回答追踪摘要
@@ -307,6 +311,8 @@ if ($LASTEXITCODE -eq 0) { python -m uvicorn backend.main:app --host 127.0.0.1 -
 在仓库根运行 `python -m pytest tests/test_identity_access.py tests/test_readiness.py -q` 可离线验证，不需手动开户。参见 [ADR-008](docs/decisions/ADR-008-local-identity.md)。
 
 浏览器回归使用可被 Node 加载的 Playwright 和 Chromium，按需指定 `CHROME_PATH` 和 `TEST_PYTHON`。在 `frontend-vue` 运行 `npm run build`、`node tests/startup.cjs`、`node tests/login-view.mjs`、`node tests/library-view.mjs` 和 `node tests/identity-browser.cjs`。最后一项在 `.tmp/identity-e2e-*` 中创建合成数据，启动并重启回环服务，核对授权、引用和追踪号，退出时停止服务。未确认退出时先重试，再交给下一位使用者。
+
+在同一目录运行 `node tests/trusted-chat-browser.cjs dist`，可复验正式构建上的历史恢复、原范围追问、引用定位、手机布局和撤权。脚本核对三次提问只产生三次生成请求。
 
 需要亲自试用时，可在完成上述构建后从仓库根运行以下 PowerShell 命令。仅供本机临时体验，绑定回环地址。使用合成账号 `alice`、`bob` 和测试口令 `only synthetic password`。前者拥有「海洋科学」，后者初始无权。SQLite、Chroma、登录、问答流和权限检查真实运行，嵌入与生成使用固定替身，无法评估模型效果。请勿导入个人资料或用于公网部署。
 

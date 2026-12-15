@@ -433,4 +433,6 @@ M3B-11 只有同时满足以下条件才可标记完成：
 
 第 5 节是设计候选，接入时以本节为准。`GET /api/v1/chat/sessions` 默认每页 20 条，最多 50 条。`has_replay` 表示存在关联运行的助手消息。`/chat/history/{session_id}` 保留轻量历史，按消息的 `metadata.trace_id` 延迟读取 `/runs/{trace_id}/replay`，避免展开列表时加载全部证据。
 
-回放按当前授权返回 `complete`、`not_recorded` 或 `corrupt`。缺少快照或快照损坏时 `context_evidence` 为空。清空、撤权或原版本不可用时返回 404，无法访问的会话从列表中移除。`partial`、`redacted` 保留为设计选项。正式 Vue 需先确认[可信问答 V1](../prototypes/DeepBlue-Brain-trusted-chat-v1.html)。[联合复验](../reviews/2026-12-15-M3B-10-11.md)记录了真实读回路径和未测项。
+回放按当前授权返回 `complete`、`not_recorded` 或 `corrupt`。缺少快照或快照损坏时 `context_evidence` 为空。清空、撤权或原版本不可用时返回 404，无法访问的会话从列表中移除。`partial`、`redacted` 保留为设计选项。
+
+[V1 结构已确认](M3B-trusted-chat-ui.md#10-正式实施与验收)。正式 Vue 通过 `GET /api/v1/chat/history/{session_id}?include_scope=true` 读取 `scope`、`scope_versions` 与 `scope_member_id`。不传参数时保留原响应。原全库新增资料时，旧问答只读，另开对话才使用当前全库。原文预览成对传 `char_start` 和 `char_end`，按该版本提取文本的 Unicode 码点半开区间读取。回答角标另用 UTF-16 偏移。参见[后端联合复验](../reviews/2026-12-15-M3B-10-11.md)与[正式工作区验收](../reviews/2026-12-15-M3B-UI.md)。
