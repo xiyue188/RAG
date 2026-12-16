@@ -7,6 +7,10 @@ from threading import Lock
 from rag import Retriever, VectorDB
 
 
+class PublishedCoverageError(RuntimeError):
+    """Published chunks do not match the expected version manifest."""
+
+
 class _PublishedView:
     """Only the read operations used by Retriever, including its direct collection reads."""
 
@@ -18,7 +22,7 @@ class _PublishedView:
         if not versions:
             return
         if any(type(count) is not int or count <= 0 for count in versions.values()):
-            raise RuntimeError("Published version has an invalid chunk count")
+            raise PublishedCoverageError("Published version has an invalid chunk count")
 
         if self.check:
             self.check()
@@ -26,7 +30,7 @@ class _PublishedView:
         ids, texts, metadata = rows["ids"], rows["documents"], rows["metadatas"]
         expected = sum(versions.values())
         if not (len(set(ids)) == len(ids) == len(texts) == len(metadata) == expected):
-            raise RuntimeError("Published snapshot has missing or extra chunks")
+            raise PublishedCoverageError("Published snapshot has missing or extra chunks")
         # Unique canonical IDs in each version's range exhaust all expected positions.
         for key, text, meta in zip(ids, texts, metadata):
             version = meta.get("version_id")
@@ -35,7 +39,7 @@ class _PublishedView:
             if (type(seq) is not int or not 0 <= seq < size or key != f"{version}_chunk_{seq}"
                     or meta.get("doc_key") != version or meta.get("total_chunks", size) != size
                     or not text or not text.strip()):
-                raise RuntimeError("Published snapshot has an invalid chunk")
+                raise PublishedCoverageError("Published snapshot has an invalid chunk")
         self._rows = rows
 
     def _where(self, where=None):
