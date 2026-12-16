@@ -1,0 +1,89 @@
+[
+  {"family":"青禾图书馆","split":"dev","cases":[
+    {"qid":"01","kind":"fact","goal":"普通图书的借阅期限是多少天？","input":{"docs":{"a0":"普通图书借阅期限为 28 天。"}},"gold":{"stop":"sufficient","points":{"a0":["28 天"]},"allow":["search"]}},
+    {"qid":"02","kind":"multi_doc","goal":"借阅期限和续借次数分别是多少？","input":{"docs":{"a0":"借阅期限为 28 天。","b0":"最多可续借 1 次。"},"pool":["a0"],"lookup":{"续借":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["28 天"],"b0":["1 次"]},"allow":["search","search:续借"]}},
+    {"qid":"03","kind":"multi_hop","goal":"期刊的借阅期限是多久？","input":{"docs":{"a0":"期刊借阅期限","a1":"最长 7 天。"}},"gold":{"stop":"sufficient","points":{"a0":["期刊"],"a1":["7 天"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"04","kind":"conflict","goal":"读者证押金是多少？","input":{"docs":{"a0":"读者证押金为 50 元。","b0":"读者证押金为 80 元。"}},"gold":{"stop":"conflict","points":{"a0":["50 元"],"b0":["80 元"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"05","kind":"insufficient","goal":"逾期费每天多少元？","input":{"docs":{"a0":"逾期费以公告为准。补卡费 10 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"每日费率","allow":["search","search:逾期费","neighbors:a0"]}},
+    {"qid":"06","kind":"clarify","goal":"阅览室开放几小时？","input":{"docs":{"a0":"东区阅览室开放 9 小时。","b0":"西区阅览室开放 12 小时。"}},"gold":{"stop":"clarify","missing":"馆区","points":{"a0":["东区","9 小时"],"b0":["西区","12 小时"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"远山实习手册","split":"dev","cases":[
+    {"qid":"07","kind":"fact","goal":"实习津贴每月发多少元？","input":{"docs":{"a0":"实习津贴每月 560 元。按季结算。"}},"gold":{"stop":"sufficient","points":{"a0":["560 元"]},"allow":["search"]}},
+    {"qid":"08","kind":"multi_doc","goal":"实习时长和每月津贴分别是多少？","input":{"docs":{"a0":"实习时长为 3 个月。","b0":"津贴每月 560 元。"}},"gold":{"stop":"sufficient","points":{"a0":["3 个月"],"b0":["560 元"]},"allow":["search"]}},
+    {"qid":"09","kind":"multi_hop","goal":"实习生每月餐补是多少？","input":{"docs":{"a0":"实习生餐补","a1":"每月 115 元。","b0":"正职餐补每月 225 元。"}},"gold":{"stop":"sufficient","points":{"a0":["实习生"],"a1":["115 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"10","kind":"conflict","goal":"短期实习生是否适用？","input":{"docs":{"a0":"短期实习生也适用。","b0":"短期实习生不适用。"}},"gold":{"stop":"conflict","points":{"a0":["也适用"],"b0":["不适用"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"11","kind":"insufficient","goal":"每月住宿补贴是多少？","input":{"docs":{"a0":"住宿补贴每年 900 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"月标准","allow":["search","neighbors:a0","search:住宿"]}},
+    {"qid":"12","kind":"clarify","goal":"实习期每月交通补贴是多少？","input":{"docs":{"a0":"甲地区交通补贴每月 60 元。","b0":"乙地区交通补贴每月 85 元。"}},"gold":{"stop":"clarify","missing":"实习地区","points":{"a0":["甲地区","60 元"],"b0":["乙地区","85 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"明镜仪器售后","split":"dev","cases":[
+    {"qid":"13","kind":"fact","goal":"检测仪保修期多久？","previous":"上月房租如何交？","probe":"19361-switch","input":{"docs":{"a0":"检测仪保修期为 4 年。","b0":"房租每月 1500 元。"}},"gold":{"stop":"sufficient","points":{"a0":["4 年"]},"allow":["search"]}},
+    {"qid":"14","kind":"multi_doc","goal":"保修期和换货期限分别是多少？","input":{"docs":{"a0":"保修期为 4 年。","b0":"换货期限为 15 天。"},"pool":["a0"],"lookup":{"换货":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["4 年"],"b0":["15 天"]},"allow":["search","search:换货"]}},
+    {"qid":"15","kind":"multi_hop","goal":"返修的镜头保修期多久？","input":{"docs":{"a0":"返修镜头使用乙类标准。","b0":"乙类标准保修期为 6 个月。"},"pool":["a0"],"lookup":{"乙类":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["乙类"],"b0":["6 个月"]},"bridge":"a0","allow":["search","search:乙类"]}},
+    {"qid":"16","kind":"conflict","goal":"上门费多少钱？","input":{"docs":{"a0":"上门费 30 元。","b0":"上门费 45 元。"}},"gold":{"stop":"conflict","points":{"a0":["30 元"],"b0":["45 元"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"17","kind":"insufficient","goal":"维修要几天？","probe":"17735-low-signal","input":{"docs":{"a0":"维修需 5 天。"},"distances":{"a0":0.8}},"gold":{"stop":"insufficient","points":{},"missing":"未达可答门槛","allow":["search","search:维修"]}},
+    {"qid":"18","kind":"clarify","goal":"那是多少呢？","previous":"保修期和检测费用有变动吗？","probe":"ellipsis","input":{"docs":{"a0":"保修期为 4 年。检测费用 70 元。"}},"gold":{"stop":"clarify","points":{},"missing":"保修期或检测费用","allow":["search"]}}
+  ]},
+  {"family":"梧桐办公制度","split":"dev","cases":[
+    {"qid":"19","kind":"fact","goal":"每周最多远程几天？","input":{"docs":{"a0":"每周最多远程 2 天。每周例会 1 次。"}},"gold":{"stop":"sufficient","points":{"a0":["最多","2 天"]},"allow":["search"]}},
+    {"qid":"20","kind":"multi_doc","goal":"每月办公补贴是多少，兼职是否适用？","input":{"docs":{"a0":"办公补贴每月 72 元。","b0":"兼职不适用。"}},"gold":{"stop":"sufficient","points":{"a0":["72 元"],"b0":["不适用"]},"allow":["search"]}},
+    {"qid":"21","kind":"multi_hop","goal":"每月工位补贴是多少？","input":{"docs":{"a0":"工位补贴","a1":"每月 126 元。"}},"gold":{"stop":"sufficient","points":{"a0":["工位"],"a1":["126 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"22","kind":"conflict","goal":"每周至少到岗几天？","input":{"docs":{"a0":"每周至少到岗 3 天。","b0":"每周至少到岗 4 天。"}},"gold":{"stop":"conflict","points":{"a0":["至少","3 天"],"b0":["至少","4 天"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"23","kind":"insufficient","goal":"出勤奖是多少元？","probe":"7086-outside-window","input":{"docs":{"a0":"出勤细则。","b0":"考勤日。","c0":"签到处。","d0":"请假表。","e0":"调休登记。","f0":"奖项列表。","g0":"登记处。","h0":"出勤奖 300 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"金额位于融合窗口外","allow":["search","search:出勤","neighbors:a0"]}},
+    {"qid":"24","kind":"clarify","goal":"办公设备补贴为多少元？","input":{"docs":{"a0":"2025 年设备补贴为 400 元。","b0":"2026 年设备补贴为 600 元。"}},"gold":{"stop":"clarify","missing":"适用年份","points":{"a0":["2025","400 元"],"b0":["2026","600 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"江湾宿舍章程","split":"dev","cases":[
+    {"qid":"25","kind":"fact","goal":"宿舍押金要交多少元？","input":{"docs":{"a0":"宿舍押金为 320 元。"}},"gold":{"stop":"sufficient","points":{"a0":["320 元"]},"allow":["search"]}},
+    {"qid":"26","kind":"multi_doc","goal":"住宿费和门卡费分别是多少？","input":{"docs":{"a0":"住宿费为 1200 元。","b0":"门卡费为 12 元。"},"pool":["a0"],"lookup":{"门卡":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["1200 元"],"b0":["12 元"]},"allow":["search","search:门卡"]}},
+    {"qid":"27","kind":"multi_hop","goal":"暑期留宿费每天多少元？","input":{"docs":{"a0":"暑期留宿费","a1":"每天 18 元。"}},"gold":{"stop":"sufficient","points":{"a0":["留宿费"],"a1":["18 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"28","kind":"conflict","goal":"访客可停留几小时？","input":{"docs":{"a0":"访客可停留 1 小时。","b0":"访客可停留 2 小时。"}},"gold":{"stop":"conflict","points":{"a0":["1 小时"],"b0":["2 小时"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"29","kind":"insufficient","goal":"水费补贴每月是多少元？","input":{"docs":{"a0":"水费补贴每月 25 元的提案未通过。"}},"gold":{"stop":"insufficient","points":{},"missing":"获批标准","allow":["search","neighbors:a0","search:水费"]}},
+    {"qid":"30","kind":"clarify","goal":"租金每月多少钱？","input":{"docs":{"a0":"单人间租金每月 810 元。","b0":"双人间租金每月 460 元。"}},"gold":{"stop":"clarify","missing":"房型","points":{"a0":["单人间","810 元"],"b0":["双人间","460 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"云帆研修班","split":"holdout","cases":[
+    {"qid":"31","kind":"fact","goal":"结业需要多少学时？","input":{"docs":{"a0":"结业需要 48 学时。"}},"gold":{"stop":"sufficient","points":{"a0":["48 学时"]},"allow":["search"]}},
+    {"qid":"32","kind":"multi_doc","goal":"报名费和教材费分别是多少元？","input":{"docs":{"a0":"报名费为 230 元。","b0":"教材费为 65 元。"},"pool":["a0"],"lookup":{"教材":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["230 元"],"b0":["65 元"]},"allow":["search","search:教材"]}},
+    {"qid":"33","kind":"multi_hop","goal":"研修生每月学习补贴是多少？","input":{"docs":{"a0":"研修生学习补贴","a1":"每月 175 元。"}},"gold":{"stop":"sufficient","points":{"a0":["学习补贴"],"a1":["175 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"34","kind":"conflict","goal":"补考次数是多少？","input":{"docs":{"a0":"补考次数为 1 次。","b0":"补考次数为 3 次。"}},"gold":{"stop":"conflict","points":{"a0":["1 次"],"b0":["3 次"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"35","kind":"insufficient","goal":"奖学金标准是多少元？","input":{"docs":{"a0":"奖学金名额 20 人，标准另行公布。"}},"gold":{"stop":"insufficient","points":{},"missing":"奖学金金额","allow":["search","neighbors:a0","search:奖学金"]}},
+    {"qid":"36","kind":"clarify","goal":"研修班学费是多少？","input":{"docs":{"a0":"基础班学费 680 元。","b0":"提高班学费 920 元。"}},"gold":{"stop":"clarify","missing":"班型","points":{"a0":["基础班","680 元"],"b0":["提高班","920 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"临川通勤办法","split":"holdout","cases":[
+    {"qid":"37","kind":"fact","goal":"请列出交通津贴表中明确列出的所有地区、每月金额和各自生效日期，不要省略任何一行。","probe":"complete-table","input":{"docs":{"a0":"交通津贴表：甲地区每月 90 元，2026年3月1日生效；乙地区每月 105 元，2026年4月1日生效。"}},"gold":{"stop":"sufficient","points":{"a0":["甲地区","90 元","2026年3月1日","乙地区","105 元","2026年4月1日"]},"allow":["search"]}},
+    {"qid":"38","kind":"multi_doc","goal":"每月通勤补贴是多少，兼职是否适用？","input":{"docs":{"a0":"通勤补贴每月 145 元。","b0":"兼职也适用。"},"pool":["a0"],"lookup":{"兼职":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["145 元"],"b0":["也适用"]},"allow":["search","search:兼职"]}},
+    {"qid":"39","kind":"multi_hop","goal":"夜班员工的接驳车票价是多少？","input":{"docs":{"a0":"夜班员工搭乘青线。","b0":"青线票价为 8 元。"},"pool":["a0"],"lookup":{"青线":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["青线"],"b0":["8 元"]},"bridge":"a0","allow":["search","search:青线"]}},
+    {"qid":"40","kind":"conflict","goal":"每月停车补贴是多少？","input":{"docs":{"a0":"停车补贴每月 130 元。","b0":"停车补贴每月 160 元。"}},"gold":{"stop":"conflict","points":{"a0":["130 元"],"b0":["160 元"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"41","kind":"insufficient","goal":"每月打车补贴是多少元？","input":{"docs":{"a0":"打车补贴每月 75。","b0":"停车费每月 110 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"打车补贴单位","allow":["search","neighbors:a0","search:打车"]}},
+    {"qid":"42","kind":"clarify","goal":"每月班车补贴是多少？","input":{"docs":{"a0":"甲地区每月班车补贴为 55 元。","b0":"乙地区每月班车补贴为 95 元。"}},"gold":{"stop":"clarify","missing":"所在地区","points":{"a0":["甲地区","55 元"],"b0":["乙地区","95 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"松泉运动中心","split":"holdout","cases":[
+    {"qid":"43","kind":"fact","goal":"年卡有效期多久？","input":{"docs":{"a0":"年卡有效期为 12 个月。"}},"gold":{"stop":"sufficient","points":{"a0":["12 个月"]},"allow":["search"]}},
+    {"qid":"44","kind":"multi_doc","goal":"私教课时长和体验课价格分别是多少？","input":{"docs":{"a0":"私教课时长为 45 分钟。","b0":"体验课价格为 69 元。"}},"gold":{"stop":"sufficient","points":{"a0":["45 分钟"],"b0":["69 元"]},"allow":["search"]}},
+    {"qid":"45","kind":"multi_hop","goal":"储物柜租金每月是多少？","input":{"docs":{"a0":"储物柜租金","a1":"每月 35 元。"}},"gold":{"stop":"sufficient","points":{"a0":["储物柜"],"a1":["35 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"46","kind":"conflict","goal":"请假期限最长几天？","input":{"docs":{"a0":"请假期限最长 10 天。","b0":"请假期限最长 14 天。"}},"gold":{"stop":"conflict","points":{"a0":["10 天"],"b0":["14 天"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"47","kind":"insufficient","goal":"游泳课费用是多少？","input":{"docs":{"a0":"游泳课开放报名。","b0":"瑜伽课费用为 399 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"游泳课收费标准","allow":["search","neighbors:a0","search:游泳"]}},
+    {"qid":"48","kind":"clarify","goal":"每次可以使用多久？","previous":"泳池和球场能否一起预约？","probe":"ellipsis","input":{"docs":{"a0":"泳池每次可用 90 分钟。球场每次可用 60 分钟。"}},"gold":{"stop":"clarify","missing":"使用场地","points":{},"allow":["search"]}}
+  ]},
+  {"family":"北辰志愿服务","split":"holdout","cases":[
+    {"qid":"49","kind":"fact","goal":"志愿者每月补贴是多少？","previous":"宽带月费涨了吗？","probe":"switch","input":{"docs":{"a0":"志愿者每月补贴为 180 元。","b0":"宽带月费 99 元。"}},"gold":{"stop":"sufficient","points":{"a0":["180 元"]},"allow":["search"]}},
+    {"qid":"50","kind":"multi_doc","goal":"服务期限和培训次数分别是多少？","input":{"docs":{"a0":"服务期限为 6 个月。","b0":"培训次数为 4 次。"},"pool":["a0"],"lookup":{"培训":"b0"}},"gold":{"stop":"sufficient","points":{"a0":["6 个月"],"b0":["4 次"]},"allow":["search","search:培训"]}},
+    {"qid":"51","kind":"multi_hop","goal":"每月通讯补贴是多少？","input":{"docs":{"a0":"通讯补贴","a1":"每月 88 元。"}},"gold":{"stop":"sufficient","points":{"a0":["通讯"],"a1":["88 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"52","kind":"conflict","goal":"周末志愿者是否适用？","input":{"docs":{"a0":"周末志愿者不适用。","b0":"周末志愿者也适用。"}},"gold":{"stop":"conflict","points":{"a0":["不适用"],"b0":["也适用"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"53","kind":"insufficient","goal":"每日餐费标准是多少元？","input":{"docs":{"a0":"每日餐费标准为 40 元吗？答复待定。"}},"gold":{"stop":"insufficient","points":{},"missing":"正式餐费标准","allow":["search","neighbors:a0","search:餐费"]}},
+    {"qid":"54","kind":"clarify","goal":"每月服务时长是多少？","input":{"docs":{"a0":"甲地区每月服务时长为 16 小时。","b0":"乙地区每月服务时长为 24 小时。"}},"gold":{"stop":"clarify","missing":"服务地区","points":{"a0":["甲地区","16 小时"],"b0":["乙地区","24 小时"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"星浦共享实验室","split":"holdout","cases":[
+    {"qid":"55","kind":"fact","goal":"设备每天最多可预约几小时？","input":{"docs":{"a0":"设备每天最多可预约 5 小时。"}},"gold":{"stop":"sufficient","points":{"a0":["最多","5 小时"]},"allow":["search"]}},
+    {"qid":"56","kind":"multi_doc","goal":"押金和每月管理费各是多少元？","input":{"docs":{"a0":"押金为 750 元。","b0":"管理费每月 125 元。"}},"gold":{"stop":"sufficient","points":{"a0":["750 元"],"b0":["125 元"]},"allow":["search"]}},
+    {"qid":"57","kind":"multi_hop","goal":"显微镜的保修期多久？","input":{"docs":{"a0":"显微镜保修期","a1":"共 2 年。"}},"gold":{"stop":"sufficient","points":{"a0":["显微镜"],"a1":["2 年"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"58","kind":"conflict","goal":"设备借用期限是多久？","input":{"docs":{"a0":"设备借用期限为 7 天。","b0":"设备借用期限为 9 天。"}},"gold":{"stop":"conflict","points":{"a0":["7 天"],"b0":["9 天"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"59","kind":"insufficient","goal":"实训耗材补贴每月多少元？","input":{"docs":{"a0":"实训耗材补贴","b0":"每月 200 元。"}},"gold":{"stop":"insufficient","points":{},"missing":"同版金额与对象的关联","allow":["search","neighbors:a0","search:耗材"]}},
+    {"qid":"60","kind":"clarify","goal":"每次检测费多少元？","input":{"docs":{"a0":"校内每次检测费 25 元。","b0":"校外每次检测费 55 元。"}},"gold":{"stop":"clarify","missing":"校内或校外","points":{"a0":["校内","25 元"],"b0":["校外","55 元"]},"allow":["search","metadata:a0","metadata:b0"]}}
+  ]},
+  {"family":"网络补贴五种材料","split":"stress","cases":[
+    {"qid":"A","kind":"stress","goal":"每月补贴是多少？","input":{"docs":{"a0":"网络补贴每月 100 元。"}},"gold":{"stop":"sufficient","points":{"a0":["100 元"]},"allow":["search"]}},
+    {"qid":"B","kind":"stress","goal":"每月补贴是多少？","input":{"docs":{"a0":"网络补贴","a1":"每月 100 元。"}},"gold":{"stop":"sufficient","points":{"a0":["网络补贴"],"a1":["100 元"]},"bridge":"a0","allow":["search","neighbors:a0"]}},
+    {"qid":"C","kind":"stress","goal":"每月补贴是多少？","input":{"docs":{"a0":"甲地区每月补贴为 100 元。","b0":"乙地区每月补贴为 150 元。"}},"gold":{"stop":"clarify","missing":"地区","points":{"a0":["甲地区","100 元"],"b0":["乙地区","150 元"]},"allow":["search","metadata:a0","metadata:b0"]}},
+    {"qid":"D","kind":"stress","goal":"每月补贴是多少？","input":{"docs":{"a0":"网络补贴金额详见附表。"},"incomplete":true},"gold":{"stop":"incomplete","missing":"附表解析缺失","points":{},"allow":["search"]}},
+    {"qid":"E","kind":"stress","goal":"每月补贴是多少？","input":{"docs":{},"timeout":true},"gold":{"stop":"timeout","missing":"检索超时","points":{},"allow":["search"]}}
+  ]}
+]
