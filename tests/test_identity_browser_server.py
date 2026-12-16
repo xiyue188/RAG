@@ -231,6 +231,12 @@ def test_real_library_selection_membership_and_restart(folder, tmp_path):
         assert source['file'] == '深海热泉.md' and source['chunk_id'] == vent['version_id'] + '_chunk_0'
         answer = ''.join(e['data']['content'] for e in events if e['type'] == 'answer_chunk')
         assert '深海热泉' in answer and '[1]' in answer and '海洋碳汇' not in answer
+        replay_path = 'runs/' + events[-1]['data']['trace_id'] + '/replay'
+        persisted = alice.get(replay_path).raise_for_status().json()
+        assert persisted['replay_status'] == 'complete'
+        retrieval = persisted['context_evidence']['retrieval']
+        assert [r['chunk_id'] for r in retrieval['selection']['pool']] == [source['chunk_id']]
+        assert retrieval['shadow']['reason'] == 'insufficient_scores'
 
     with running(folder, tmp_path, '--library', '--keep-alive', port=urlsplit(origin).port) as restarted:
         assert restarted == origin
@@ -240,6 +246,7 @@ def test_real_library_selection_membership_and_restart(folder, tmp_path):
             assert bob.get(path + '/documents').status_code == 404
             saved = alice.get('chat/history/' + events[0]['data']['session_id']).json()['history'][-1]
             assert saved['content'] == answer and saved['metadata']['trace_id'] == events[-1]['data']['trace_id']
+            assert alice.get(replay_path).raise_for_status().json() == persisted
             assert alice.post('chat/message', json=payload).json()['citations'] == [citation]
 
 
