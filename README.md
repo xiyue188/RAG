@@ -1,6 +1,6 @@
 # DeepBlue Brain
 
-**可追溯的智能知识库与问答工作区**。读者可以从回答回到原文，开发者可以查清哪些片段进入了模型，并用同一批问题验证检索改动。
+**可追溯的智能知识库与问答工作区**。读者可以从回答回到原文，开发者可以查清哪些片段进入了模型，并用同一批问题验证检索改动。账号模式另有[证据研究接口](#证据研究接口)，可以按资料缺口继续查证。
 
 当前以本地运行和隔离联测为准。历史演示域名 `deepblue-brain.cn` 暂停服务。
 
@@ -20,8 +20,7 @@
 
 ## 与知识库产品（ima、Notion AI 等）的区别
 
-它们的目标是**帮你用知识库**，用户要答案，过程是黑盒。
-本项目的目标是**让 RAG 系统本身可被观察和验证**，用户是开发者与研究者。
+本项目让读者核对原文，也让开发者在同一次运行里追查遗漏、比较策略。下表按使用任务说明项目的取舍，其他产品的具体能力以各自版本为准。
 
 | | 知识库产品 | 本项目 |
 |---|---|---|
@@ -29,7 +28,7 @@
 | 相关性分数 | 不展示，或只给"高/中/低" | 数值 + 口径标注 + 计算依据说明 |
 | 方案选择 | 厂商定好 | 5 种方案的 Recall@5 / MRR / nDCG / 延迟对比 |
 | 阈值 | 不可见 | 校准曲线，并说明单一阈值为何不足 |
-| 引用 | 可点击查看原文 | 可点击 + 相关性 + 引用校验（M3） |
+| 引用 | 可点击查看原文 | 原文定位、逐句关联，语义支持验证留给 M4B |
 | 负面结果 | 不会公开 | 报告中如实记录 |
 
 ## 已验证的结论
@@ -325,6 +324,26 @@ $sample = New-Item -ItemType Directory -Path (Join-Path .tmp ('identity-e2e-' + 
 ```
 
 打开进程打印的 `LOCAL_READY` 地址。回车停止。重启使用同一目录与端口可核对之前的操作。`carol` 可作为第三个测试账号，口令与上述相同。可在 `frontend-vue` 运行 `node tests/documents-browser.cjs dist`，自动用临时库验证所有者、编辑者与阅读者三条路径。详见[文档验收记录](docs/reviews/2026-12-15-M3A-08.md)。
+
+#### 证据研究接口
+
+按上文启动**账号模式**并登录，上传两份 TXT，正文分别为「北区网络补贴每月 100 元。」和「南区网络补贴每月 150 元。」。使用同一登录会话，写请求带匹配的 `Origin`。从 `GET /api/v1/libraries` 取得当前库编号，提交 `POST /api/v1/research`。
+
+```json
+{"goal":"每月网络补贴是多少？","kb_id":"替换成当前库编号","strategy":"adaptive","mode":"strict"}
+```
+
+收到 `202` 后用 `GET /api/v1/research/{trace_id}` 读状态。两份文件都进入上下文时，可观察到 `search → metadata → metadata`，报告 `reason=clarify`，并列两个地区的摘录。补充条件时向同一创建接口提交**完整问题**与父运行编号。
+
+```json
+{"goal":"北区每月网络补贴是多少？","parent_trace_id":"替换成上次的追踪号"}
+```
+
+新运行只继承原资料范围，保留父报告。也可从本人成功的知识库问答 `metadata.trace_id` 发起。省略 `document_ids` 取当前库发布版或父选区，传数组可缩小范围，`[]` 为空。本人通过 `GET /api/v1/research?limit=20` 查看列表，用 `next_before` 作为下次的 `before`。成员授权或资料版本失效后，旧报告与游标均不可用。用 `POST /api/v1/research/{trace_id}/cancel` 取消，重试另建运行。
+
+`running` 仅表示已受理。`ok` 有完整摘录，`no_answer` 需要查看 `report.reason` 区分证据不足、冲突、澄清与预算等情况。另有 `error`、`cancelled`、`unknown`。逐步检查 `steps[].added`、`report.claims[].citations`、`report.evidence` 和 `report.cost`。回放不会触发新检索。
+
+研究默认 `adaptive`，可选 `direct` 或 `fixed`。`strict`（默认）和 `smart` 当前都只抽取授权资料，普通问答保持原策略。研究采用本地中文规则，适用范围见[对照评测](docs/eval/research.md)。运行 `python scripts/eval_research.py --details` 可离线复验。[研究视图 V1](docs/prototypes/DeepBlue-Brain-research-v1.html) 是独立合成样稿，正式 Vue 暂无研究入口。
 
 ### 4. Docker 启动（单副本）
 

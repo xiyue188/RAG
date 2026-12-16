@@ -1,7 +1,7 @@
 # ADR-003 · 工具调用幂等键的键组成
 
 **日期**：2026-08-14
-**状态**：已采纳（实现推迟到 M3，本文只定形状）
+**状态** 2026-12-16 由 [ADR-012](ADR-012-research-runs.md) 更新。研究沿用键组成，用唯一的运行步骤占位。下文 `ok=NULL` 与缓存迁移为历史提案。
 **相关**：`backend/db/models.py::ToolCall`、`docs/ROADMAP.md` M3 节、
 `tests/test_db.py::TestConstraints::test_idempotency_key_is_not_unique_yet`
 
