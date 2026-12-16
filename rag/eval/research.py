@@ -234,13 +234,16 @@ def summarize(rows):
     return dict(n=len(rows), families=n, arms=arms, pairs=pairs)
 
 
-def gate(stats, veto):
+def gate(stats, veto, *, stress=None):
     direct, fixed, adaptive = (stats['arms'][name] for name in ARMS)
     checks = dict(improvement_5pp=100 * (adaptive['successes'] - direct['successes']) >= 5 * stats['n'],
                   at_least_fixed=adaptive['successes'] >= fixed['successes'],
                   calls=adaptive['calls'] <= fixed['calls'],
                   wrong=adaptive['wrong'] <= min(direct['wrong'], fixed['wrong']),
                   no_failures=not any(a['failures'] for a in stats['arms'].values()), no_veto=not veto)
+    if stress is not None:
+        checks['stress'] = all(arms['adaptive']['matched'] and not arms['adaptive']['invalid_actions']
+                               for arms in stress.values())
     return dict(split='holdout', passed=all(checks.values()), checks=checks)
 
 
@@ -267,7 +270,7 @@ def report(rows, details=False):
         output[split] = summarize(subset)
         output[split]['by_kind'] = {k: summarize([r for r in subset if r['kind'] == k])
                                     for k in sorted({r['kind'] for r in subset})}
-    output['gate'] = gate(output['holdout'], output['veto'])
+    output['gate'] = gate(output['holdout'], output['veto'], stress=output['stress'])
     if details:
         output['rows'] = ordinary
     return output

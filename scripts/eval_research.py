@@ -32,7 +32,7 @@ def main(argv=None):
                   model=None, repetitions=1, budget=asdict(Budget()), retrieval='synthetic cosine',
                   selection=dict(window=6, top_k=3, min_relevance=0.35, answerable_min=0.75))
     print(json.dumps(output, ensure_ascii=False, allow_nan=False))
-    return int(bool(output['unexpected_failures'] or output['veto']))
+    return int(not output['gate']['passed'] or bool(output['unexpected_failures']))
 
 
 if __name__ == '__main__':

@@ -282,12 +282,31 @@ async def test_incomplete_or_mislabeled_run_cannot_report_frozen_denominators(ca
         report(rows)
 
 
+def test_cli_rejects_a_failed_comparison_even_without_runtime_errors(monkeypatch):
+    from rag.eval import research
+    from scripts.eval_research import main
+
+    monkeypatch.setattr(research, 'gate', lambda stats, veto, **kwargs: {'passed': False})
+    assert main([]) == 1
+
+
+@pytest.mark.asyncio
+async def test_expected_stress_decision_must_match_even_without_an_execution_failure(cases):
+    from rag.eval.research import compare, report
+    from rag.research.engine import run_research
+
+    rows = await compare(cases.values(), run_research)
+    next(r for r in rows if r['qid'] == 'C')['arms']['adaptive']['matched'] = False
+    result = report(rows)
+    assert not result['gate']['passed'] and not result['gate']['checks']['stress']
+
+
 def test_script_runs_frozen_three_way_trial_without_pooling_stress(capsys):
     from scripts.eval_research import main
 
     code = main(['--details'])
     report = json.loads(capsys.readouterr().out)
-    assert code == int(bool(report['unexpected_failures'] or report['veto']))
+    assert code == 0 and report['gate']['passed']
     assert report['exploratory_only'] and len(report['rows']) == 60
     for split, n in [('dev', 30), ('holdout', 30), ('all', 60)]:
         summary = report[split]
