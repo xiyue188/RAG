@@ -223,6 +223,11 @@ async function replay(page, library, turn) {
   const evidence = data.context_evidence;
   assert.equal(evidence.source_policy, turn.strategy);
   assert.deepEqual(evidence.candidate.map(c => c.chunk_id), [chunk]);
+  const {selection,shadow} = evidence.retrieval;
+  assert.deepEqual(selection.pool.map(c => [c.chunk_id, c.reason]), [[chunk,'selected']]);
+  assert.equal(selection.rerank_candidates, 0);
+  assert.deepEqual([shadow.basis,shadow.classification,shadow.reason], ['cosine','uncertain','insufficient_scores']);
+  assert.ok(!JSON.stringify(evidence.retrieval).includes(turn.content));
   assert.deepEqual(evidence.context.chunk_ids, [chunk]);
   assert.deepEqual(evidence.cited.chunk_ids, [chunk]);
   assert.deepEqual(evidence.citation_occurrences.map(c => [c.number,c.chunk_id,c.answer_offset]), [[1,chunk,turn.offset]]);
