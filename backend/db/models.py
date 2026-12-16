@@ -261,9 +261,8 @@ class RunStep(Base):
 class ToolCall(Base):
     """一次工具调用。
 
-    idempotency_key = sha1(tool + canonical_json(args) + kb_version)。
-    它同时是防 Agent 死循环刷同一工具的兜底 —— 相同 key 的调用可以
-    直接返回上次结果。
+    研究工具只在调用结束后写本表。步骤由 run_steps 先占位，幂等键用于核对。
+    同一运行内的重复动作另由执行器抑制。详见 ADR-012。
     """
 
     __tablename__ = "tool_calls"
