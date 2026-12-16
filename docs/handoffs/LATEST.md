@@ -1,11 +1,11 @@
-# 交接 · 2026-12-16 · M3C 检索与证据质量
+# 交接 · 2026-12-16 · M4A 证据研究
 
-[队列](../../STATUS.md) · [决策](../decisions/ADR-011-evidence-quality.md) · [验收与复验](../reviews/2026-12-16-M3C.md) · [本机启动](../../README.md)
+[队列](../../STATUS.md) · [执行决策](../decisions/ADR-012-research-runs.md) · [验收台账](../reviews/2026-12-16-M4A.md) · [接口用法](../../README.md#证据研究接口)
 
-M3C-12 至 14 以 `e101272` 为基线，本地隔离验收通过。用户界面沿用 M3B。账号有权限时按原 `trace_id` 读回 `context_evidence.retrieval`，查询首个遗漏位置。依次读 `rag/selection.py`、`rag/llm.py` 的 `select_context_v1` 和 `backend/services/retrieval_facts.py`。前端「候选」仍是最终交给上下文选择的集合。旧记录不补推测值。
+M4A-15 至 17 基线 `7f5cb83`，工程代码 `347a93a`。登录后 `POST /api/v1/research`，按原追踪号读取、取消。补充条件传完整目标与父编号，保持原版本与成员代次。账号 API 已通过本地隔离验收。普通问答保持原样。[研究视图 V1](../prototypes/DeepBlue-Brain-research-v1.html) 待看稿，正式 Vue 未接入。
 
-- [预算](../eval/rerank.md)覆盖真实 CPU 5/6/10/20/并集与基线。4 题留出上下文无净增，默认关闭重排，暂不加缓存。
-- [消融](../eval/ablation.md)覆盖 300 道历史题、100 题固定改写和 40 题追问。保留混合检索和短问增强，多查询默认关闭。
-- [灰区](../eval/gray-zone.md)保留三态影子观察，线上不调校验器。没有测真实生成或人工一致性。不要把相关性、被引、影子可答当作支持验证。
+- 读 `rag/research/engine.py` 的执行循环、`policy.py` 的中文规则，再看 `backend/services/research_tools.py` 的 M3C 检索与同版锚点。研究两种模式都仅抽取原文，生成费用为零。
+- 查 `backend/services/research.py` 的授权和调度、`backend/repositories/research.py` 的步骤占位、`backend/services/research_replay.py` 的中断回放。重启仅标记未知，回放不再执行工具。
+- [三组评测](../eval/research.md)保留首次失败和同集修复结果，仍有 8 题未完成。复用既有虚拟环境、独立临时库和模型快照。独立工作并行，主线按差异复验集成路径。
 
-下一项为 M4A-15 详规。用 `7086` 的候选窗口、`17735` 的上下文门槛、`19361` 的换题干扰和省略主题的追问设计反例。涉及新界面沿用看稿规则。文档移除 V1、真实资料迁移、付费和公网部署均未执行。
+下一项为 M4B-18 详规。抽取匹配、被引用、语义支持需要分别记录。未进行独立人工复标、付费生成、真实资料迁移或部署。
