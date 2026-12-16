@@ -35,13 +35,12 @@ def _valid_scope(saved):
             and all(_valid_id(doc) and _valid_id(version) for doc, version in saved['versions'].items()))
 
 
-async def _registration(owner_id, trace_id):
+async def _registration(sql, owner_id, trace_id):
     # Registration steps are immutable. Reject missing, misplaced or contradictory markers.
     query = (select(Run.id, RunStep.seq, RunStep.node, RunStep.state_snapshot)
              .join(RunStep).where(Run.trace_id == trace_id, Run.owner_id == owner_id,
                  or_(RunStep.seq.in_((0, 1)), RunStep.node.in_(('direct_chat', 'library_scope')))))
-    async with session_scope() as sql:
-        steps = {(row.seq, row.node): row for row in await sql.execute(query)}
+    steps = {(row.seq, row.node): row for row in await sql.execute(query)}
     marker = steps.pop((1, 'direct_chat'), None)
     if marker is None:
         raise libraries.Unavailable
@@ -71,21 +70,31 @@ async def _check_session(sql, actor, sid, saved):
         raise libraries.Unavailable
 
 
+async def chat_status(sql, actor, trace_id, *, registration=None):
+    if not actor or not _valid_id(trace_id):
+        raise libraries.Unavailable
+    if registration is None:
+        registration = await _registration(sql, actor, trace_id)
+    run_id, follow_up, saved = registration
+    scope = await libraries.restore_scope(sql, actor, saved) if saved is not None else None
+    row = (await sql.execute(select(Run.status, Run.error, Run.session_id).where(
+        Run.id == run_id, Run.trace_id == trace_id, Run.owner_id == actor))).one_or_none()
+    if row is None:
+        raise libraries.Unavailable
+    if row.session_id is not None:
+        await _check_session(sql, actor, row.session_id, saved)
+    elif follow_up or row.status == 'ok':
+        # Clearing a session sets this FK to NULL, even on failed follow-ups.
+        raise libraries.Unavailable
+    return {'trace_id': trace_id, 'status': row.status, 'stage': _stage(row.status, row.error),
+            'session_id': row.session_id}, scope
+
+
 @asynccontextmanager
 async def authorized_status(token, actor, trace_id):
     if not actor or not _valid_id(trace_id):
         raise libraries.Unavailable
-    run_id, follow_up, saved = await _registration(actor, trace_id)
+    async with session_scope() as sql:
+        registration = await _registration(sql, actor, trace_id)
     async with libraries.operation(token, actor) as sql:
-        scope = await libraries.restore_scope(sql, actor, saved) if saved is not None else None
-        row = (await sql.execute(select(Run.status, Run.error, Run.session_id).where(
-            Run.id == run_id, Run.trace_id == trace_id, Run.owner_id == actor))).one_or_none()
-        if row is None:
-            raise libraries.Unavailable
-        if row.session_id is not None:
-            await _check_session(sql, actor, row.session_id, saved)
-        elif follow_up or row.status == 'ok':
-            # Clearing a session sets this FK to NULL, even on failed follow-ups.
-            raise libraries.Unavailable
-        yield {'trace_id': trace_id, 'status': row.status, 'stage': _stage(row.status, row.error),
-               'session_id': row.session_id}, scope
+        yield await chat_status(sql, actor, trace_id, registration=registration)

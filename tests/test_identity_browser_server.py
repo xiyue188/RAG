@@ -141,7 +141,7 @@ def preview_path(path, doc):
 
 @pytest.mark.parametrize('flags', [(), ('--library',)])
 def test_account_upload_through_browser_server(folder, tmp_path, flags):
-    text = '潮位记录二十厘米。'
+    text = '网络补贴每月 100 元。' if flags else '潮位记录二十厘米。'
     with running(folder, tmp_path, *flags) as origin, login(origin, 'alice') as alice:
         kb = alice.post('libraries', json={'name': '潮位核对'}).raise_for_status().json()['kb_id']
         path = f'libraries/{kb}'
@@ -156,14 +156,31 @@ def test_account_upload_through_browser_server(folder, tmp_path, flags):
         assert doc == {k: task[k] for k in ('filename', 'document_id', 'version_id', 'chunk_count')}
         assert (folder / 'originals' / doc['version_id']).read_bytes() == text.encode()
         assert (folder / 'chroma' / 'chroma.sqlite3').is_file()
-        question = {'question': '潮位记录', 'kb_id': kb, 'document_ids': [doc['document_id']]}
+        goal = '每月网络补贴是多少？' if flags else '潮位记录是多少？'
+        question = {'question': goal, 'kb_id': kb, 'document_ids': [doc['document_id']]}
         result = alice.post('chat/message', json=question).raise_for_status().json()
         citation, = result['citations']
         assert citation['chunk_id'] == doc['version_id'] + '_chunk_0'
         assert citation['content'] == text and text + '[1]' in result['answer']
+        opened = alice.post('research', json={'goal': goal, 'mode': 'strict',
+                                             'parent_trace_id': result['metadata']['trace_id']})
+        assert opened.status_code == 202, opened.text
+        research_path = 'research/' + opened.json()['trace_id']
+        research = wait_for_task(alice, research_path)
+        assert research['status'] in ('ok', 'no_answer'), research
+        if flags:
+            assert research['status'] == 'ok' and research['report']['reason'] == 'sufficient'
+            claim, = research['report']['claims']
+            assert claim['text'] == text and claim['citations'] == [citation['chunk_id']]
+            assert research['report']['cost']['calls'] == 1
+        assert research['scope']['versions'] == {doc['document_id']: doc['version_id']}
+        assert research['report']['evidence'][0]['id'] == citation['chunk_id']
+        assert research['steps'][0]['retrieval']['selection']['pool'][0]['chunk_id'] == citation['chunk_id']
+        assert research['report']['cost']['calls'] == len(research['steps'])
 
     with running(folder, tmp_path, *flags) as origin, login(origin, 'alice') as alice:
         assert alice.get(task_path).raise_for_status().json() == task
+        assert alice.get(research_path).raise_for_status().json() == research
         preview = alice.get(preview_path(path, doc)).raise_for_status().json()
         assert [row['text'] for row in preview['sections']] == [text]
         assert alice.post('chat/message', json=question).raise_for_status().json()['citations'] == [citation]

@@ -15,6 +15,7 @@ from backend.db.session import session_scope
 logger = logging.getLogger(__name__)
 _PREFIX = '/api/v1'
 _RUNS = _PREFIX + '/runs/'
+_RESEARCH = _PREFIX + '/research'
 _PUBLIC = {'/live', '/health', '/', '/docs', '/redoc', '/openapi.json', '/docs/oauth2-redirect'}
 _AUTH = {_PREFIX + '/auth/' + action for action in ('login', 'me', 'logout', 'mode')}
 
@@ -201,11 +202,13 @@ class IdentityGate:
             and ('/' not in run_tail
                  or (run_tail.count('/') == 1 and run_tail.endswith('/replay')))
         )
-        actor = await identity.current_user(token, touch=not run_path)
+        research = path == _RESEARCH or path.startswith(_RESEARCH + '/')
+        polling = research and request.method == 'GET'
+        actor = await identity.current_user(token, touch=not (run_path or polling))
         expected = request.headers.getlist('x-workspace-user')
         if actor is None or (expected and expected != [actor.id]):
             return 401, 'authentication_required'
-        if not (read_run or path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream',
+        if not (read_run or research or path in {_PREFIX + '/chat/message', _PREFIX + '/chat/stream',
                                      _PREFIX + '/config/thresholds', _PREFIX + '/libraries',
                                      _PREFIX + '/chat/sessions'}
                 or path.startswith((_PREFIX + '/chat/history/', _PREFIX + '/chat/session/', _PREFIX + '/libraries/'))):
@@ -286,6 +289,10 @@ def install_api(app: FastAPI, origin: str | None, *, allow_local_http: bool = Fa
         from backend.api.libraries import router as library_router
         from backend.api.library_documents import router as documents_router
         from backend.api.runs import router as runs_router
+        from backend.api.research import router as research_router
+        from backend.services.research import ResearchTasks
+        app.state.research = ResearchTasks()
+        app.include_router(research_router, prefix=_PREFIX)
         app.include_router(library_router, prefix=_PREFIX)
         app.include_router(documents_router, prefix=_PREFIX)
         app.include_router(runs_router, prefix=_PREFIX)

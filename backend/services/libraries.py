@@ -222,6 +222,11 @@ async def _versions(sql, grant, ids):
                         tuple((doc, version, size) for doc, version, size, _ in rows))
 
 
+async def select_scope(sql, actor_id, kb_id, document_ids):
+    grant = await authorize(sql, actor_id, kb_id)
+    return await _versions(sql, grant, document_ids)
+
+
 async def restore_scope(sql, actor_id, saved) -> LibraryScope:
     """历史和运行始终核对原有授权及版本，全库请求也不能引入后来新增的文档。"""
     grant = await authorize(sql, actor_id, saved['kb_id'])
@@ -255,8 +260,7 @@ async def bind_chat(actor_id, session_id, *, retrieval, kb_id, document_ids):
             return None
         scope = None
         if retrieval:
-            grant = await authorize(sql, actor_id, kb_id)
-            scope = await _versions(sql, grant, document_ids)
+            scope = await select_scope(sql, actor_id, kb_id, document_ids)
         if session_id is not None and saved != (scope.snapshot() if scope else None):
             raise Conflict
         return scope

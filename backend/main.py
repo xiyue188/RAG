@@ -65,6 +65,12 @@ async def lifespan(app: FastAPI):
                 logger.warning('Interrupted direct chats on startup: %d', interrupted)
             stack.push_async_callback(ingest_service.stop)
             if AUTH_ORIGIN:
+                from backend.repositories.research import ResearchRepository
+                async with db_session.session_scope() as sql:
+                    recovered = await ResearchRepository(sql).interrupt()
+                if recovered:
+                    logger.warning('Interrupted research on startup: %d', recovered)
+                stack.push_async_callback(app.state.research.stop)
                 await ingest_service.start(account=True)
             else:
                 await ingest_service.start()
