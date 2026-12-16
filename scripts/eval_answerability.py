@@ -5,24 +5,25 @@
 
 用法：
   python scripts/eval_answerability.py
-  python scripts/eval_answerability.py --out docs/eval/answerability_tables.md
+  python scripts/eval_answerability.py --runs-dir tmp/ranking-01 --out tmp/ranking-01/a1.md
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Sequence
 
-for stream in (sys.stdout, sys.stderr):
-    # 就地切 UTF-8，不替换流对象（见 STATUS 环境坑）
-    stream.reconfigure(encoding="utf-8")
+if __name__ == '__main__':
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8')
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import config
-from rag.answerability import BASIS_COSINE, BASIS_RERANK, AnswerabilityPolicy
+from rag.answerability import BASIS_COSINE, BASIS_NONE, BASIS_RERANK, AnswerabilityPolicy, extract_signals
 from rag.eval.answerability import (
     RULES,
     UNANSWERABLE,
@@ -35,7 +36,9 @@ from rag.eval.answerability import (
     select_policy,
     undo_double_sigmoid,
 )
-from rag.eval.runner import read_results
+from rag.eval.artifacts import (
+    DOUBLE_SIGMOID, LEGACY_SCORES, SIGMOID, QueryResult, comparison_key, read_results, write_report,
+)
 
 RUNS = Path(__file__).parent.parent / "docs" / "eval" / "runs"
 VARIANTS = [("rrf", BASIS_COSINE), ("vector_bge", BASIS_COSINE), ("rrf_rerank", BASIS_RERANK)]
@@ -86,13 +89,42 @@ def fold_range(policies: Sequence[AnswerabilityPolicy]) -> str:
 CV_PREDS: Dict[tuple, Dict[tuple, bool]] = {}
 
 
-def evaluate(variant: str, basis: str, k: int, lines: List[str]) -> None:
-    results = list(read_results(RUNS / f"{variant}.jsonl"))
-    if basis == BASIS_RERANK:
-        results = undo_double_sigmoid(results)  # M1 记录产自修复 4d933b8 之前
+def load_variant(directory: Path, variant: str, basis: str, *, legacy_scores=None) -> list[QueryResult]:
+    rows = list(read_results(directory / f'{variant}.jsonl', legacy_scores=legacy_scores,
+                             expected_variant=variant))
+    if rows[0].score_basis != basis or basis not in (BASIS_COSINE, BASIS_RERANK):
+        raise ValueError(f'{variant} 分数口径与可答性规则不一致')
+    if rows[0].transform_version != DOUBLE_SIGMOID:
+        return rows
+    # M1 已舍入四位。0.7311 的逆变换略大于 1，只在已验证的历史区间内限制上界。
+    return [replace(row, source_transform=DOUBLE_SIGMOID, transform_version=SIGMOID,
+                    relevances=[min(p, 1.) for p in row.relevances])
+            for row in undo_double_sigmoid(rows)]
+
+
+def ranking_samples(results: list[QueryResult], k: int, basis: str) -> list[Sample]:
+    '''保留 A1 配对和截断规则，v2 余弦用原始距离是否存在区分真实零分。'''
     samples = build_samples(results, k=k, basis=basis)
+    if basis != BASIS_COSINE or results[0].schema_version == 1:
+        return samples
+    by_id = {row.qid: row for row in results}
+    for index, sample in enumerate(samples):
+        row = by_id[sample.qid]
+        removed = set(row.gold_doc_ids) if sample.label == UNANSWERABLE else set()
+        ranked = [(score, raw) for doc_id, score, raw in zip(
+            row.retrieved_ids, row.relevances, row.raw_scores, strict=True) if doc_id not in removed]
+        scores = [score for score, raw in ranked[:k] if raw is not None]
+        signals = extract_signals(scores, BASIS_COSINE if scores else BASIS_NONE)
+        samples[index] = replace(sample, signals=signals)
+    return samples
+
+
+def evaluate(variant: str, basis: str, k: int, lines: List[str], results: list[QueryResult]) -> None:
+    samples = ranking_samples(results, k, basis)
     n_ans = sum(1 for s in samples if s.label != UNANSWERABLE)
     n_unans = len(samples) - n_ans
+    if not n_ans or not n_unans:
+        raise ValueError(f'{variant} 样本不足，无法对比可答性')
 
     fixed = predict(samples, AnswerabilityPolicy(min_top1=config.ANSWERABLE_MIN_RELEVANCE))
     f_rec, f_frr = rates(samples, fixed)
@@ -126,7 +158,7 @@ def evaluate(variant: str, basis: str, k: int, lines: List[str]) -> None:
         CV_PREDS[(variant, k, rule)] = {(s.qid, s.label): p for s, p in zip(samples, res.preds)}
 
     best = max(cv, key=lambda r: rates(samples, cv[r].preds)[0])
-    lines += ["", f"按 top-20 中 gold 数分层（{BASELINE} vs CV 识别率最高的 {best}）：", "",
+    lines += ["", f"按记录中 gold 数分层（{BASELINE} vs CV 识别率最高的 {best}）：", "",
               "| 分层 | query 数 | R0 识别率 | R0 误拒率 | 最优 识别率 | 最优 误拒率 |",
               "|---|---|---|---|---|---|"]
     s0, s1 = stratified(samples, base), stratified(samples, cv[best].preds)
@@ -165,30 +197,63 @@ def cross_variant(a: tuple, b: tuple) -> List[str]:
     ]
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="可答性规则评测")
-    parser.add_argument("--out", help="写入 Markdown")
-    args = parser.parse_args()
-
+def report(args) -> int:
     lines: List[str] = [
         "# 可答性规则评测 · 数据表",
         "",
-        "> 由 `python scripts/eval_answerability.py --out docs/eval/answerability_tables.md` 生成，勿手改。",
-        "> 分析与结论见 [answerability.md](answerability.md)。",
+        '> 纯排序记录的删证据探针。先截可见条数，再排除无信号项。',
         "",
     ]
+    datasets = {}
+    key = None
+    for variant, basis in VARIANTS:
+        rows = load_variant(args.runs_dir, variant, basis, legacy_scores=args.legacy_scores)
+        current = comparison_key(rows)
+        if key is not None and current != key:
+            raise ValueError(f'{variant} 与其他方案的题集、版本、依赖或预算不一致')
+        key = current
+        failed = sum(row.error is not None for row in rows)
+        if failed:
+            raise ValueError(f'{variant} 失败 {failed}/{len(rows)}，停止配对比较')
+        first = rows[0]
+        if first.run and first.run['top_k'] < max(VISIBILITY):
+            raise ValueError(f'{variant} 召回上限不足 top-{max(VISIBILITY)}')
+        datasets[variant] = rows
+        transform = first.transform_version
+        if first.source_transform:
+            transform = f'{first.source_transform} -> {transform}（原值已舍入四位，近似反解）'
+        lines.append(f'- {variant}  schema={first.schema_version}  {basis}  '
+                     f'{transform}  失败 {failed}/{len(rows)}')
+    lines.append('')
+    CV_PREDS.clear()
     for variant, basis in VARIANTS:
         for k in VISIBILITY:
-            evaluate(variant, basis, k, lines)
+            evaluate(variant, basis, k, lines, datasets[variant])
 
     lines += cross_variant(("rrf", 20, "R2 gap_bg"), ("rrf_rerank", 20, BASELINE))
 
     if args.out:
-        Path(args.out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_report(args.out, lines)
         print(f"[写入] {args.out}")
     else:
         print("\n".join(lines))
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description='可答性规则评测')
+    parser.add_argument('--runs-dir', type=Path, default=RUNS, help='默认只读 docs/eval/runs')
+    parser.add_argument('--legacy-scores', choices=LEGACY_SCORES,
+                        help='仅限核实过来源的无版本 M1 文件，声明其重排分数版本')
+    parser.add_argument('--out', type=Path, help='写入新的 Markdown 文件')
+    args = parser.parse_args()
+    try:
+        if args.out and args.out.exists():
+            raise FileExistsError(f'文件已存在 {args.out}')
+        return report(args)
+    except (ValueError, OSError) as exc:
+        print(f'[!!] {exc}', file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
