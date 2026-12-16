@@ -132,9 +132,32 @@ async def test_two_accounts_same_filename_real_chroma_and_saved_evidence(db, ret
         assert replay['replay_status'] == 'complete', replay
         assert replay['answer'] == saved['content']
         facts = replay['context_evidence']
+        selection = facts['retrieval']['selection']
+        assert [item['chunk_id'] for item in selection['pool']] == [f'{version}_chunk_0']
+        assert selection['pool'][0]['reason'] == 'selected'
+        assert selection['rerank_candidates'] == 0
+        assert 'selected coast' not in json.dumps(facts['retrieval'])
+        assert facts['retrieval']['method'] == 'hybrid'
+        shadow = facts['retrieval']['shadow']
+        assert shadow['basis'] == 'cosine' and shadow['n_scored'] == 1
+        assert shadow['classification'] == 'uncertain'
+        assert shadow['reason'] == 'insufficient_scores'
+        assert facts['source'] == 'documents'
         assert facts['context']['chunk_ids'] == facts['cited']['chunk_ids'] == [f'{version}_chunk_0']
         assert facts['citations'][0]['occurrences'] == result['citations'][0]['occurrences']
         assert len(sent) == 2
+        # A filtered hit from another version must not be exposed as an authorized observation.
+        async with db.session_scope() as sql:
+            step = await sql.scalar(select(RunStep).where(RunStep.run_id == run.id, RunStep.node == 'context_evidence'))
+            damaged = json.loads(json.dumps(step.state_snapshot))
+            saved = damaged['retrieval']['selection']
+            saved['pool'].append(dict(chunk_id='other_chunk_0', cosine_distance=None, relevance=None,
+                                      rerank_logit=None, rank=2, reason='no_signal'))
+            saved['ranked_count'] += 1
+            step.state_snapshot = damaged
+        broken = (await bob.get(replay_path)).json()
+        assert broken['replay_status'] == 'corrupt' and broken['context_evidence'] is None
+        assert 'other_chunk_0' not in json.dumps(broken)
         assert (await alice.delete(f'{LIBS}/{kb}/members/{member}')).status_code == 204
         assert (await bob.get(path)).status_code == 404
         assert (await bob.get(replay_path)).status_code == 404

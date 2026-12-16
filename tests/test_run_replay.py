@@ -267,6 +267,7 @@ async def test_replay_does_not_accept_status_endpoint_as_replay(db):
 async def test_replay_rechecks_library_version_after_assembling_snapshot(monkeypatch):
     class RetiredScope:
         member_id = 'member-generation'
+        versions = {'retired-version': 1}
 
         async def recheck(self, _sql, _actor):
             raise libraries.Unavailable
@@ -277,7 +278,8 @@ async def test_replay_rechecks_library_version_after_assembling_snapshot(monkeyp
     async def authorized_status(_token, _actor, _trace_id):
         yield {'session_id': 'session-a'}, scope
 
-    async def read_replay(_trace_id, _actor):
+    async def read_replay(_trace_id, _actor, *, versions):
+        assert versions == scope.versions
         return {'answer': 'old answer', 'context_evidence': {'citations': [{'file': 'retired.pdf'}]}}
 
     monkeypatch.setattr(runs.run_lookup, 'authorized_status', authorized_status)

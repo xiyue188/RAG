@@ -31,7 +31,7 @@ async def get_replay(request: Request, trace_id: str):
                                  for d in request.state.deliveries):
             raise libraries.Conflict
         delivery.sending = True
-        replay = await run_replay.read_replay(trace_id, actor)
+        replay = await run_replay.read_replay(trace_id, actor, versions=scope.versions if scope else None)
         if replay is None:
             raise libraries.Unavailable
         if scope:

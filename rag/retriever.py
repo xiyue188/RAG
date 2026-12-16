@@ -13,6 +13,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 from .vectordb import VectorDB
 from .embedder import Embedder
 from .scoring import compute_relevance, rrf_fuse
+from .selection import select_candidates
 from config import (
     TOP_K_RESULTS,
     RETRIEVAL_MIN_RELEVANCE,
@@ -435,7 +436,7 @@ class Retriever:
 
         logger.info(f"多查询合并: {len(queries)} 个查询 -> {len(merged)} 个去重结果")
 
-        return merged[:top_k * 2]  # 返回更多结果供后续过滤
+        return merged  # The production budget is applied once, after recording the union.
 
     # ============================================================
     # Rerank精排序方法（阶段3）
@@ -625,7 +626,8 @@ class Retriever:
         self,
         query: str,
         top_k: int = None,
-        mode: Optional[str] = None
+        mode: Optional[str] = None,
+        *, full_pool: bool = False,
     ) -> List[Dict]:
         """
         混合检索：向量召回 + BM25 召回，用 RRF 融合排名
@@ -726,7 +728,7 @@ class Retriever:
             f"{len(bm25_results)} 路 -> {len(hybrid_results)} 条（两路共同命中 {both} 条）"
         )
 
-        return hybrid_results[:top_k]
+        return hybrid_results if full_pool else hybrid_results[:top_k]
 
     def retrieve_advanced(
         self,
@@ -793,6 +795,7 @@ class Retriever:
             "multi_query_enabled": enable_multi_query,
             "threshold_enabled": enable_threshold,
             "rerank_enabled": enable_rerank,
+            "rerank_limit": RERANK_TOP_K if enable_rerank else None,
             "rerank_executed": False,
             "rerank_candidates": 0,
             "hybrid_enabled": enable_hybrid,
@@ -832,7 +835,7 @@ class Retriever:
             results = self._hybrid_search(
                 working_query,  # 使用重写后的查询
                 top_k=top_k * 2,  # 获取更多候选
-                mode=mode
+                mode=mode, full_pool=True
             )
             stats["retrieval_method"] = "hybrid"
         elif len(queries_to_search) > 1:
@@ -852,6 +855,9 @@ class Retriever:
             )
             stats["retrieval_method"] = "vector_only"
 
+        pool = results
+        results = pool[:top_k * 2]
+        stats["pool_count"] = len(pool)
         stats["raw_results_count"] = len(results)
 
         # Step 5: Rerank 精排序
@@ -867,31 +873,21 @@ class Retriever:
             stats["rerank_candidates"] = len(results)
             stats["rerank_executed"] = True
 
-        # Step 6: 相关性过滤（统一口径：relevance ∈ [0,1] 越大越好）
-        # 不设"结果太少就放宽阈值"的兜底：那会让知识库中确实没有答案的问题
-        # 也返回勉强凑数的结果，直接破坏无答案识别能力。宁缺毋滥。
-        if enable_threshold:
-            min_relevance = RETRIEVAL_MIN_RELEVANCE
-            before = len(results)
-            results = [
-                r for r in results
-                if r.get('relevance', compute_relevance(r)) >= min_relevance
-            ]
-            stats["min_relevance"] = min_relevance
-            stats["filtered_results_count"] = len(results)
-            logger.info(
-                f"相关性过滤: {before} -> {len(results)} (min_relevance={min_relevance})"
-            )
-
-        # 限制返回数量
-        final_results = results[:top_k]
-        stats["final_results_count"] = len(final_results)
-        stats["top_relevance"] = (
-            final_results[0].get('relevance') if final_results else None
+        final_results, selection = select_candidates(
+            pool, results, top_k=top_k,
+            min_relevance=RETRIEVAL_MIN_RELEVANCE if enable_threshold else None,
         )
+        if enable_threshold:
+            stats["min_relevance"] = selection['min_relevance']
+            stats["filtered_results_count"] = sum(
+                row['reason'] in ('selected', 'top_k') for row in selection['pool']
+            )
+        stats["final_results_count"] = len(final_results)
+        stats["top_relevance"] = max((row['relevance'] for row in final_results), default=None)
 
         return {
             "results": final_results,
+            "selection": selection,
             "original_query": query,
             "expanded_queries": expanded_queries,
             "mode": mode,

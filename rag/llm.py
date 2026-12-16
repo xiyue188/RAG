@@ -80,6 +80,11 @@ class ContextAssessment:
     score_basis: str
 
 
+def context_thresholds() -> dict[str, float]:
+    """Freeze this request's domain settings for generation and historical validation."""
+    return dict(answerable_min=ANSWERABLE_MIN_RELEVANCE, context_min=RETRIEVAL_MIN_RELEVANCE)
+
+
 def select_context_results(
     retrieval_results: List[Dict],
     answerable_min: Optional[float] = None,
@@ -96,6 +101,22 @@ def select_context_results(
     if context_min is None:
         context_min = RETRIEVAL_MIN_RELEVANCE
 
+    decision = select_context_v1(retrieval_results, answerable_min, context_min)
+    if not decision.answerable:
+        return decision
+    context_parts = []
+    for i, result in enumerate(decision.selected_documents, 1):
+        meta = result.get('metadata', {})
+        context_parts.append(
+            f"[文档 {i}] 来源: {meta.get('category', 'unknown')}/{meta.get('file', 'unknown')}\n"
+            f"内容: {result['document']}\n"
+        )
+    return ContextAssessment(True, "\n".join(context_parts), decision.top_relevance,
+                             decision.selected_documents, decision.reason, decision.score_basis)
+
+
+def select_context_v1(retrieval_results: List[Dict], answerable_min: float, context_min: float) -> ContextAssessment:
+    """Apply explicit cutoffs to scores only. Replay never needs the document bodies."""
     if not retrieval_results:
         return ContextAssessment(False, "", None, (), "no_results", "none")
 
@@ -116,7 +137,8 @@ def select_context_results(
         for r in retrieval_results
     )
     has_cosine_signal = any(
-        not isinstance(r.get('cosine_distance'), bool)
+        r.get('rerank_logit') is None
+        and not isinstance(r.get('cosine_distance'), bool)
         and isinstance(r.get('cosine_distance'), (int, float))
         for r in retrieval_results
     )
@@ -140,14 +162,7 @@ def select_context_results(
             return ContextAssessment(False, "", top_relevance, (), "empty_context", score_basis)
         reason = "selected"
 
-    context_parts = []
-    for i, result in enumerate(selected, 1):
-        meta = result.get('metadata', {})
-        context_parts.append(
-            f"[文档 {i}] 来源: {meta.get('category', 'unknown')}/{meta.get('file', 'unknown')}\n"
-            f"内容: {result['document']}\n"
-        )
-    return ContextAssessment(True, "\n".join(context_parts), top_relevance, selected, reason, score_basis)
+    return ContextAssessment(True, "", top_relevance, selected, reason, score_basis)
 
 
 def assess_context(

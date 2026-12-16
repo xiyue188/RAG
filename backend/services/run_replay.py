@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from backend.db.models import Message, Run
 from backend.db.session import session_scope
+from backend.services.retrieval_facts import valid_record
 from rag.evidence_location import (
     MAX_REPLAY_ANSWER_CHARS, MAX_REPLAY_CANDIDATES, MAX_REPLAY_OCCURRENCES,
     attach_sentence_spans,
@@ -46,7 +47,8 @@ def _support_status(value: Any) -> dict[str, Any]:
     return {'status': status, 'verified': None, 'verify_score': None}
 
 
-def _validate_snapshot(snapshot: Any, answer: str, candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _validate_snapshot(snapshot: Any, answer: str, candidates: list[dict[str, Any]], *,
+                       versions: dict[str, int] | None = None) -> dict[str, Any] | None:
     if (not isinstance(answer, str) or len(answer) > MAX_REPLAY_ANSWER_CHARS
             or len(candidates) > MAX_REPLAY_CANDIDATES):
         return None
@@ -306,10 +308,14 @@ def _validate_snapshot(snapshot: Any, answer: str, candidates: list[dict[str, An
             result[key] = extended[key]
     if citations is not None:
         result['citations'] = safe_citations
+    if 'retrieval' in snapshot:
+        if not valid_record(snapshot, candidates, versions=versions):
+            return None
+        result['retrieval'] = snapshot['retrieval']
     return result
 
 
-async def read_replay(trace_id: str, owner_id: str) -> dict[str, Any] | None:
+async def read_replay(trace_id: str, owner_id: str, *, versions: dict[str, int] | None) -> dict[str, Any] | None:
     """Read one run and its assistant message, scoped to its owner."""
     async with session_scope() as sql:
         run = (await sql.execute(
@@ -341,7 +347,7 @@ async def read_replay(trace_id: str, owner_id: str) -> dict[str, Any] | None:
             'context_evidence': None,
         }
         if step is not None:
-            snapshot = _validate_snapshot(step.state_snapshot, message.content, candidates)
+            snapshot = _validate_snapshot(step.state_snapshot, message.content, candidates, versions=versions)
             if snapshot is None:
                 payload['replay_status'] = 'corrupt'
             else:

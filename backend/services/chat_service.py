@@ -19,7 +19,7 @@ from config import SYSTEM_PROMPT_STRICT
 
 from rag import Retriever, LLMClient, Embedder
 from backend.repositories.sessions import OwnershipError
-from backend.services import identity, libraries
+from backend.services import identity, libraries, retrieval_facts
 from backend.services.document_service import get_vectordb
 from backend.services.retrieval_snapshot import retrieval_snapshot
 from rag.conversation import ConversationManager, ReferenceResolver
@@ -185,6 +185,7 @@ async def _persist_run_async(
     first_token_ms: Optional[int],
     source: str = 'documents',
     source_policy: str = 'smart',
+    retrieval: dict | None = None,
 ) -> str:
     """提交完整一轮后返回可回查的 trace_id；提交确认丢失时核对同一轮。"""
     from backend.db.session import session_scope
@@ -304,6 +305,20 @@ async def _persist_run_async(
                 }
                 for r in results
             ]
+            decision = {
+                **({'retrieval': retrieval} if retrieval is not None else {}),
+                'selection_reason': selection_reason,
+                'score_basis': score_basis,
+                'top_relevance': top_relevance,
+                'context_chunk_ids': list(context_chunk_ids),
+                'source': source,
+                'source_policy': source_policy,
+            }
+            if retrieval is not None and not retrieval_facts.valid_record(
+                decision, [dict(item, rank=i) for i, item in enumerate(normed)],
+                versions=library_scope.versions if library_scope else None,
+            ):
+                raise ValueError('Inconsistent retrieval snapshot')
             await evidence_repo.bulk_insert(attempt.run_id, normed)
 
             # 4. 把答案实际引用的 chunk 标记为 used_in_answer=True
@@ -318,16 +333,11 @@ async def _persist_run_async(
                 owner_id=owner_id,
                 state_snapshot={
                     'schema_version': 1,
-                    'selection_reason': selection_reason,
-                    'score_basis': score_basis,
-                    'top_relevance': top_relevance,
-                    'context_chunk_ids': list(context_chunk_ids),
+                    **decision,
                     'cited_chunk_ids': list(cited_ids),
                     'answer_offset_unit': 'utf16_code_unit',
                     'citation_occurrences': citation_occurrences,
                     'support_verification': 'not_performed',
-                    'source': source,
-                    'source_policy': source_policy,
                     'citations': [
                         {key: citation[key] for key in (
                             'number', 'chunk_id', 'doc_id', 'file', 'category',
@@ -666,6 +676,7 @@ class ChatService:
 
             # 2. 检索阶段（如果不使用知识库则跳过）
             results = []
+            retrieval = None
             if use_retrieval and (library_scope is None or library_scope.documents):
                 # 2. 高级检索（带详细日志事件）
                 if library_scope:
@@ -707,6 +718,7 @@ class ChatService:
                     raise
                 await check_access()
                 results = advanced_result['results']
+                retrieval = retrieval_facts.capture(advanced_result, getattr(scoped, 'embedder', None))
                 stats = advanced_result.get('stats', {})
                 expanded_queries = advanced_result.get('expanded_queries', [])
 
@@ -746,7 +758,7 @@ class ChatService:
                     yield {
                         "type": "rerank_start",
                         "data": {
-                            "model": "BAAI/bge-reranker-base",
+                            "model": retrieval['rerank_id'] if retrieval is not None else None,
                             "candidates": stats['rerank_candidates']
                         }
                     }
@@ -814,7 +826,8 @@ class ChatService:
             # num_docs 必须描述真正会送入模型的集合，而不是原始候选数。
             await check_access()
             stage = 'generation'
-            context_assessment = select_context_results(results)
+            context_assessment = (select_context_results(results, retrieval['answerable_min'], retrieval['context_min'])
+                                  if retrieval is not None else select_context_results(results))
             should_use_context = context_assessment.answerable
             selected_results = list(context_assessment.selected_documents)
             yield {"type": "generation_start", "data": {"num_docs": len(selected_results)}}
@@ -881,6 +894,7 @@ class ChatService:
                 top_relevance=context_assessment.top_relevance,
                 full_answer=full_answer, citations=citations,
                 source=source, source_policy=source_policy,
+                retrieval=retrieval,
                 total_ms=int((time.monotonic() - _t0) * 1000),
                 first_token_ms=int((_first_token_time - _t0) * 1000),
                 still_authorized=still_authorized, require_existing=require_existing,
